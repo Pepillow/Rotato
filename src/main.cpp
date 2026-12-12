@@ -631,6 +631,7 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     ImVec2 size(ow * s, oh * s);
     ImVec2 p0 = ImGui::GetCursorScreenPos();
     p0.x += (avail.x - size.x) * 0.5f;
+    p0.y += std::max(0.0f, (avail.y - size.y) * 0.35f);  // centrado (algo por encima del centro)
     ImGui::SetCursorScreenPos(p0);
     ImGui::Image(Tex(srv), size);
     ImGui::SetCursorScreenPos(p0);
@@ -1454,20 +1455,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             gResizeW = gResizeH = 0;
             CreateRTV();
         }
-        double t = Now();
-        if (t - g.infoTime > 1.0) RefreshInfo();
-        if (t - lastManage > 0.5) { lastManage = t; ManageCaptures(); }
-        if (g.out && g.ui.output.mode == "auto" && t - lastAutoCheck > 1.0) {
-            lastAutoCheck = t;
-            BMDDisplayMode m = AutoMode();
-            if (m != g.outMode && HdEquivalent(m) != g.outMode) StartOutput();
-        }
-        if (!g.out && t - lastPreview > 1.0 / 30) {
-            lastPreview = t;
-            RenderFrame(nullptr, 0);
-        }
-        if (g.dirty && !st.log && t - g.dirtyTime > 1.0) Save();
-
         // Autoprueba: preparar la escena
         if (st.log && frameNo % 30 == 0 && scene < kSceneCount) {
             const Scene& sc = kScenes[scene];
@@ -1485,6 +1472,21 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             }
             SyncToRender();
         }
+
+        double t = Now();
+        if (t - g.infoTime > 1.0) RefreshInfo();
+        if (t - lastManage > 0.5) { lastManage = t; ManageCaptures(); }
+        if (g.out && g.ui.output.mode == "auto" && t - lastAutoCheck > 1.0) {
+            lastAutoCheck = t;
+            BMDDisplayMode m = AutoMode();
+            if (m != g.outMode && HdEquivalent(m) != g.outMode) StartOutput();
+        }
+        // En la autoprueba se compone cada fotograma: sin vsync el bucle va mucho más rápido que 30 fps.
+        if (!g.out && (st.log || t - lastPreview > 1.0 / 30)) {
+            lastPreview = t;
+            RenderFrame(nullptr, 0);
+        }
+        if (g.dirty && !st.log && t - g.dirtyTime > 1.0) Save();
 
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
