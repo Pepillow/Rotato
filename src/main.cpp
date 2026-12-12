@@ -104,7 +104,48 @@ struct App {
     int selLayer = -1;
     bool snap = true;
     bool editCrop = false;
+
+    bool demo = false;           // entradas de prueba generadas (sin tarjeta)
+    bool demoUploaded = false;
 } g;
+
+// Carta de prueba UYVY: degradado de color distinto por entrada, bloque rojo arriba
+// a la izquierda, verde arriba a la derecha, flecha blanca hacia arriba y tantas
+// barras abajo como el número de la entrada (para reconocerlas en la vista previa).
+static std::vector<uint8_t> MakePattern(int idx, int W, int H) {
+    std::vector<uint8_t> u((size_t)W * 2 * H);
+    const float tint[3][3] = {{0.55f, 0.25f, 0.45f}, {0.2f, 0.35f, 0.6f}, {0.25f, 0.5f, 0.3f}};
+    const float* t = tint[idx % 3];
+    auto px = [&](int x, int y, float* c) {
+        float fx = (float)x / W, fy = (float)y / H;
+        c[0] = t[0] * (0.6f + 0.4f * fx); c[1] = t[1] * (0.6f + 0.4f * fy); c[2] = t[2];
+        if (x < W / 5 && y < H / 5) { c[0] = 0.9f; c[1] = 0.1f; c[2] = 0.1f; }
+        if (x > W * 4 / 5 && y < H / 5) { c[0] = 0.1f; c[1] = 0.9f; c[2] = 0.1f; }
+        int cx = W / 2;
+        bool shaft = y > H / 4 + H / 8 && y < H * 3 / 4 && std::abs(x - cx) < W / 40;
+        bool head = y >= H / 4 && y <= H / 4 + H / 8 && std::abs(x - cx) < (y - H / 4) * 0.8f;
+        if (shaft || head) { c[0] = c[1] = c[2] = 0.95f; }
+        for (int b = 0; b <= idx; ++b) {
+            int bx = W / 2 - (idx + 1) * W / 40 + b * W / 20;
+            if (y > H * 85 / 100 && y < H * 95 / 100 && x >= bx && x < bx + W / 40) { c[0] = c[1] = c[2] = 0.95f; }
+        }
+    };
+    auto Y = [](const float* c) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; };
+    auto q = [](float v) { return (uint8_t)std::clamp((int)std::lround(v), 1, 254); };
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; x += 2) {
+            float a[3], b[3], m3[3];
+            px(x, y, a); px(x + 1, y, b);
+            for (int k = 0; k < 3; ++k) m3[k] = 0.5f * (a[k] + b[k]);
+            float ym = Y(m3);
+            uint8_t* p = &u[((size_t)y * W + x) * 2];
+            p[0] = q(128 + 224 * (m3[2] - ym) / 1.8556f);
+            p[1] = q(16 + 219 * Y(a));
+            p[2] = q(128 + 224 * (m3[0] - ym) / 1.5748f);
+            p[3] = q(16 + 219 * Y(b));
+        }
+    return u;
+}
 
 // Render de un fotograma: lo llama el hilo de la tarjeta (con salida) o la interfaz (sin salida).
 static void RenderFrame(uint8_t* dst, int rowBytes) {
@@ -123,6 +164,13 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
     }
     {
         std::lock_guard<std::mutex> lk(g.gpu);
+        if (g.demo && !g.demoUploaded) {
+            for (int k = 0; k < 3; ++k) {
+                auto pat = MakePattern(k, 1920, 1080);
+                g.comp.UploadInput(k, pat.data(), 1920, 1080, 1920 * 2, false);
+            }
+            g.demoUploaded = true;
+        }
         for (auto& [id, in] : ins) {
             g.seqs[id] = in->WithLatestFrame(g.seqs[id], [&](const uint8_t* p, int w, int h, int rb, bool il) {
                 g.comp.UploadInput(id, p, w, h, rb, il);
@@ -131,7 +179,7 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
         std::vector<LayerDraw> draws;
         const int ow = g.comp.OutputWidth(), oh = g.comp.OutputHeight();
         for (const LayerConfig& l : layers) {
-            bool active = false;
+            bool active = g.demo && l.input >= 0 && l.input < 3;
             for (auto& p : ins) active |= p.first == l.input;
             int sw, sh;
             g.comp.InputSize(l.input, sw, sh);
@@ -176,7 +224,7 @@ static int InputIdForDevice(int dev) {
     return -1;
 }
 
-static bool InputActive(int id) { return g.inputs.count(id) != 0; }
+static bool InputActive(int id) { return g.inputs.count(id) != 0 || (g.demo && id >= 0 && id < 3); }
 
 static void OpenInput(int id) {
     InputConfig& ic = g.ui.inputs[id];
@@ -324,6 +372,22 @@ static LayoutConfig* CurrentLayout() {
 }
 
 static void DevicesPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
+    if (g.demo) {
+        ImGui::SeparatorText("Modo demo: entradas de prueba");
+        for (int k = 0; k < 3; ++k) {
+            ImGui::Text("%s", InputLabel(k).c_str());
+            ID3D11ShaderResourceView* srv = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(g.gpu);
+                srv = g.comp.InputSRV(k);
+                if (srv) { srv->AddRef(); refs.push_back(srv); }
+            }
+            if (srv) {
+                float tw = ImGui::GetContentRegionAvail().x;
+                ImGui::Image(Tex(srv), ImVec2(tw, tw * 9 / 16));
+            }
+        }
+    }
     ImGui::SeparatorText("Tarjetas y conectores");
     if (g.devs.empty()) {
         ImGui::TextWrapped("No se ha encontrado ninguna tarjeta DeckLink. Comprueba que los drivers Desktop Video están instalados.");
@@ -349,7 +413,7 @@ static void DevicesPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         // Estado
         if (!d.active) {
             ImGui::TextColored(ImVec4(.6f, .6f, .6f, 1), "Inactivo con el perfil actual");
-        } else if (isIn && InputActive(inId)) {
+        } else if (isIn && g.inputs.count(inId)) {
             auto s = g.inputs[inId]->GetStatus();
             if (s.signal)
                 ImGui::TextColored(ImVec4(.4f, .9f, .4f, 1), "Entrada: %s  TC %s%s", s.modeName.c_str(),
@@ -402,7 +466,7 @@ static void DevicesPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         }
         if (isIn) {
             ImGui::SameLine();
-            if (InputActive(inId) || g.inputErr.count(inId)) {
+            if (g.inputs.count(inId) || g.inputErr.count(inId)) {
                 if (g.inputErr.count(inId) && ImGui::SmallButton("Reintentar"))
                     g.pending.push_back([inId] { OpenInput(inId); });
             }
@@ -421,7 +485,7 @@ static void DevicesPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
             int w = 0, h = 0;
             {
                 std::lock_guard<std::mutex> lk(g.gpu);
-                srv = InputActive(inId) ? g.comp.InputSRV(inId) : nullptr;
+                srv = g.inputs.count(inId) ? g.comp.InputSRV(inId) : nullptr;
                 g.comp.InputSize(inId, w, h);
                 if (srv) { srv->AddRef(); refs.push_back(srv); }
             }
@@ -909,7 +973,13 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
+static bool gNoDialogs = false;  // en la autoprueba no puede haber ventanas modales
+
 static LONG WINAPI CrashHandler(EXCEPTION_POINTERS* e) {
+    if (gNoDialogs) {
+        fprintf(stderr, "excepción 0x%08lX\n", (unsigned long)e->ExceptionRecord->ExceptionCode);
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
     char msg[256];
     snprintf(msg, sizeof(msg), "Rotato ha fallado (excepción 0x%08lX en %p).\nHaz una captura de este mensaje y envíala.",
              (unsigned long)e->ExceptionRecord->ExceptionCode, e->ExceptionRecord->ExceptionAddress);
@@ -917,26 +987,169 @@ static LONG WINAPI CrashHandler(EXCEPTION_POINTERS* e) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
+// ============================================================ autoprueba (CI)
+static void UyvyToRgb(const uint8_t* buf, int rb, int x, int y, float* c) {
+    const uint8_t* t = buf + (size_t)y * rb + (x / 2) * 4;
+    float Y = ((x & 1 ? t[3] : t[1]) - 16.0f) / 219.0f, Cb = (t[0] - 128.0f) / 224.0f, Cr = (t[2] - 128.0f) / 224.0f;
+    c[0] = Y + 1.5748f * Cr; c[1] = Y - 0.1873f * Cb - 0.4681f * Cr; c[2] = Y + 1.8556f * Cb;
+}
+
+static void SaveUyvyPpm(const std::string& path, const uint8_t* buf, int w, int h, int rb, int step) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return;
+    fprintf(f, "P6 %d %d 255\n", w / step, h / step);
+    for (int y = 0; y < h / step; ++y)
+        for (int x = 0; x < w / step; ++x) {
+            float c[3];
+            UyvyToRgb(buf, rb, x * step, y * step, c);
+            uint8_t o[3];
+            for (int k = 0; k < 3; ++k) o[k] = (uint8_t)std::clamp((int)std::lround(c[k] * 255), 0, 255);
+            fwrite(o, 1, 3, f);
+        }
+    fclose(f);
+}
+
+struct SelfTest {
+    std::string dir;
+    FILE* log = nullptr;
+    int fails = 0;
+    void Check(bool ok, const char* what) {
+        if (!ok) ++fails;
+        fprintf(log, "%s  %s\n", ok ? "OK   " : "FALLO", what);
+        fflush(log);
+    }
+};
+
+static bool IsColor(const uint8_t* buf, int rb, int x, int y, float r, float gg, float b) {
+    float c[3];
+    UyvyToRgb(buf, rb, x, y, c);
+    return std::fabs(c[0] - r) < 0.15f && std::fabs(c[1] - gg) < 0.15f && std::fabs(c[2] - b) < 0.15f;
+}
+
+static int RunRenderChecks(SelfTest& st) {
+    const int W = 1920, H = 1080, RB = W * 2;
+    std::vector<uint8_t> buf((size_t)RB * H);
+    std::string e;
+    g.comp.SetOutputSize(W, H, e);
+    auto renderLayout = [&](int idx) {
+        g.uiLayout = idx;
+        SyncToRender();
+        RenderFrame(buf.data(), RB);
+    };
+    // Layout 3 de las plantillas: 2 apiladas, giradas 90° (A a la derecha, B a la izquierda).
+    renderLayout(2);
+    SaveUyvyPpm(st.dir + "/salida_2apiladas.ppm", buf.data(), W, H, RB, 4);
+    st.Check(IsColor(buf.data(), RB, 960, 540, 0, 0, 0), "2 apiladas: hueco central negro");
+    st.Check(IsColor(buf.data(), RB, 40, 540, 0, 0, 0), "2 apiladas: margen izquierdo negro");
+    // Giro horario: la esquina superior izquierda de la fuente (roja) va arriba a la derecha.
+    st.Check(IsColor(buf.data(), RB, 1744 - 50, 80, 0.9f, 0.1f, 0.1f), "A girada: rojo arriba a la derecha");
+    st.Check(IsColor(buf.data(), RB, 1744 - 50, 1000, 0.1f, 0.9f, 0.1f), "A girada: verde abajo a la derecha");
+    st.Check(IsColor(buf.data(), RB, 784 - 50, 80, 0.9f, 0.1f, 0.1f), "B girada: rojo arriba a la derecha");
+    st.Check(IsColor(buf.data(), RB, 784 - 50, 1000, 0.1f, 0.9f, 0.1f), "B girada: verde abajo a la derecha");
+
+    // Pantalla completa sin giro: la salida debe ser igual a la entrada (ida y vuelta de color).
+    auto pat = MakePattern(0, W, H);
+    for (int sc = 0; sc < 2; ++sc) {
+        g.ui.output.scaler = sc;
+        renderLayout(4);
+        double diff = 0, maxd = 0;
+        for (size_t i = 0; i < buf.size(); ++i) {
+            double d = std::fabs((double)buf[i] - pat[i]);
+            diff += d;
+            maxd = std::max(maxd, d);
+        }
+        diff /= buf.size();
+        char what[128];
+        snprintf(what, sizeof(what), "pantalla completa (%s): diferencia media %.3f, máxima %.0f códigos",
+                 sc ? "píxel exacto" : "Lanczos-3", diff, maxd);
+        st.Check(diff < 0.6, what);
+    }
+    g.ui.output.scaler = 0;
+    SaveUyvyPpm(st.dir + "/salida_completa.ppm", buf.data(), W, H, RB, 4);
+
+    // Recorte por capa: mitad derecha de la entrada B a pantalla completa (debe salir el verde arriba a la derecha).
+    LayoutConfig lc{"prueba recorte", {}};
+    LayerConfig l;
+    l.input = 1;
+    l.cropMode = 2;
+    l.crop[0] = 960; l.crop[1] = 0; l.crop[2] = 960; l.crop[3] = 540;
+    l.fit = FitMode::Stretch;
+    lc.layers.push_back(l);
+    g.ui.layouts.push_back(lc);
+    renderLayout((int)g.ui.layouts.size() - 1);
+    st.Check(IsColor(buf.data(), RB, 1800, 100, 0.1f, 0.9f, 0.1f), "recorte: verde arriba a la derecha");
+    st.Check(!IsColor(buf.data(), RB, 100, 100, 0.9f, 0.1f, 0.1f), "recorte: sin rojo a la izquierda");
+    g.ui.layouts.pop_back();
+    renderLayout(2);
+    return st.fails;
+}
+
+static void SaveBackbuffer(const std::string& path, ID3D11Texture2D* bb) {
+    D3D11_TEXTURE2D_DESC d;
+    bb->GetDesc(&d);
+    d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.MiscFlags = 0;
+    ID3D11Texture2D* st = nullptr;
+    if (FAILED(g.comp.Device()->CreateTexture2D(&d, nullptr, &st))) return;
+    g.comp.Context()->CopyResource(st, bb);
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (SUCCEEDED(g.comp.Context()->Map(st, 0, D3D11_MAP_READ, 0, &m))) {
+        FILE* f = fopen(path.c_str(), "wb");
+        if (f) {
+            fprintf(f, "P6 %u %u 255\n", d.Width, d.Height);
+            for (UINT y = 0; y < d.Height; ++y) {
+                const uint8_t* row = (const uint8_t*)m.pData + (size_t)y * m.RowPitch;
+                for (UINT x = 0; x < d.Width; ++x) fwrite(row + x * 4, 1, 3, f);
+            }
+            fclose(f);
+        }
+        g.comp.Context()->Unmap(st, 0);
+    }
+    st->Release();
+}
+
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     SetUnhandledExceptionFilter(CrashHandler);
     ImGui_ImplWin32_EnableDpiAwareness();
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 1;
 
+    // ---- argumentos: --demo (entradas de prueba), --selftest <carpeta> (CI)
+    SelfTest st;
+    for (int i = 1; i < __argc; ++i) {
+        std::string a = __argv[i];
+        if (a == "--demo") g.demo = true;
+        if (a == "--selftest" && i + 1 < __argc) { st.dir = __argv[++i]; g.demo = true; }
+    }
+    if (!st.dir.empty()) {
+        CreateDirectoryA(st.dir.c_str(), nullptr);
+        st.log = fopen((st.dir + "/resultado.txt").c_str(), "w");
+        if (!st.log) return 3;
+        gNoDialogs = true;
+    }
+
     // ---- configuración
-    g.cfgPath = ExeDir() + "rotato.ini";
+    g.cfgPath = ExeDir() + (g.demo ? "rotato_demo.ini" : "rotato.ini");
     std::string err;
-    if (!LoadConfig(g.cfgPath, g.ui, err)) {
+    if (!LoadConfig(g.cfgPath, g.ui, err) || !st.dir.empty()) {
         g.ui = AppConfig();
         g.ui.layouts = DefaultLayouts();
     }
+    if (g.demo)
+        for (int k = 0; k < 3; ++k)
+            if (!g.ui.inputs.count(k)) {
+                InputConfig ic;
+                ic.name = std::string("Demo ") + (char)('A' + k);
+                g.ui.inputs[k] = ic;
+            }
     g.uiLayout = std::clamp(g.ui.startLayout, 0, (int)g.ui.layouts.size() - 1);
     SyncToRender();
 
     // ---- GPU
     if (!g.comp.Init(err)) {
+        if (st.log) { fprintf(st.log, "FALLO  GPU: %s\n", err.c_str()); fclose(st.log); return 2; }
         MessageBoxA(nullptr, ("No se pudo iniciar la GPU: " + err).c_str(), "Rotato", MB_ICONERROR);
         return 1;
     }
+    if (st.log) st.Check(true, "Direct3D 11 iniciado y shaders compilados");
     g.comp.SetOutputSize(1920, 1080, err);
 
     // ---- ventana
@@ -946,6 +1159,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     gHwnd = CreateWindowW(wc.lpszClassName, L"Rotato", WS_OVERLAPPEDWINDOW, 80, 60, 1600, 940, nullptr, nullptr,
                           hInst, nullptr);
     if (!CreateSwapChain()) {
+        if (st.log) { fprintf(st.log, "FALLO  no se pudo crear la ventana Direct3D\n"); fclose(st.log); return 2; }
         MessageBoxA(nullptr, "No se pudo crear la ventana Direct3D.", "Rotato", MB_ICONERROR);
         return 1;
     }
@@ -985,9 +1199,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     if (g.ui.output.device >= (int)g.devs.size()) g.ui.output.device = -1;
     SyncToRender();
     StartOutput();
+    if (st.log) {
+        RunRenderChecks(st);
+        g.selLayer = 0;
+    }
 
     double lastPreview = 0, lastAutoCheck = 0;
     bool done = false;
+    int frameNo = 0;
     while (!done) {
         WaitForSingleObjectEx(gWait, 50, TRUE);
         MSG msg;
@@ -1069,13 +1288,21 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             g.comp.Context()->ClearRenderTargetView(gRTV, clear);
             ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
             g.comp.Context()->OMSetRenderTargets(0, nullptr, nullptr);
+            if (st.log && ++frameNo == 45) {  // captura de la ventana y fin de la autoprueba
+                ID3D11Texture2D* bb = nullptr;
+                gSwap->GetBuffer(0, IID_PPV_ARGS(&bb));
+                SaveBackbuffer(st.dir + "/ventana.ppm", bb);
+                bb->Release();
+                st.Check(true, "interfaz dibujada durante 45 fotogramas");
+                done = true;
+            }
             gSwap->Present(1, 0);
         }
         for (auto* r : refs) r->Release();
     }
 
     // ---- cierre
-    Save();
+    if (!st.log) Save();
     StopOutput();
     std::vector<int> ids;
     for (auto& [id, in] : g.inputs) ids.push_back(id);
@@ -1089,5 +1316,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     DestroyWindow(gHwnd);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
     CoUninitialize();
+    if (st.log) {
+        fprintf(st.log, "%s\n", st.fails ? "RESULTADO: HAY FALLOS" : "RESULTADO: TODO CORRECTO");
+        fclose(st.log);
+        return st.fails ? 2 : 0;
+    }
     return 0;
 }

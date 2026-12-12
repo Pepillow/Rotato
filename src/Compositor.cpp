@@ -54,6 +54,9 @@ bool Compositor::Init(std::string& err) {
     D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1,
                                    D3D11_SDK_VERSION, &dev_, nullptr, &ctx_);
+    if (FAILED(hr))  // sin GPU (máquinas virtuales): renderizador por software de Windows
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1, D3D11_SDK_VERSION, &dev_,
+                               nullptr, &ctx_);
     if (FAILED(hr)) { err = "no se pudo crear el dispositivo Direct3D 11"; return false; }
 
     ID3DBlob *bvs = nullptr, *bd = nullptr, *bl = nullptr, *be = nullptr;

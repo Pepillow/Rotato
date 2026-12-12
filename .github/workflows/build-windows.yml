@@ -22,6 +22,30 @@ jobs:
       - name: Compilar
         run: cmake --build build --config Release
 
+      - name: Autoprueba (renderizador por software, entradas de prueba)
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $p = Start-Process -FilePath build/Release/rotato.exe -ArgumentList '--selftest','selftest' -PassThru -Wait
+          if (Test-Path selftest/resultado.txt) { Get-Content selftest/resultado.txt } else { Write-Host "sin resultado" }
+          python -m pip install --quiet pillow
+          python -c "
+          import glob, base64, io
+          from PIL import Image
+          for f in glob.glob('selftest/*.ppm'):
+              Image.open(f).save(f[:-4] + '.png')
+          im = Image.open('selftest/ventana.ppm'); im.thumbnail((1280, 1280))
+          b = io.BytesIO(); im.save(b, 'PNG', optimize=True)
+          print('BEGIN_PNG_VENTANA'); print(base64.b64encode(b.getvalue()).decode()); print('END_PNG_VENTANA')
+          "
+          if ($p.ExitCode -ne 0) { Write-Host "La autoprueba ha fallado (código $($p.ExitCode))"; exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: autoprueba
+          path: selftest/*.png
+
       - name: Empaquetar
         shell: pwsh
         run: |
