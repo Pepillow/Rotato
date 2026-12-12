@@ -1482,8 +1482,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             BMDDisplayMode m = AutoMode();
             if (m != g.outMode && HdEquivalent(m) != g.outMode) StartOutput();
         }
-        // En la autoprueba se compone cada fotograma: sin vsync el bucle va mucho más rápido que 30 fps.
-        if (!g.out && (st.log || t - lastPreview > 1.0 / 30)) {
+        // En la autoprueba (renderizador por software, lento) se compone justo antes de cada captura.
+        if (!g.out && (st.log ? frameNo % 30 == 28 : t - lastPreview > 1.0 / 30)) {
             lastPreview = t;
             RenderFrame(nullptr, 0);
         }
