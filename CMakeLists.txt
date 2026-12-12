@@ -35,7 +35,7 @@ add_executable(multiview
     "${DL_GEN}/DeckLinkAPI_i.c")
 
 target_include_directories(multiview PRIVATE src "${DL_GEN}" "${DECKLINK_SDK_DIR}")
-target_compile_definitions(multiview PRIVATE NOMINMAX UNICODE _UNICODE)
+target_compile_definitions(multiview PRIVATE NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(multiview PRIVATE d3d11 d3dcompiler ole32 oleaut32)
 if(MSVC)
     target_compile_options(multiview PRIVATE /utf-8 /W3 /O2)

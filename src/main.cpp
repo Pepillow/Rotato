@@ -104,7 +104,39 @@ struct Shared {
     int layout = 0;
 };
 
+// Si se abrió con doble clic, la consola es solo nuestra: al salir hay que
+// esperar una tecla o la ventana se cierra sin dejar leer el mensaje.
+static bool OwnConsole() {
+    DWORD list[2];
+    return GetConsoleProcessList(list, 2) <= 1;
+}
+
+static void PauseIfOwnConsole() {
+    if (!OwnConsole()) return;
+    printf("\nPulsa una tecla para cerrar...\n");
+    fflush(stdout);
+    _getch();
+}
+
+static LONG WINAPI CrashHandler(EXCEPTION_POINTERS* e) {
+    printf("\n*** El programa ha fallado (excepción 0x%08lX en %p).\n"
+           "*** Haz una captura de esta ventana y envíala.\n",
+           (unsigned long)e->ExceptionRecord->ExceptionCode, e->ExceptionRecord->ExceptionAddress);
+    PauseIfOwnConsole();
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static int RealMain(int argc, char** argv);
+
 int main(int argc, char** argv) {
+    SetUnhandledExceptionFilter(CrashHandler);
+    int r = RealMain(argc, argv);
+    if (r != 0 || (argc > 1 && (std::string(argv[1]) == "--list" || std::string(argv[1]) == "-l")))
+        PauseIfOwnConsole();
+    return r;
+}
+
+static int RealMain(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD cm = 0;
@@ -119,6 +151,7 @@ int main(int argc, char** argv) {
     std::string cfgPath = !arg1.empty() ? arg1 : ExeDir() + "multiview.ini";
     Shared sh;
     std::string err;
+    printf("Rotato 0.1  |  configuración: %s\n\n", cfgPath.c_str());
     if (!LoadConfig(cfgPath, sh.cfg, err)) { printf("Config: %s\n", err.c_str()); return 1; }
     sh.layout = sh.cfg.startLayout;
     PrintDevices(devs);
@@ -138,7 +171,12 @@ int main(int argc, char** argv) {
         if (!in->Start(err)) { printf("Entrada %d: %s\n", id, err.c_str()); in->Release(); continue; }
         inputs[id] = in;
     }
-    if (inputs.empty()) { printf("No hay entradas activas.\n"); return 1; }
+    if (inputs.empty()) {
+        printf("\nNo hay entradas activas. Revisa en multiview.ini que los números de [input] coinciden\n"
+               "con la lista de arriba y, en Desktop Video Setup, que la tarjeta está en un perfil\n"
+               "con esos conectores como entradas (Duo 2: 4 sub-dispositivos half duplex).\n");
+        return 1;
+    }
 
     // ---- formato de salida
     if (!devOk(sh.cfg.output.device)) { printf("Salida: dispositivo %d no existe\n", sh.cfg.output.device); return 1; }
