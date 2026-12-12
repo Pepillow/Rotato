@@ -43,11 +43,14 @@ El ejecutable queda en `build\Release\multiview.exe`, con `multiview.ini` al lad
 |---|---|
 | 1-9 | Cambiar de layout |
 | s | Alternar escalado Lanczos-3 / píxel exacto |
+| f | Guardar un fotograma de cada entrada (`entrada_N.bmp`) para medir recortes |
 | + / - | Más o menos pre-enfoque |
 | r | Recargar `multiview.ini` sin parar la salida (recortes, zoom, layouts, pre-enfoque) |
 | q | Salir |
 
 **Monitor girado:** el layout 3 está pensado para girar el monitor 90° a la izquierda (la parte de arriba del panel queda a la izquierda). Si lo giras hacia el otro lado, cambia `rot=90` por `rot=270` e intercambia las dos celdas.
+
+**Varias imágenes desde una sola entrada (por ejemplo, Livegrade):** si una salida de Livegrade (Library/multiview) trae dos cámaras en un mismo cuadro, ya con el look, conéctala a una entrada y crea una capa por cámara con su propio recorte (`croppx=x,y,w,h` en píxeles o `crop=` en fracciones). Cada capa se gira y se coloca por separado. Pulsa `f` para guardar `entrada_N.bmp` y medir los píxeles en cualquier editor de imagen. El layout 6 del `.ini` es un ejemplo. Ten en cuenta que esas imágenes ya vienen reducidas por Livegrade (960×540 en un side by side), así que en el layout girado se amplían un poco (×1,125), y que la latencia de Livegrade se suma a la de Rotato.
 
 **Menús de cámara:** en cada `[input]`, `zoom = 1.08` recorta un 8 % centrado. Para un recorte exacto usa `crop = x y ancho alto`.
 

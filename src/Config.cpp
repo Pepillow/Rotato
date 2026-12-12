@@ -20,7 +20,7 @@ static std::string Lower(std::string s) {
 static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
     std::istringstream ss(v);
     if (!(ss >> l.input >> l.cell[0] >> l.cell[1] >> l.cell[2] >> l.cell[3])) {
-        err = "capa mal formada: '" + v + "' (formato: entrada x y w h [rot=90] [fit|fill|stretch])";
+        err = "capa mal formada: '" + v + "' (formato: entrada x y w h [rot=90] [crop=..|croppx=..] [fit|fill|stretch])";
         return false;
     }
     std::string tok;
@@ -31,6 +31,16 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
             r = ((r % 360) + 360) % 360;
             if (r % 90 != 0) { err = "rotación no válida: " + tok; return false; }
             l.rotation = r;
+        } else if (tok.rfind("crop=", 0) == 0 || tok.rfind("croppx=", 0) == 0) {
+            bool px = tok.rfind("croppx=", 0) == 0;
+            std::string v2 = tok.substr(px ? 7 : 5);
+            for (auto& ch : v2) if (ch == ',') ch = ' ';
+            std::istringstream cs(v2);
+            if (!(cs >> l.crop[0] >> l.crop[1] >> l.crop[2] >> l.crop[3]) || l.crop[2] <= 0 || l.crop[3] <= 0) {
+                err = "recorte mal formado: " + tok + " (usa crop=x,y,w,h o croppx=x,y,w,h)";
+                return false;
+            }
+            l.cropMode = px ? 2 : 1;
         } else if (tok == "fit") l.fit = FitMode::Fit;
         else if (tok == "fill") l.fit = FitMode::Fill;
         else if (tok == "stretch") l.fit = FitMode::Stretch;
@@ -127,7 +137,17 @@ bool PlaceLayer(const LayerConfig& layer, const InputConfig& input,
                 int srcW, int srcH, int outW, int outH, LayerPlacement& o) {
     if (srcW <= 0 || srcH <= 0) return false;
     float crop[4];
-    for (int i = 0; i < 4; ++i) crop[i] = input.crop[i];
+    for (int i = 0; i < 4; ++i) crop[i] = layer.cropMode ? layer.crop[i] : input.crop[i];
+    if (layer.cropMode == 2) {  // píxeles -> normalizado
+        crop[0] /= srcW; crop[2] /= srcW;
+        crop[1] /= srcH; crop[3] /= srcH;
+    }
+    // no salirse de la imagen
+    crop[0] = std::clamp(crop[0], 0.0f, 1.0f);
+    crop[1] = std::clamp(crop[1], 0.0f, 1.0f);
+    crop[2] = std::clamp(crop[2], 1e-4f, 1.0f - crop[0]);
+    crop[3] = std::clamp(crop[3], 1e-4f, 1.0f - crop[1]);
+    if (crop[2] <= 1e-4f || crop[3] <= 1e-4f) return false;
     bool swap = layer.rotation == 90 || layer.rotation == 270;
 
     float cx = layer.cell[0] * outW, cy = layer.cell[1] * outH;

@@ -69,6 +69,35 @@ static void PrintDevices(const std::vector<IDeckLink*>& devs) {
     if (devs.empty()) printf("  ninguno. ¿Está instalado Desktop Video?\n");
 }
 
+// Guarda un fotograma UYVY como BMP (para medir en píxeles los recortes croppx=).
+static bool SaveBmp(const std::string& path, const uint8_t* uyvy, int w, int h, int rowBytes) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const int stride = (w * 3 + 3) & ~3;
+    const uint32_t dataSize = (uint32_t)stride * h, fileSize = 54 + dataSize;
+    uint8_t hdr[54] = {'B', 'M'};
+    auto put32 = [&](int off, uint32_t v) { for (int i = 0; i < 4; ++i) hdr[off + i] = (uint8_t)(v >> (8 * i)); };
+    put32(2, fileSize); put32(10, 54); put32(14, 40); put32(18, (uint32_t)w); put32(22, (uint32_t)h);
+    hdr[26] = 1; hdr[28] = 24; put32(34, dataSize);
+    fwrite(hdr, 1, 54, f);
+    std::vector<uint8_t> line(stride, 0);
+    auto c8 = [](float v) { return (uint8_t)std::clamp((int)std::lround(v * 255.0f), 0, 255); };
+    for (int y = h - 1; y >= 0; --y) {  // BMP va de abajo arriba
+        const uint8_t* s = uyvy + (size_t)y * rowBytes;
+        for (int x = 0; x < w; ++x) {
+            const uint8_t* t = s + (x / 2) * 4;
+            float Y = ((x & 1 ? t[3] : t[1]) - 16.0f) / 219.0f;
+            float Cb = (t[0] - 128.0f) / 224.0f, Cr = (t[2] - 128.0f) / 224.0f;
+            line[x * 3 + 2] = c8(Y + 1.5748f * Cr);
+            line[x * 3 + 1] = c8(Y - 0.1873f * Cb - 0.4681f * Cr);
+            line[x * 3 + 0] = c8(Y + 1.8556f * Cb);
+        }
+        fwrite(line.data(), 1, stride, f);
+    }
+    fclose(f);
+    return true;
+}
+
 struct Shared {
     std::mutex m;
     AppConfig cfg;
@@ -185,6 +214,16 @@ int main(int argc, char** argv) {
             else if (c == '+') sh.cfg.output.sharpen = std::min(2.0f, sh.cfg.output.sharpen + 0.1f);
             else if (c == '-') sh.cfg.output.sharpen = std::max(0.0f, sh.cfg.output.sharpen - 0.1f);
             else if (c == 's' || c == 'S') sh.cfg.output.scaler = 1 - sh.cfg.output.scaler;
+            else if (c == 'f' || c == 'F') {
+                msg = "Fotogramas guardados:";
+                for (auto& [id, in] : inputs) {
+                    in->WithLatestFrame(~0ull, [&](const uint8_t* p, int w, int h, int rb, bool) {
+                        std::string fn = ExeDir() + "entrada_" + std::to_string(id) + ".bmp";
+                        if (SaveBmp(fn, p, w, h, rb))
+                            msg += "\n  " + fn + "  (" + std::to_string(w) + "x" + std::to_string(h) + ")";
+                    });
+                }
+            }
             else if (c == 'r' || c == 'R') {
                 AppConfig nc;
                 if (LoadConfig(cfgPath, nc, err)) {
@@ -227,7 +266,7 @@ int main(int argc, char** argv) {
                    st.signal ? "OK" : "SIN SEÑAL", st.signal ? st.modeName.c_str() : "-", st.timecode.c_str(),
                    st.interlaced ? "(entrelazado)" : "", warn);
         }
-        printf("\nTeclas: 1-%zu layout   s escalado   +/- pre-enfoque   r recargar config   q salir\n", sh.cfg.layouts.size());
+        printf("\nTeclas: 1-%zu layout   s escalado   +/- pre-enfoque   f foto de entradas   r recargar config   q salir\n", sh.cfg.layouts.size());
         if (!msg.empty()) printf("\n%s\n", msg.c_str());
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
