@@ -113,6 +113,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
         } else if (section == "layout") {
             LayoutConfig& L = c.layouts.back();
             if (key == "name") L.name = val;
+            else if (key == "preset") L.preset = atoi(val.c_str());
             else if (key == "layer") {
                 LayerConfig l;
                 if (!ParseLayer(val, l, e)) { err = "línea " + std::to_string(lineNo) + ": " + e; return false; }
@@ -120,9 +121,17 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             }
         } else if (section == "general") {
             if (key == "start_layout") c.startLayout = std::max(0, atoi(val.c_str()) - 1);
+            else if (key == "autopreview") c.autoPreview = atoi(val.c_str()) != 0;
+            else if (key == "released") {
+                std::istringstream rs(val);
+                int d;
+                while (rs >> d) c.released.push_back(d);
+            }
         }
     }
     if (c.layouts.empty()) c.layouts = DefaultLayouts();
+    for (auto& L : c.layouts)
+        for (auto& l : L.layers) ClampCell(l.cell);
     if (c.startLayout >= (int)c.layouts.size()) c.startLayout = 0;
     cfg = c;
     return true;
@@ -194,7 +203,9 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     FILE* f = fopen(tmp.c_str(), "w");
     if (!f) return false;
     fprintf(f, "; Rotato - configuración (se guarda sola desde la aplicación)\n\n");
-    fprintf(f, "[general]\nstart_layout = %d\n\n", c.startLayout + 1);
+    fprintf(f, "[general]\nstart_layout = %d\nautopreview = %d\nreleased =", c.startLayout + 1, c.autoPreview ? 1 : 0);
+    for (int d : c.released) fprintf(f, " %d", d);
+    fprintf(f, "\n\n");
     const char* scaler = c.output.scaler == 1 ? "pixel" : "lanczos";
     fprintf(f, "[output]\ndevice = %d\nmode = %s\npreroll = %d\nsharpen = %.2f\nscaler = %s\nantiring = %.2f\n\n",
             c.output.device, c.output.mode.c_str(), c.output.preroll, c.output.sharpen, scaler, c.output.antiRing);
@@ -204,7 +215,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         fprintf(f, "crop = %.5f %.5f %.5f %.5f\n\n", in.crop[0], in.crop[1], in.crop[2], in.crop[3]);
     }
     for (auto& L : c.layouts) {
-        fprintf(f, "[layout]\nname = %s\n", L.name.c_str());
+        fprintf(f, "[layout]\nname = %s\npreset = %d\n", L.name.c_str(), L.preset);
         for (auto& l : L.layers) {
             fprintf(f, "layer = %d  %.5f %.5f %.5f %.5f  rot=%d %s", l.input, l.cell[0], l.cell[1], l.cell[2],
                     l.cell[3], l.rotation, FitName(l.fit));
@@ -219,6 +230,14 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     return std::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
+void ClampCell(float* c) {
+    const float minS = 0.02f;
+    c[2] = std::clamp(c[2], minS, 1.0f);
+    c[3] = std::clamp(c[3], minS, 1.0f);
+    c[0] = std::clamp(c[0], 0.0f, 1.0f - c[2]);
+    c[1] = std::clamp(c[1], 0.0f, 1.0f - c[3]);
+}
+
 static LayerConfig L(int in, float x, float y, float w, float h, int rot = 0) {
     LayerConfig l;
     l.input = in;
@@ -227,13 +246,41 @@ static LayerConfig L(int in, float x, float y, float w, float h, int rot = 0) {
     return l;
 }
 
+static const char* kPresetNames[] = {"Side by side", "Quad", "2 apiladas (monitor vertical)",
+                                     "3 apiladas (monitor vertical)", "Pantalla completa"};
+int PresetCount() { return 5; }
+const char* PresetName(int k) { return (k >= 0 && k < 5) ? kPresetNames[k] : "Propio"; }
+
+LayoutConfig PresetLayout(int k) {
+    LayoutConfig v;
+    v.name = PresetName(k);
+    v.preset = k;
+    const float t = 1 / 3.f;
+    switch (k) {
+        case 0: v.layers = {L(0, 0, 0, .5f, 1), L(1, .5f, 0, .5f, 1)}; break;
+        case 1: v.layers = {L(0, 0, 0, .5f, .5f), L(1, .5f, 0, .5f, .5f), L(2, 0, .5f, .5f, .5f), L(3, .5f, .5f, .5f, .5f)}; break;
+        // Monitor girado 90° a la izquierda: la parte de arriba del monitor queda a la derecha de la señal.
+        case 2: v.layers = {L(0, .5f, 0, .5f, 1, 90), L(1, 0, 0, .5f, 1, 90)}; break;
+        case 3: v.layers = {L(0, 2 * t, 0, t, 1, 90), L(1, t, 0, t, 1, 90), L(2, 0, 0, t, 1, 90)}; break;
+        default: v.layers = {L(0, 0, 0, 1, 1)}; break;
+    }
+    return v;
+}
+
+void GridGeometry(std::vector<LayerConfig>& layers) {
+    int n = (int)layers.size();
+    if (!n) return;
+    int cols = (int)std::ceil(std::sqrt((double)n)), rows = (n + cols - 1) / cols;
+    for (int i = 0; i < n; ++i) {
+        LayerConfig& l = layers[i];
+        l.cell[0] = (float)(i % cols) / cols; l.cell[1] = (float)(i / cols) / rows;
+        l.cell[2] = 1.0f / cols; l.cell[3] = 1.0f / rows;
+        l.rotation = 0; l.fit = FitMode::Fit;
+    }
+}
+
 std::vector<LayoutConfig> DefaultLayouts() {
     std::vector<LayoutConfig> v;
-    v.push_back({"Side by side", {L(0, 0, 0, .5f, 1), L(1, .5f, 0, .5f, 1)}});
-    v.push_back({"Quad", {L(0, 0, 0, .5f, .5f), L(1, .5f, 0, .5f, .5f), L(2, 0, .5f, .5f, .5f)}});
-    v.push_back({"2 apiladas (monitor vertical)", {L(0, .5f, 0, .5f, 1, 90), L(1, 0, 0, .5f, 1, 90)}});
-    v.push_back({"3 apiladas (monitor vertical)",
-                 {L(0, 2 / 3.f, 0, 1 / 3.f, 1, 90), L(1, 1 / 3.f, 0, 1 / 3.f, 1, 90), L(2, 0, 0, 1 / 3.f, 1, 90)}});
-    v.push_back({"Pantalla completa", {L(0, 0, 0, 1, 1)}});
+    for (int k = 0; k < PresetCount(); ++k) v.push_back(PresetLayout(k));
     return v;
 }

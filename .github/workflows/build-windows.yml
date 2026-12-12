@@ -32,11 +32,11 @@ jobs:
           python -c "
           import glob, base64, io
           from PIL import Image
-          for f in glob.glob('selftest/*.ppm'):
-              Image.open(f).save(f[:-4] + '.png')
-          im = Image.open('selftest/ventana.ppm'); im.thumbnail((1280, 1280))
-          b = io.BytesIO(); im.save(b, 'PNG', optimize=True)
-          print('BEGIN_PNG_VENTANA'); print(base64.b64encode(b.getvalue()).decode()); print('END_PNG_VENTANA')
+          for f in sorted(glob.glob('selftest/*.ppm')):
+              im = Image.open(f); im.save(f[:-4] + '.png')
+              if 'ventana' in f:
+                  b = io.BytesIO(); im.save(b, 'PNG', optimize=True)
+                  print('BEGIN_PNG ' + f[9:-4]); print(base64.b64encode(b.getvalue()).decode()); print('END_PNG')
           "
           if ($p.ExitCode -ne 0) { Write-Host "La autoprueba ha fallado (código $($p.ExitCode))"; exit 1 }
 

@@ -27,7 +27,10 @@ struct LayerConfig {
 struct LayoutConfig {
     std::string name;
     std::vector<LayerConfig> layers;
+    int preset = -1;               // plantilla de origen (para "Restablecer"), -1 = propio
 };
+
+static const int kMaxInputs = 8;   // entradas globales: Entrada 1..8
 
 struct OutputConfig {
     int device = -1;
@@ -43,7 +46,18 @@ struct AppConfig {
     std::map<int, InputConfig> inputs;
     std::vector<LayoutConfig> layouts;
     int startLayout = 0;
+    bool autoPreview = true;       // capturar los conectores libres para ver su imagen
+    std::vector<int> released;     // conectores que el usuario ha liberado
 };
+
+// Geometría de la plantilla k aplicada a 'n' capas (para crear y para restablecer).
+LayoutConfig PresetLayout(int k);
+const char* PresetName(int k);
+int PresetCount();
+// Reparte n capas en una rejilla (restablecer un layout propio).
+void GridGeometry(std::vector<LayerConfig>& layers);
+// Mantiene la celda dentro de la salida y con un tamaño mínimo.
+void ClampCell(float* c);
 
 bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err);
 bool SaveConfig(const std::string& path, const AppConfig& cfg);
