@@ -26,8 +26,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item build/Release/multiview.exe out/
-          Copy-Item multiview.ini out/
+          Copy-Item build/Release/rotato.exe out/
           Copy-Item README.md out/LEEME.md
 
       - uses: actions/upload-artifact@v4

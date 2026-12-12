@@ -27,22 +27,32 @@ add_custom_command(
     DEPENDS "${DECKLINK_SDK_DIR}/DeckLinkAPI.idl"
     COMMENT "MIDL: DeckLinkAPI.idl")
 
-add_executable(multiview
+# Dear ImGui (interfaz gráfica), descargado al configurar
+include(FetchContent)
+FetchContent_Declare(imgui
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG v1.91.9
+    GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(imgui)
+set(IMGUI_SOURCES
+    ${imgui_SOURCE_DIR}/imgui.cpp
+    ${imgui_SOURCE_DIR}/imgui_draw.cpp
+    ${imgui_SOURCE_DIR}/imgui_tables.cpp
+    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp)
+
+add_executable(rotato WIN32
     src/main.cpp
     src/Config.cpp
     src/Compositor.cpp
     src/DeckLinkIO.cpp
-    "${DL_GEN}/DeckLinkAPI_i.c")
+    "${DL_GEN}/DeckLinkAPI_i.c"
+    ${IMGUI_SOURCES})
 
-target_include_directories(multiview PRIVATE src "${DL_GEN}" "${DECKLINK_SDK_DIR}")
-target_compile_definitions(multiview PRIVATE NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
-target_link_libraries(multiview PRIVATE d3d11 d3dcompiler ole32 oleaut32)
+target_include_directories(rotato PRIVATE src "${DL_GEN}" "${DECKLINK_SDK_DIR}" ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+target_compile_definitions(rotato PRIVATE NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(rotato PRIVATE d3d11 d3dcompiler dxgi ole32 oleaut32)
 if(MSVC)
-    target_compile_options(multiview PRIVATE /utf-8 /W3 /O2)
+    target_compile_options(rotato PRIVATE /utf-8 /W3 /O2)
 endif()
-
-# Copia la configuración de ejemplo junto al .exe (solo si no existe una ya)
-add_custom_command(TARGET multiview POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -DSRC="${CMAKE_SOURCE_DIR}/multiview.ini"
-            -DDST="$<TARGET_FILE_DIR:multiview>/multiview.ini"
-            -P "${CMAKE_SOURCE_DIR}/cmake/copy_if_missing.cmake")

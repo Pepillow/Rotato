@@ -32,7 +32,15 @@ public:
     void InputSize(int slot, int& w, int& h) const;
 
     // Compone las capas y deja el resultado en UYVY en dst (rowBytes de la tarjeta).
+    // Con dst == nullptr solo compone (para la vista previa sin salida).
     bool Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes);
+
+    ID3D11Device* Device() const { return dev_; }
+    ID3D11DeviceContext* Context() const { return ctx_; }
+    ID3D11ShaderResourceView* OutputSRV() const { return compSRV_; }
+    ID3D11ShaderResourceView* InputSRV(int slot) const { return HasInput(slot) ? inputs_[slot].rgbSRV : nullptr; }
+    int OutputWidth() const { return outW_; }
+    int OutputHeight() const { return outH_; }
 
 private:
     struct InputTex {
@@ -45,6 +53,7 @@ private:
         void Release();
     };
     bool EnsureInput(int slot, int w, int h);
+    void ResetState();
     template <class T> void UpdateCB(ID3D11Buffer* cb, const T& data);
     void ReleaseOutput();
 

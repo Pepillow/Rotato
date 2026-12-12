@@ -4,6 +4,7 @@
 #include <cmath>
 #include <fstream>
 #include <sstream>
+#include <cstdio>
 
 static std::string Trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n");
@@ -121,13 +122,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             if (key == "start_layout") c.startLayout = std::max(0, atoi(val.c_str()) - 1);
         }
     }
-    for (auto& L : c.layouts)
-        for (auto& l : L.layers)
-            if (!c.inputs.count(l.input)) {
-                err = "el layout '" + L.name + "' usa la entrada " + std::to_string(l.input) + ", que no existe";
-                return false;
-            }
-    if (c.layouts.empty()) { err = "no hay ningún [layout]"; return false; }
+    if (c.layouts.empty()) c.layouts = DefaultLayouts();
     if (c.startLayout >= (int)c.layouts.size()) c.startLayout = 0;
     cfg = c;
     return true;
@@ -188,4 +183,57 @@ bool PlaceLayer(const LayerConfig& layer, const InputConfig& input,
     o.kscale[0] = std::max(1.0f, crop[2] * srcW / destS);
     o.kscale[1] = std::max(1.0f, crop[3] * srcH / destT);
     return true;
+}
+
+static const char* FitName(FitMode f) {
+    return f == FitMode::Fill ? "fill" : f == FitMode::Stretch ? "stretch" : "fit";
+}
+
+bool SaveConfig(const std::string& path, const AppConfig& c) {
+    std::string tmp = path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "w");
+    if (!f) return false;
+    fprintf(f, "; Rotato - configuración (se guarda sola desde la aplicación)\n\n");
+    fprintf(f, "[general]\nstart_layout = %d\n\n", c.startLayout + 1);
+    const char* scaler = c.output.scaler == 1 ? "pixel" : "lanczos";
+    fprintf(f, "[output]\ndevice = %d\nmode = %s\npreroll = %d\nsharpen = %.2f\nscaler = %s\nantiring = %.2f\n\n",
+            c.output.device, c.output.mode.c_str(), c.output.preroll, c.output.sharpen, scaler, c.output.antiRing);
+    for (auto& [id, in] : c.inputs) {
+        fprintf(f, "[input %d]\ndevice = %d\n", id, in.device);
+        if (!in.name.empty()) fprintf(f, "name = %s\n", in.name.c_str());
+        fprintf(f, "crop = %.5f %.5f %.5f %.5f\n\n", in.crop[0], in.crop[1], in.crop[2], in.crop[3]);
+    }
+    for (auto& L : c.layouts) {
+        fprintf(f, "[layout]\nname = %s\n", L.name.c_str());
+        for (auto& l : L.layers) {
+            fprintf(f, "layer = %d  %.5f %.5f %.5f %.5f  rot=%d %s", l.input, l.cell[0], l.cell[1], l.cell[2],
+                    l.cell[3], l.rotation, FitName(l.fit));
+            if (l.cropMode == 1) fprintf(f, " crop=%.5f,%.5f,%.5f,%.5f", l.crop[0], l.crop[1], l.crop[2], l.crop[3]);
+            if (l.cropMode == 2) fprintf(f, " croppx=%.1f,%.1f,%.1f,%.1f", l.crop[0], l.crop[1], l.crop[2], l.crop[3]);
+            fprintf(f, "\n");
+        }
+        fprintf(f, "\n");
+    }
+    fclose(f);
+    std::remove(path.c_str());
+    return std::rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+static LayerConfig L(int in, float x, float y, float w, float h, int rot = 0) {
+    LayerConfig l;
+    l.input = in;
+    l.cell[0] = x; l.cell[1] = y; l.cell[2] = w; l.cell[3] = h;
+    l.rotation = rot;
+    return l;
+}
+
+std::vector<LayoutConfig> DefaultLayouts() {
+    std::vector<LayoutConfig> v;
+    v.push_back({"Side by side", {L(0, 0, 0, .5f, 1), L(1, .5f, 0, .5f, 1)}});
+    v.push_back({"Quad", {L(0, 0, 0, .5f, .5f), L(1, .5f, 0, .5f, .5f), L(2, 0, .5f, .5f, .5f)}});
+    v.push_back({"2 apiladas (monitor vertical)", {L(0, .5f, 0, .5f, 1, 90), L(1, 0, 0, .5f, 1, 90)}});
+    v.push_back({"3 apiladas (monitor vertical)",
+                 {L(0, 2 / 3.f, 0, 1 / 3.f, 1, 90), L(1, 1 / 3.f, 0, 1 / 3.f, 1, 90), L(2, 0, 0, 1 / 3.f, 1, 90)}});
+    v.push_back({"Pantalla completa", {L(0, 0, 0, 1, 1)}});
+    return v;
 }

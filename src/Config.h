@@ -46,6 +46,9 @@ struct AppConfig {
 };
 
 bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err);
+bool SaveConfig(const std::string& path, const AppConfig& cfg);
+// Layouts de partida (side by side, quad, apiladas...) sobre las entradas 0,1,2.
+std::vector<LayoutConfig> DefaultLayouts();
 
 // Resultado de colocar una capa: rectángulo destino en píxeles de salida,
 // recorte final de la fuente y factor de escala para el filtro Lanczos.

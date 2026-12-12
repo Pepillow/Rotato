@@ -156,6 +156,18 @@ void Compositor::InputSize(int slot, int& w, int& h) const {
     if (HasInput(slot)) { w = inputs_[slot].w; h = inputs_[slot].h; }
 }
 
+// El contexto se comparte con la interfaz (ImGui): fija todo el estado que usamos.
+void Compositor::ResetState() {
+    ctx_->IASetInputLayout(nullptr);
+    ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx_->VSSetShader(vs_, nullptr, 0);
+    ctx_->GSSetShader(nullptr, nullptr, 0);
+    ctx_->HSSetShader(nullptr, nullptr, 0);
+    ctx_->DSSetShader(nullptr, nullptr, 0);
+    ctx_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    ctx_->OMSetDepthStencilState(nullptr, 0);
+}
+
 static void SetViewport(ID3D11DeviceContext* ctx, int w, int h) {
     D3D11_VIEWPORT vp = {0, 0, (float)w, (float)h, 0, 1};
     ctx->RSSetViewports(1, &vp);
@@ -175,9 +187,7 @@ bool Compositor::UploadInput(int slot, const uint8_t* uyvy, int w, int h, int ro
 
     DecodeCB cb = {{w, h}, interlaced ? 1 : 0, 0};
     UpdateCB(cbDecode_, cb);
-    ctx_->IASetInputLayout(nullptr);
-    ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ctx_->VSSetShader(vs_, nullptr, 0);
+    ResetState();
     ctx_->RSSetState(rsNoScissor_);
     ctx_->OMSetRenderTargets(1, &t.rgbRTV, nullptr);
     SetViewport(ctx_, w, h);
@@ -195,9 +205,7 @@ bool Compositor::Render(const std::vector<LayerDraw>& layers, const RenderOption
     ID3D11ShaderResourceView* nullSRV = nullptr;
     const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};  // RGB 0 -> negro legal (código 16)
 
-    ctx_->IASetInputLayout(nullptr);
-    ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ctx_->VSSetShader(vs_, nullptr, 0);
+    ResetState();
 
     // 1) composición
     ctx_->OMSetRenderTargets(1, &compRTV_, nullptr);
@@ -238,6 +246,8 @@ bool Compositor::Render(const std::vector<LayerDraw>& layers, const RenderOption
     ctx_->Draw(3, 0);
     ctx_->PSSetShaderResources(0, 1, &nullSRV);
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+
+    if (!dst) return true;
 
     // 3) lectura a memoria de la tarjeta
     ctx_->CopyResource(staging_, enc_);

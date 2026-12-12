@@ -97,6 +97,68 @@ bool ModeInfo(IDeckLink* dl, bool output, BMDDisplayMode mode, int& w, int& h,
     return found;
 }
 
+DeviceInfo QueryDeviceInfo(IDeckLink* dl) {
+    DeviceInfo d;
+    BSTR b = nullptr;
+    if (SUCCEEDED(dl->GetDisplayName(&b))) { d.name = BstrToUtf8(b); SysFreeString(b); }
+    b = nullptr;
+    if (SUCCEEDED(dl->GetModelName(&b))) { d.model = BstrToUtf8(b); SysFreeString(b); }
+    IDeckLinkInput* in = nullptr;
+    IDeckLinkOutput* out = nullptr;
+    d.hasInput = SUCCEEDED(dl->QueryInterface(IID_IDeckLinkInput, (void**)&in));
+    d.hasOutput = SUCCEEDED(dl->QueryInterface(IID_IDeckLinkOutput, (void**)&out));
+    if (in) in->Release();
+    if (out) out->Release();
+
+    IDeckLinkProfileAttributes* attr = nullptr;
+    if (SUCCEEDED(dl->QueryInterface(IID_IDeckLinkProfileAttributes, (void**)&attr))) {
+        LONGLONG v = 0;
+        if (SUCCEEDED(attr->GetInt(BMDDeckLinkDuplex, &v))) {
+            switch ((BMDDuplexMode)v) {
+                case bmdDuplexFull: d.duplex = "full duplex"; break;
+                case bmdDuplexHalf: d.duplex = "half duplex"; break;
+                case bmdDuplexSimplex: d.duplex = "simplex"; break;
+                case bmdDuplexInactive: d.duplex = "inactivo"; d.active = false; break;
+                default: break;
+            }
+        }
+        if (SUCCEEDED(attr->GetInt(BMDDeckLinkProfileID, &v))) {
+            switch ((BMDProfileID)v) {
+                case bmdProfileFourSubDevicesHalfDuplex: d.profile = "4 sub-dispositivos half duplex"; break;
+                case bmdProfileTwoSubDevicesFullDuplex: d.profile = "2 sub-dispositivos full duplex"; break;
+                case bmdProfileTwoSubDevicesHalfDuplex: d.profile = "2 sub-dispositivos half duplex"; break;
+                case bmdProfileOneSubDeviceFullDuplex: d.profile = "1 sub-dispositivo full duplex"; break;
+                case bmdProfileOneSubDeviceHalfDuplex: d.profile = "1 sub-dispositivo half duplex"; break;
+                default: break;
+            }
+        }
+        attr->Release();
+    }
+
+    IDeckLinkStatus* st = nullptr;
+    if (SUCCEEDED(dl->QueryInterface(IID_IDeckLinkStatus, (void**)&st))) {
+        LONGLONG v = 0;
+        if (SUCCEEDED(st->GetInt(bmdDeckLinkStatusBusy, &v))) {
+            d.busyCapture = (v & bmdDeviceCaptureBusy) != 0;
+            d.busyPlayback = (v & bmdDevicePlaybackBusy) != 0;
+        }
+        BOOL locked = FALSE;
+        if (d.hasInput && SUCCEEDED(st->GetFlag(bmdDeckLinkStatusVideoInputSignalLocked, &locked))) {
+            d.signalKnown = true;
+            d.signalLocked = locked != FALSE;
+        }
+        if (d.hasInput && d.signalLocked && SUCCEEDED(st->GetInt(bmdDeckLinkStatusDetectedVideoInputMode, &v))) {
+            int w, h;
+            BMDTimeValue du;
+            BMDTimeScale sc;
+            std::string name;
+            if (ModeInfo(dl, false, (BMDDisplayMode)v, w, h, du, sc, name)) d.detectedMode = name;
+        }
+        st->Release();
+    }
+    return d;
+}
+
 // =================================================================== entrada
 InputDevice::InputDevice(int slot, IDeckLink* dl, std::string label)
     : slot_(slot), label_(std::move(label)), dl_(dl) {

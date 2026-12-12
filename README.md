@@ -1,76 +1,56 @@
-# Rotato — multiview por software, prototipo 0.1 (Windows + DeckLink Duo 2)
+# Rotato — multiview por software (Windows, tarjetas Blackmagic DeckLink)
 
-Toma varias entradas SDI, las compone en la GPU como quieras (side by side, quad, giradas 90° y apiladas…) y saca el resultado limpio por una salida SDI de la propia tarjeta. No usa las salidas de vídeo del ordenador.
+Toma varias entradas SDI, o una sola con varias cámaras dentro (por ejemplo, una salida multiview de Livegrade), y las compone en la GPU como quieras: side by side, quad, giradas 90° y apiladas para un monitor en vertical… El resultado sale limpio por una salida SDI de la propia tarjeta.
 
-## Qué hace esta versión
+## Descargar
 
-- Hasta 3 entradas + 1 salida con la Duo 2 (con tarjetas más grandes, más entradas).
-- Detección automática del formato de cada entrada: 23,98 / 24 / 25 / 29,97 / 30 / 50 / 59,94 / 60, progresivo, PsF o entrelazado. Si una cámara cambia de formato, la entrada se readapta sola.
-- Desentrelazado automático para fuentes 1080i.
-- Layouts con posición, tamaño, recorte/zoom y rotación 0/90/180/270 por capa. Se cambian en vivo con las teclas 1-9.
-- Escalado Lanczos-3 con anti-ringing: al reducir conserva el detalle fino sin aliasing y al ampliar no crea halos. Hay un modo "píxel exacto" para ampliaciones ×2 (1080→2160) sin ninguna interpolación. No se usan escaladores con IA a propósito: inventan detalle y pueden hacer que un plano desenfocado parezca enfocado.
-- Pre-enfoque ajustable en vivo (+/-), para compensar el reescalador de un monitor 4K que recibe 1080.
-- Timecode RP188 de cada entrada, mostrado en la consola.
-- Contadores de fotogramas tardíos o perdidos, y tiempo de render por fotograma.
+Cada vez que se sube código, GitHub compila Rotato automáticamente. En el repositorio, entra en **Actions**, abre la ejecución más reciente de "Compilar Windows" y descarga **Artifacts → Rotato-windows**. Descomprime el zip y abre `rotato.exe`.
 
-## Descargar el programa ya compilado
+Solo necesitas los drivers **Desktop Video** de Blackmagic. No hace falta configurar la tarjeta: Rotato lee el perfil que tenga activo.
 
-Cada vez que se sube código, GitHub lo compila para Windows automáticamente. En el repositorio, entra en **Actions** → la ejecución más reciente de "Compilar Windows" → **Artifacts** → `Rotato-windows`. Descomprime el zip: dentro están `multiview.exe` y `multiview.ini`. Solo necesitas tener instalados los drivers Desktop Video.
+## Uso
 
-## 1. Preparación para compilar tú mismo (opcional)
+La ventana tiene tres zonas.
 
-1. **Drivers Desktop Video** de Blackmagic instalados (ya los tendrás).
-2. **Desktop Video SDK**: no hace falta descargarlo, porque las cabeceras de la versión 16.6 están en `third_party/decklink-sdk` (con su licencia de Blackmagic, que permite redistribuirlas).
-3. **Visual Studio Community (2022 o posterior)** (gratis) con la carga de trabajo "Desarrollo para el escritorio con C++". Ya incluye CMake.
-4. **Configura la Duo 2**: abre *Blackmagic Desktop Video Setup* → Duo 2 → elige el perfil de **4 sub-dispositivos en half duplex**. Así cada conector SDI es un dispositivo independiente.
+**Izquierda: tarjetas y conectores.** Aparecen todos los conectores DeckLink con su estado:
+- *Libre*, y si la tarjeta lo informa, si hay señal y en qué formato.
+- *En uso por otro programa* (por ejemplo, Livegrade capturando o sacando señal).
+- *Entrada* con su formato, timecode y una miniatura en directo.
+- *Salida* con el formato de salida.
 
-## 2. Compilar
+Marca **Entrada** o **Salida** en cada conector. Rotato solo usa los que marques; el resto queda libre para otros programas. A cada entrada puedes ponerle un nombre.
 
-Abre "Developer Command Prompt for VS", ve a esta carpeta y ejecuta:
+**Centro: la salida en directo, que es también el editor.**
+- Haz clic en una capa para seleccionarla, arrástrala para moverla o tira de sus bordes y esquinas para cambiar su tamaño.
+- "Imantar a rejilla" ajusta a mitades, tercios, cuartos y sextos.
+- Las teclas **1-9** cambian de layout en vivo.
 
-```
-compilar.bat
-```
+**Derecha: layouts, capas y salida.**
+- **Layouts:** crea, duplica o borra layouts, o parte de una plantilla (side by side, quad, 2 o 3 apiladas en vertical, pantalla completa).
+- **Capa seleccionada:**
+  - **Entrada:** qué entrada muestra.
+  - **Rotación:** 0, 90, 180 o 270°.
+  - **Encaje:** entera, llenar o estirar.
+  - **Recortar una zona de la entrada:** aparece la imagen de la entrada con un recuadro que puedes mover y redimensionar. Así se separan las cámaras de un multiview de Livegrade o se quitan los menús de cámara. Puedes sacar varias capas de la misma entrada.
+- **Salida:**
+  - **Formato:** automático (sigue a la primera entrada) o fijo, de 23,98 a 60, en 1080 o 2160.
+  - **Escalado:** Lanczos-3 con anti-ringing, o píxel exacto, ideal para ×2 de 1080 a 2160.
+  - **Pre-enfoque:** para monitores 4K que reciben 1080.
+  - **Preroll:** latencia de la salida.
 
-El ejecutable queda en `build\Release\multiview.exe`, con `multiview.ini` al lado.
+Todo se guarda solo en `rotato.ini`, junto al programa. Al volver a abrir Rotato, reabre las mismas entradas y la misma salida.
 
-## 3. Usar
+## Notas
 
-1. Lista los dispositivos y anota los números:
-   ```
-   build\Release\multiview.exe --list
-   ```
-2. Edita `build\Release\multiview.ini`: qué dispositivo es cada entrada y cuál es la salida (por defecto, entradas 0, 1 y 2 y salida 3). Ahí están también los layouts, explicados.
-3. Ejecuta `multiview.exe`.
+- **Monitor girado:** las plantillas "apiladas" están pensadas para girar el monitor 90° a la izquierda. Si lo giras hacia el otro lado, usa 270° y cambia el orden de las capas.
+- **Cadencias distintas:** una entrada a una cadencia distinta de la de la salida funciona repitiendo o descartando fotogramas. La lista lo avisa.
+- **Interlazado:** las fuentes 1080i se desentrelazan automáticamente.
+- **Latencia:** son unos 2 fotogramas con preroll 2. Si la barra inferior muestra fotogramas tardíos, sube a 3.
+- **Sin IA en el escalado:** a propósito. Inventaría detalle y podría hacer que un plano desenfocado pareciera enfocado.
 
-| Tecla | Acción |
-|---|---|
-| 1-9 | Cambiar de layout |
-| s | Alternar escalado Lanczos-3 / píxel exacto |
-| f | Guardar un fotograma de cada entrada (`entrada_N.bmp`) para medir recortes |
-| + / - | Más o menos pre-enfoque |
-| r | Recargar `multiview.ini` sin parar la salida (recortes, zoom, layouts, pre-enfoque) |
-| q | Salir |
+## Compilar tú mismo (opcional)
 
-**Monitor girado:** el layout 3 está pensado para girar el monitor 90° a la izquierda (la parte de arriba del panel queda a la izquierda). Si lo giras hacia el otro lado, cambia `rot=90` por `rot=270` e intercambia las dos celdas.
-
-**Varias imágenes desde una sola entrada (por ejemplo, Livegrade):** si una salida de Livegrade (Library/multiview) trae dos cámaras en un mismo cuadro, ya con el look, conéctala a una entrada y crea una capa por cámara con su propio recorte (`croppx=x,y,w,h` en píxeles o `crop=` en fracciones). Cada capa se gira y se coloca por separado. Pulsa `f` para guardar `entrada_N.bmp` y medir los píxeles en cualquier editor de imagen. El layout 6 del `.ini` es un ejemplo. Ten en cuenta que esas imágenes ya vienen reducidas por Livegrade (960×540 en un side by side), así que en el layout girado se amplían un poco (×1,125), y que la latencia de Livegrade se suma a la de Rotato.
-
-**Menús de cámara:** en cada `[input]`, `zoom = 1.08` recorta un 8 % centrado. Para un recorte exacto usa `crop = x y ancho alto`.
-
-## 4. Medir la latencia
-
-Pon un cronómetro con milésimas en una pantalla y apunta una cámara hacia él. Haz una foto que recoja a la vez el cronómetro real y el monitor de salida del multiview. La diferencia entre los dos es la latencia total: cámara + multiview + monitor. Compárala con la misma cámara conectada directamente al monitor; la diferencia es lo que añade el programa.
-
-- `preroll = 2` es lo más bajo que suele funcionar estable. Si los contadores "tarde/perdidos" suben, prueba con 3.
-- El tiempo de render que aparece en pantalla debería estar muy por debajo de 1 ms en cualquier gráfica moderna.
-
-## Limitaciones conocidas de esta versión
-
-- La salida usa la cadencia de la primera entrada (o la fija que pongas). Las entradas a otra cadencia repiten o descartan fotogramas, y la consola lo avisa.
-- Trabaja en 8 bits YUV. El paso a 10 bits está previsto.
-- No hay etiquetas ni timecode grabados sobre la imagen todavía, solo en la consola.
-- No hay alineación por timecode. Ahora mismo el modo es de mínima latencia: cada entrada muestra su último fotograma.
+Necesitas Visual Studio Community (2022 o posterior) con "Desarrollo para el escritorio con C++". Abre "Developer Command Prompt for VS" en esta carpeta y ejecuta `compilar.bat`. Las cabeceras del Desktop Video SDK 16.6 están incluidas en `third_party/decklink-sdk`, con la licencia de Blackmagic que permite redistribuirlas. La interfaz (Dear ImGui) se descarga sola al compilar.
 
 ## Siguientes pasos
 
@@ -79,12 +59,12 @@ Pon un cronómetro con milésimas en una pantalla y apunta una cámara hacia él
 3. Pipeline en 10 bits.
 4. Modo "alineado por timecode".
 5. Soporte AJA (SDK NTV2).
-6. Interfaz gráfica para editar layouts arrastrando.
-7. Versión nativa macOS: la configuración y la capa DeckLink se reutilizan; el compositor pasa de Direct3D a Metal.
+6. Varias salidas con layouts distintos.
+7. Versión nativa macOS (Metal + SwiftUI).
 
-## Estructura del código
+## Código
 
-- `src/Config.*`: lectura de la configuración y geometría de las capas. Es portable y se reutiliza en macOS.
-- `src/DeckLinkIO.*`: captura y salida con la API DeckLink, que es casi idéntica en macOS.
-- `src/Compositor.*` y `src/Shaders.h`: composición en GPU (Direct3D 11 y HLSL), la parte que se reescribe en Metal.
-- `src/main.cpp`: arranque, consola y teclado.
+- `src/main.cpp`: la interfaz y la gestión de dispositivos.
+- `src/Config.*`: configuración y geometría de las capas. Es portable a macOS.
+- `src/DeckLinkIO.*`: captura, salida y estado de los dispositivos DeckLink. La API es casi idéntica en macOS.
+- `src/Compositor.*` y `src/Shaders.h`: composición en GPU (Direct3D 11 y HLSL). Es la parte que se reescribe en Metal.

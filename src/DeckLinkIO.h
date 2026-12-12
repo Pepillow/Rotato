@@ -13,6 +13,22 @@
 #include <vector>
 
 std::string BstrToUtf8(BSTR s);
+
+// Información de un (sub)dispositivo DeckLink, consultable sin ocuparlo.
+struct DeviceInfo {
+    std::string name;            // p. ej. "DeckLink Duo (1)" (igual que en Desktop Video Setup)
+    std::string model;           // p. ej. "DeckLink Duo 2"
+    bool hasInput = false, hasOutput = false;
+    bool active = true;          // false si el perfil actual deja este sub-dispositivo inactivo
+    std::string duplex;          // "half duplex", "full duplex"...
+    std::string profile;         // perfil de la tarjeta
+    bool busyCapture = false;    // alguien (nosotros u otro programa) está capturando
+    bool busyPlayback = false;   // alguien está sacando señal
+    bool signalKnown = false;    // si la tarjeta informa de la señal sin capturar
+    bool signalLocked = false;
+    std::string detectedMode;    // formato detectado, si la tarjeta lo informa
+};
+DeviceInfo QueryDeviceInfo(IDeckLink* dl);
 bool ModeInfo(IDeckLink* dl, bool output, BMDDisplayMode mode, int& w, int& h,
               BMDTimeValue& duration, BMDTimeScale& scale, std::string& name);
 

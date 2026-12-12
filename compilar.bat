@@ -8,4 +8,4 @@ if "%~1"=="" (
 cmake -B build -A x64 -DDECKLINK_SDK_DIR="%~1" || exit /b 1
 cmake --build build --config Release || exit /b 1
 echo.
-echo Listo: build\Release\multiview.exe
+echo Listo: build\Release\rotato.exe
