@@ -1,0 +1,56 @@
+// Configuración y geometría de layouts. Código portable (sin Windows ni DeckLink)
+// para que se pueda reutilizar tal cual en la versión macOS.
+#pragma once
+#include <map>
+#include <string>
+#include <vector>
+
+struct InputConfig {
+    int device = -1;               // índice del dispositivo DeckLink
+    std::string name;              // etiqueta (solo informativa por ahora)
+    float crop[4] = {0, 0, 1, 1};  // x y w h normalizados: zoom para quitar menús de cámara
+};
+
+enum class FitMode { Fit, Fill, Stretch };
+
+struct LayerConfig {
+    int input = 0;                 // id de la entrada ([input N])
+    float cell[4] = {0, 0, 1, 1};  // celda en coordenadas normalizadas de la salida
+    int rotation = 0;              // 0, 90, 180, 270 (sentido horario)
+    FitMode fit = FitMode::Fit;
+};
+
+struct LayoutConfig {
+    std::string name;
+    std::vector<LayerConfig> layers;
+};
+
+struct OutputConfig {
+    int device = -1;
+    std::string mode = "auto";     // "auto" = misma cadencia/formato que la primera entrada
+    int preroll = 2;               // fotogramas en cola en la tarjeta (2 = baja latencia)
+    float sharpen = 0.0f;          // pre-enfoque 0..2 (para monitores 4K que reciben 1080)
+    int scaler = 0;                // 0 = lanczos (Lanczos-3 + anti-ringing), 1 = pixel (píxel exacto)
+    float antiRing = 0.8f;         // 0..1
+};
+
+struct AppConfig {
+    OutputConfig output;
+    std::map<int, InputConfig> inputs;
+    std::vector<LayoutConfig> layouts;
+    int startLayout = 0;
+};
+
+bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err);
+
+// Resultado de colocar una capa: rectángulo destino en píxeles de salida,
+// recorte final de la fuente y factor de escala para el filtro Lanczos.
+struct LayerPlacement {
+    float dest[4];   // x y w h en píxeles de salida (enteros)
+    float crop[4];   // recorte normalizado final de la fuente
+    float kscale[2]; // píxeles de fuente por píxel de destino en ejes s,t (>=1 cuando se reduce)
+    int rotation;
+};
+
+bool PlaceLayer(const LayerConfig& layer, const InputConfig& input,
+                int srcW, int srcH, int outW, int outH, LayerPlacement& out);

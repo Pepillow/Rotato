@@ -1,0 +1,177 @@
+// Shaders HLSL (D3D11, SM 5.0). Se compilan en tiempo de ejecución.
+// En la versión macOS se traducirán casi línea a línea a Metal Shading Language.
+#pragma once
+
+static const char* kShaderSource = R"HLSL(
+
+// Triángulo que cubre toda la pantalla, sin vertex buffer.
+float4 VSMain(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+
+// ---------------------------------------------------------------- decodificar
+// Entrada: UYVY 8 bits empaquetado en una textura RGBA8 de ancho W/2
+//          (R=U, G=Y0, B=V, A=Y1). Salida: RGB lineal-a-código Rec.709 en float16.
+Texture2D<float4> gUYVY : register(t0);
+cbuffer DecodeCB : register(b0) {
+    int2 gSrcSize;
+    int  gInterlaced;
+    int  gPad0;
+};
+
+float3 YuvToRgb(float y, float u, float v) {
+    float Y  = (y * 255.0 - 16.0) / 219.0;
+    float Cb = (u * 255.0 - 128.0) / 224.0;
+    float Cr = (v * 255.0 - 128.0) / 224.0;
+    return float3(Y + 1.5748 * Cr,
+                  Y - 0.1873 * Cb - 0.4681 * Cr,
+                  Y + 1.8556 * Cb);
+}
+
+float3 FetchSrc(int2 p) {
+    p = clamp(p, int2(0, 0), gSrcSize - 1);
+    int tx = p.x >> 1;
+    float4 t = gUYVY.Load(int3(tx, p.y, 0));
+    bool odd = (p.x & 1) != 0;
+    float y = odd ? t.a : t.g;
+    float u = t.r, v = t.b;
+    if (odd) {  // croma interpolado entre muestras (4:2:2 -> 4:4:4)
+        int tx2 = min(tx + 1, gSrcSize.x / 2 - 1);
+        float4 t2 = gUYVY.Load(int3(tx2, p.y, 0));
+        u = 0.5 * (u + t2.r);
+        v = 0.5 * (v + t2.b);
+    }
+    return YuvToRgb(y, u, v);
+}
+
+float4 PSDecode(float4 pos : SV_Position) : SV_Target {
+    int2 p = int2(pos.xy);
+    float3 c = FetchSrc(p);
+    if (gInterlaced != 0) {
+        // desentrelazado sencillo para monitorado: filtro vertical que elimina el "peine"
+        c = 0.5 * c + 0.25 * (FetchSrc(p + int2(0, -1)) + FetchSrc(p + int2(0, 1)));
+    }
+    return float4(c, 1);
+}
+
+// ---------------------------------------------------------------- capas
+// Cada capa se dibuja con scissor = su rectángulo destino. El shader calcula
+// qué punto de la fuente corresponde (rotación + recorte) y lo muestrea.
+//  - Lanczos-3: al reducir, el núcleo se ensancha (kscale) para evitar aliasing
+//    y conservar el detalle fino. Al ampliar, un limitador anti-ringing evita
+//    halos en bordes de alto contraste sin inventar detalle.
+//  - Píxel exacto: vecino más próximo. Ideal para factores enteros (1080->2160):
+//    cada píxel se convierte en un bloque 2x2, sin interpolación.
+Texture2D<float4> gSrc : register(t0);
+cbuffer LayerCB : register(b0) {
+    float4 gDest;     // x y w h en píxeles de salida
+    float4 gCrop;     // x y w h normalizados
+    float2 gSize;     // tamaño de la fuente en píxeles
+    float2 gKScale;   // ensanchamiento del núcleo en ejes s,t
+    int    gRotation; // 0 / 90 / 180 / 270 (horario)
+    int    gScaler;   // 0 = Lanczos-3 + anti-ringing, 1 = píxel exacto
+    float  gAntiRing; // 0..1
+    float  gPad1;
+};
+
+float Lanczos3(float x) {
+    x = abs(x);
+    if (x < 1e-5) return 1.0;
+    if (x >= 3.0) return 0.0;
+    float px = 3.14159265 * x;
+    return 3.0 * sin(px) * sin(px / 3.0) / (px * px);
+}
+
+float4 PSLayer(float4 pos : SV_Position) : SV_Target {
+    float2 uv = (pos.xy - gDest.xy) / gDest.zw;
+    float2 st;
+    if (gRotation == 90)       st = float2(uv.y, 1.0 - uv.x);
+    else if (gRotation == 180) st = 1.0 - uv;
+    else if (gRotation == 270) st = float2(1.0 - uv.y, uv.x);
+    else                       st = uv;
+
+    float2 sp = (gCrop.xy + st * gCrop.zw) * gSize;      // posición continua en la fuente
+    int2 lim0 = int2(floor(gCrop.xy * gSize));
+    int2 lim1 = int2(ceil((gCrop.xy + gCrop.zw) * gSize)) - 1;
+
+    if (gScaler == 1) {
+        int2 p = clamp(int2(floor(sp)), lim0, lim1);
+        return float4(gSrc.Load(int3(p, 0)).rgb, 1);
+    }
+
+    float2 r = 3.0 * gKScale;
+    int2 lo = int2(floor(sp - r));
+    int2 hi = min(int2(ceil(sp + r)), lo + 47);          // tope de seguridad
+
+    float3 acc = 0;
+    float wsum = 0;
+    [loop] for (int y = lo.y; y <= hi.y; ++y) {
+        float wy = Lanczos3((y + 0.5 - sp.y) / gKScale.y);
+        if (wy == 0.0) continue;
+        int yy = clamp(y, lim0.y, lim1.y);
+        [loop] for (int x = lo.x; x <= hi.x; ++x) {
+            float w = wy * Lanczos3((x + 0.5 - sp.x) / gKScale.x);
+            int xx = clamp(x, lim0.x, lim1.x);
+            acc += w * gSrc.Load(int3(xx, yy, 0)).rgb;
+            wsum += w;
+        }
+    }
+    float3 c = acc / max(wsum, 1e-5);
+
+    // Anti-ringing (solo al ampliar): limita al rango de los 4 píxeles vecinos.
+    if (gAntiRing > 0.0 && gKScale.x <= 1.0 && gKScale.y <= 1.0) {
+        int2 b = int2(floor(sp - 0.5));
+        float3 n0 = gSrc.Load(int3(clamp(b,              lim0, lim1), 0)).rgb;
+        float3 n1 = gSrc.Load(int3(clamp(b + int2(1, 0), lim0, lim1), 0)).rgb;
+        float3 n2 = gSrc.Load(int3(clamp(b + int2(0, 1), lim0, lim1), 0)).rgb;
+        float3 n3 = gSrc.Load(int3(clamp(b + int2(1, 1), lim0, lim1), 0)).rgb;
+        float3 mn = min(min(n0, n1), min(n2, n3));
+        float3 mx = max(max(n0, n1), max(n2, n3));
+        c = lerp(c, clamp(c, mn, mx), gAntiRing);
+    }
+    return float4(c, 1);
+}
+
+// ---------------------------------------------------------------- codificar
+// Composición RGB -> UYVY 8 bits Rec.709 rango legal, con pre-enfoque opcional.
+Texture2D<float4> gComp : register(t0);
+cbuffer EncodeCB : register(b0) {
+    int2  gOutSize;
+    float gSharpen;
+    float gPad2;
+};
+
+float3 FetchComp(int2 p) {
+    p = clamp(p, int2(0, 0), gOutSize - 1);
+    return gComp.Load(int3(p, 0)).rgb;
+}
+
+float3 Sharpened(int2 p) {
+    float3 c = FetchComp(p);
+    if (gSharpen <= 0.0) return c;
+    float3 b = 0.25 * (FetchComp(p + int2(1, 0)) + FetchComp(p - int2(1, 0)) +
+                       FetchComp(p + int2(0, 1)) + FetchComp(p - int2(0, 1)));
+    return c + gSharpen * (c - b);
+}
+
+static const float3 kLuma = float3(0.2126, 0.7152, 0.0722);
+
+float4 PSEncode(float4 pos : SV_Position) : SV_Target {
+    int2 p = int2(pos.xy);
+    int2 p0 = int2(p.x * 2, p.y);
+    float3 c0 = Sharpened(p0);
+    float3 c1 = Sharpened(p0 + int2(1, 0));
+    float y0 = dot(c0, kLuma), y1 = dot(c1, kLuma);
+    float3 a = 0.5 * (c0 + c1);
+    float ya = dot(a, kLuma);
+    float cb = (a.b - ya) / 1.8556;
+    float cr = (a.r - ya) / 1.5748;
+    // códigos 0 y 255 están reservados en SDI: se limita a 1..254
+    float Y0 = clamp(16.0 + 219.0 * y0, 1.0, 254.0) / 255.0;
+    float Y1 = clamp(16.0 + 219.0 * y1, 1.0, 254.0) / 255.0;
+    float U  = clamp(128.0 + 224.0 * cb, 1.0, 254.0) / 255.0;
+    float V  = clamp(128.0 + 224.0 * cr, 1.0, 254.0) / 255.0;
+    return float4(U, Y0, V, Y1);
+}
+)HLSL";

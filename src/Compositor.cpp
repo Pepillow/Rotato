@@ -1,0 +1,251 @@
+#include "Compositor.h"
+#include "Shaders.h"
+
+#include <d3dcompiler.h>
+#include <cstring>
+
+template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
+
+struct DecodeCB { int32_t size[2]; int32_t interlaced; int32_t pad; };
+struct LayerCB { float dest[4]; float crop[4]; float size[2]; float kscale[2]; int32_t rotation; int32_t scaler; float antiRing; float pad; };
+struct EncodeCB { int32_t size[2]; float sharpen; float pad; };
+
+void Compositor::InputTex::Release() {
+    SafeRelease(upload); SafeRelease(uploadSRV);
+    SafeRelease(rgb); SafeRelease(rgbRTV); SafeRelease(rgbSRV);
+    w = h = 0;
+}
+
+Compositor::~Compositor() {
+    for (auto& t : inputs_) t.Release();
+    ReleaseOutput();
+    SafeRelease(vs_); SafeRelease(psDecode_); SafeRelease(psLayer_); SafeRelease(psEncode_);
+    SafeRelease(cbDecode_); SafeRelease(cbLayer_); SafeRelease(cbEncode_);
+    SafeRelease(rsScissor_); SafeRelease(rsNoScissor_);
+    SafeRelease(ctx_); SafeRelease(dev_);
+}
+
+static bool Compile(const char* entry, const char* target, ID3DBlob** out, std::string& err) {
+    ID3DBlob* errors = nullptr;
+    HRESULT hr = D3DCompile(kShaderSource, strlen(kShaderSource), "shaders", nullptr, nullptr,
+                            entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &errors);
+    if (FAILED(hr)) {
+        err = std::string("error compilando ") + entry + ": " +
+              (errors ? (const char*)errors->GetBufferPointer() : "?");
+        SafeRelease(errors);
+        return false;
+    }
+    SafeRelease(errors);
+    return true;
+}
+
+static ID3D11Buffer* MakeCB(ID3D11Device* dev, UINT size) {
+    D3D11_BUFFER_DESC d = {};
+    d.ByteWidth = (size + 15) & ~15u;
+    d.Usage = D3D11_USAGE_DYNAMIC;
+    d.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    ID3D11Buffer* b = nullptr;
+    dev->CreateBuffer(&d, nullptr, &b);
+    return b;
+}
+
+bool Compositor::Init(std::string& err) {
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1,
+                                   D3D11_SDK_VERSION, &dev_, nullptr, &ctx_);
+    if (FAILED(hr)) { err = "no se pudo crear el dispositivo Direct3D 11"; return false; }
+
+    ID3DBlob *bvs = nullptr, *bd = nullptr, *bl = nullptr, *be = nullptr;
+    if (!Compile("VSMain", "vs_5_0", &bvs, err) || !Compile("PSDecode", "ps_5_0", &bd, err) ||
+        !Compile("PSLayer", "ps_5_0", &bl, err) || !Compile("PSEncode", "ps_5_0", &be, err)) {
+        SafeRelease(bvs); SafeRelease(bd); SafeRelease(bl); SafeRelease(be);
+        return false;
+    }
+    dev_->CreateVertexShader(bvs->GetBufferPointer(), bvs->GetBufferSize(), nullptr, &vs_);
+    dev_->CreatePixelShader(bd->GetBufferPointer(), bd->GetBufferSize(), nullptr, &psDecode_);
+    dev_->CreatePixelShader(bl->GetBufferPointer(), bl->GetBufferSize(), nullptr, &psLayer_);
+    dev_->CreatePixelShader(be->GetBufferPointer(), be->GetBufferSize(), nullptr, &psEncode_);
+    SafeRelease(bvs); SafeRelease(bd); SafeRelease(bl); SafeRelease(be);
+
+    cbDecode_ = MakeCB(dev_, sizeof(DecodeCB));
+    cbLayer_ = MakeCB(dev_, sizeof(LayerCB));
+    cbEncode_ = MakeCB(dev_, sizeof(EncodeCB));
+
+    D3D11_RASTERIZER_DESC rd = {};
+    rd.FillMode = D3D11_FILL_SOLID;
+    rd.CullMode = D3D11_CULL_NONE;
+    rd.DepthClipEnable = TRUE;
+    dev_->CreateRasterizerState(&rd, &rsNoScissor_);
+    rd.ScissorEnable = TRUE;
+    dev_->CreateRasterizerState(&rd, &rsScissor_);
+
+    if (!vs_ || !psDecode_ || !psLayer_ || !psEncode_ || !cbDecode_ || !cbLayer_ || !cbEncode_ ||
+        !rsScissor_ || !rsNoScissor_) {
+        err = "fallo creando recursos de GPU";
+        return false;
+    }
+    return true;
+}
+
+template <class T> void Compositor::UpdateCB(ID3D11Buffer* cb, const T& data) {
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (SUCCEEDED(ctx_->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        memcpy(m.pData, &data, sizeof(T));
+        ctx_->Unmap(cb, 0);
+    }
+}
+
+static ID3D11Texture2D* MakeTex(ID3D11Device* dev, int w, int h, DXGI_FORMAT fmt, D3D11_USAGE usage,
+                                UINT bind, UINT cpu) {
+    D3D11_TEXTURE2D_DESC d = {};
+    d.Width = w; d.Height = h; d.MipLevels = 1; d.ArraySize = 1;
+    d.Format = fmt; d.SampleDesc.Count = 1;
+    d.Usage = usage; d.BindFlags = bind; d.CPUAccessFlags = cpu;
+    ID3D11Texture2D* t = nullptr;
+    dev->CreateTexture2D(&d, nullptr, &t);
+    return t;
+}
+
+void Compositor::ReleaseOutput() {
+    SafeRelease(comp_); SafeRelease(compRTV_); SafeRelease(compSRV_);
+    SafeRelease(enc_); SafeRelease(encRTV_); SafeRelease(staging_);
+    outW_ = outH_ = 0;
+}
+
+bool Compositor::SetOutputSize(int w, int h, std::string& err) {
+    if (w == outW_ && h == outH_ && comp_) return true;
+    ReleaseOutput();
+    comp_ = MakeTex(dev_, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
+                    D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
+    enc_ = MakeTex(dev_, w / 2, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT,
+                   D3D11_BIND_RENDER_TARGET, 0);
+    staging_ = MakeTex(dev_, w / 2, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_STAGING, 0,
+                       D3D11_CPU_ACCESS_READ);
+    if (!comp_ || !enc_ || !staging_) { err = "no se pudieron crear las texturas de salida"; return false; }
+    dev_->CreateRenderTargetView(comp_, nullptr, &compRTV_);
+    dev_->CreateShaderResourceView(comp_, nullptr, &compSRV_);
+    dev_->CreateRenderTargetView(enc_, nullptr, &encRTV_);
+    outW_ = w; outH_ = h;
+    return true;
+}
+
+bool Compositor::EnsureInput(int slot, int w, int h) {
+    if (slot >= (int)inputs_.size()) inputs_.resize(slot + 1);
+    InputTex& t = inputs_[slot];
+    if (t.w == w && t.h == h && t.rgb) return true;
+    t.Release();
+    t.upload = MakeTex(dev_, w / 2, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DYNAMIC,
+                       D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE);
+    t.rgb = MakeTex(dev_, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
+                    D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
+    if (!t.upload || !t.rgb) { t.Release(); return false; }
+    dev_->CreateShaderResourceView(t.upload, nullptr, &t.uploadSRV);
+    dev_->CreateRenderTargetView(t.rgb, nullptr, &t.rgbRTV);
+    dev_->CreateShaderResourceView(t.rgb, nullptr, &t.rgbSRV);
+    t.w = w; t.h = h;
+    return true;
+}
+
+bool Compositor::HasInput(int slot) const {
+    return slot >= 0 && slot < (int)inputs_.size() && inputs_[slot].rgb != nullptr;
+}
+
+void Compositor::InputSize(int slot, int& w, int& h) const {
+    w = h = 0;
+    if (HasInput(slot)) { w = inputs_[slot].w; h = inputs_[slot].h; }
+}
+
+static void SetViewport(ID3D11DeviceContext* ctx, int w, int h) {
+    D3D11_VIEWPORT vp = {0, 0, (float)w, (float)h, 0, 1};
+    ctx->RSSetViewports(1, &vp);
+}
+
+bool Compositor::UploadInput(int slot, const uint8_t* uyvy, int w, int h, int rowBytes, bool interlaced) {
+    if (w <= 0 || h <= 0 || (w & 1)) return false;
+    if (!EnsureInput(slot, w, h)) return false;
+    InputTex& t = inputs_[slot];
+
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ctx_->Map(t.upload, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return false;
+    const size_t lineBytes = (size_t)w * 2;
+    for (int y = 0; y < h; ++y)
+        memcpy((uint8_t*)m.pData + (size_t)y * m.RowPitch, uyvy + (size_t)y * rowBytes, lineBytes);
+    ctx_->Unmap(t.upload, 0);
+
+    DecodeCB cb = {{w, h}, interlaced ? 1 : 0, 0};
+    UpdateCB(cbDecode_, cb);
+    ctx_->IASetInputLayout(nullptr);
+    ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx_->VSSetShader(vs_, nullptr, 0);
+    ctx_->RSSetState(rsNoScissor_);
+    ctx_->OMSetRenderTargets(1, &t.rgbRTV, nullptr);
+    SetViewport(ctx_, w, h);
+    ctx_->PSSetShader(psDecode_, nullptr, 0);
+    ctx_->PSSetConstantBuffers(0, 1, &cbDecode_);
+    ctx_->PSSetShaderResources(0, 1, &t.uploadSRV);
+    ctx_->Draw(3, 0);
+    ID3D11ShaderResourceView* nullSRV = nullptr;
+    ctx_->PSSetShaderResources(0, 1, &nullSRV);
+    return true;
+}
+
+bool Compositor::Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes) {
+    if (!comp_) return false;
+    ID3D11ShaderResourceView* nullSRV = nullptr;
+    const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};  // RGB 0 -> negro legal (código 16)
+
+    ctx_->IASetInputLayout(nullptr);
+    ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx_->VSSetShader(vs_, nullptr, 0);
+
+    // 1) composición
+    ctx_->OMSetRenderTargets(1, &compRTV_, nullptr);
+    ctx_->ClearRenderTargetView(compRTV_, black);
+    SetViewport(ctx_, outW_, outH_);
+    ctx_->RSSetState(rsScissor_);
+    ctx_->PSSetShader(psLayer_, nullptr, 0);
+    ctx_->PSSetConstantBuffers(0, 1, &cbLayer_);
+    for (const LayerDraw& l : layers) {
+        if (!HasInput(l.slot)) continue;
+        const InputTex& t = inputs_[l.slot];
+        LayerCB cb = {};
+        memcpy(cb.dest, l.dest, sizeof(cb.dest));
+        memcpy(cb.crop, l.crop, sizeof(cb.crop));
+        cb.size[0] = (float)t.w; cb.size[1] = (float)t.h;
+        cb.kscale[0] = l.kscale[0]; cb.kscale[1] = l.kscale[1];
+        cb.rotation = l.rotation;
+        cb.scaler = opt.scaler;
+        cb.antiRing = opt.antiRing;
+        UpdateCB(cbLayer_, cb);
+        D3D11_RECT r = {(LONG)l.dest[0], (LONG)l.dest[1], (LONG)(l.dest[0] + l.dest[2]),
+                        (LONG)(l.dest[1] + l.dest[3])};
+        ctx_->RSSetScissorRects(1, &r);
+        ctx_->PSSetShaderResources(0, 1, &t.rgbSRV);
+        ctx_->Draw(3, 0);
+    }
+    ctx_->PSSetShaderResources(0, 1, &nullSRV);
+
+    // 2) pre-enfoque + RGB -> UYVY
+    ctx_->RSSetState(rsNoScissor_);
+    ctx_->OMSetRenderTargets(1, &encRTV_, nullptr);
+    SetViewport(ctx_, outW_ / 2, outH_);
+    EncodeCB ecb = {{outW_, outH_}, opt.sharpen, 0};
+    UpdateCB(cbEncode_, ecb);
+    ctx_->PSSetShader(psEncode_, nullptr, 0);
+    ctx_->PSSetConstantBuffers(0, 1, &cbEncode_);
+    ctx_->PSSetShaderResources(0, 1, &compSRV_);
+    ctx_->Draw(3, 0);
+    ctx_->PSSetShaderResources(0, 1, &nullSRV);
+    ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+
+    // 3) lectura a memoria de la tarjeta
+    ctx_->CopyResource(staging_, enc_);
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ctx_->Map(staging_, 0, D3D11_MAP_READ, 0, &m))) return false;
+    const size_t lineBytes = (size_t)outW_ * 2;
+    for (int y = 0; y < outH_; ++y)
+        memcpy(dst + (size_t)y * dstRowBytes, (const uint8_t*)m.pData + (size_t)y * m.RowPitch, lineBytes);
+    ctx_->Unmap(staging_, 0);
+    return true;
+}

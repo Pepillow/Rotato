@@ -1,0 +1,111 @@
+// Entradas y salida Blackmagic DeckLink. La API DeckLink es la misma en macOS,
+// así que esta capa se reutiliza casi entera (cambian BSTR -> CFStringRef y la
+// creación del iterador).
+#pragma once
+#include <windows.h>
+#include "DeckLinkAPI_h.h"
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+
+std::string BstrToUtf8(BSTR s);
+bool ModeInfo(IDeckLink* dl, bool output, BMDDisplayMode mode, int& w, int& h,
+              BMDTimeValue& duration, BMDTimeScale& scale, std::string& name);
+
+// ------------------------------------------------------------------ entrada
+class InputDevice final : public IDeckLinkInputCallback {
+public:
+    InputDevice(int slot, IDeckLink* dl, std::string label);
+    ~InputDevice();
+    bool Start(std::string& err);
+    void Stop();
+
+    struct Status {
+        bool signal = false;
+        std::string modeName = "-";
+        BMDDisplayMode mode = bmdModeUnknown;
+        double fps = 0;
+        bool interlaced = false;
+        std::string timecode = "--:--:--:--";
+        uint64_t frames = 0;
+    };
+    Status GetStatus();
+
+    // Llama a f(datos, ancho, alto, rowBytes, entrelazado) si hay un fotograma
+    // más nuevo que 'lastSeq'. Devuelve el número de secuencia actual.
+    uint64_t WithLatestFrame(uint64_t lastSeq,
+                             const std::function<void(const uint8_t*, int, int, int, bool)>& f);
+
+    int Slot() const { return slot_; }
+    const std::string& Label() const { return label_; }
+
+    // IUnknown
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, LPVOID* ppv) override;
+    ULONG STDMETHODCALLTYPE AddRef() override;
+    ULONG STDMETHODCALLTYPE Release() override;
+    // IDeckLinkInputCallback
+    HRESULT STDMETHODCALLTYPE VideoInputFormatChanged(BMDVideoInputFormatChangedEvents events,
+                                                      IDeckLinkDisplayMode* mode,
+                                                      BMDDetectedVideoInputFormatFlags flags) override;
+    HRESULT STDMETHODCALLTYPE VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame,
+                                                     IDeckLinkAudioInputPacket* audio) override;
+
+private:
+    void SetMode(IDeckLinkDisplayMode* mode);
+
+    std::atomic<ULONG> ref_{1};
+    int slot_;
+    std::string label_;
+    IDeckLink* dl_ = nullptr;
+    IDeckLinkInput* in_ = nullptr;
+
+    std::mutex mtx_;
+    std::vector<uint8_t> buf_;
+    int w_ = 0, h_ = 0, rowBytes_ = 0;
+    bool interlaced_ = false;
+    uint64_t seq_ = 0;
+    Status status_;
+};
+
+// ------------------------------------------------------------------ salida
+class OutputDevice final : public IDeckLinkVideoOutputCallback {
+public:
+    using RenderFn = std::function<void(uint8_t* dst, int rowBytes)>;
+    OutputDevice(IDeckLink* dl);
+    ~OutputDevice();
+    bool Start(BMDDisplayMode mode, int preroll, RenderFn render, std::string& err);
+    void Stop();
+    int Width() const { return w_; }
+    int Height() const { return h_; }
+    std::string ModeName() const { return modeName_; }
+    uint64_t Late() const { return late_; }
+    uint64_t Dropped() const { return dropped_; }
+    double LastRenderMs() const { return lastRenderMs_; }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, LPVOID* ppv) override;
+    ULONG STDMETHODCALLTYPE AddRef() override;
+    ULONG STDMETHODCALLTYPE Release() override;
+    HRESULT STDMETHODCALLTYPE ScheduledFrameCompleted(IDeckLinkVideoFrame* frame,
+                                                      BMDOutputFrameCompletionResult result) override;
+    HRESULT STDMETHODCALLTYPE ScheduledPlaybackHasStopped() override;
+
+private:
+    bool RenderAndSchedule(IDeckLinkMutableVideoFrame* frame);
+
+    std::atomic<ULONG> ref_{1};
+    IDeckLink* dl_ = nullptr;
+    IDeckLinkOutput* out_ = nullptr;
+    std::vector<IDeckLinkMutableVideoFrame*> frames_;
+    RenderFn render_;
+    int w_ = 0, h_ = 0;
+    BMDTimeValue duration_ = 0, next_ = 0;
+    BMDTimeScale scale_ = 0;
+    std::string modeName_;
+    std::atomic<bool> running_{false};
+    std::atomic<uint64_t> late_{0}, dropped_{0};
+    std::atomic<double> lastRenderMs_{0};
+};
