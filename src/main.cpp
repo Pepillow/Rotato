@@ -927,7 +927,8 @@ static void SidePanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     if (!L) return;
     char nb[64];
     snprintf(nb, sizeof(nb), "%s", L->name.c_str());
-    if (ImGui::InputText("Nombre", nb, sizeof(nb))) {
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::InputTextWithHint("##nombreLayout", "Nombre del layout", nb, sizeof(nb))) {
         L->name = nb;
         SanitizeName(L->name);
         MarkDirty();

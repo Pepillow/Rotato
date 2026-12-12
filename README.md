@@ -16,33 +16,35 @@ Ejecuta `rotato.exe --demo` (desde una ventana de comandos, o creando un acceso 
 
 La ventana tiene tres zonas.
 
-**Izquierda: tarjetas y conectores.** Aparecen todos los conectores DeckLink con su estado:
-- *Libre*, y si la tarjeta lo informa, si hay señal y en qué formato.
-- *En uso por otro programa* (por ejemplo, Livegrade capturando o sacando señal).
-- *Entrada* con su formato, timecode y una miniatura en directo.
-- *Salida* con el formato de salida.
+**Izquierda: conectores.** Aparecen todos los conectores DeckLink:
+- **Con imagen:** los libres muestran su imagen en directo, con formato y timecode, o "Sin señal".
+- **Ocupados:** los que usa otro programa (por ejemplo Livegrade o DaVinci) salen en gris y Rotato no los toca.
+- **Asignar:** con "Asignar a una entrada…" eliges a qué entrada de Rotato va cada conector (Entrada 1, 2, 3…) y le pones un nombre (Cam A…).
+- **Liberar:** deja de capturar un conector para que lo pueda usar otro programa. Con "Vista previa automática" desactivada, solo se capturan los conectores asignados.
 
-Marca **Entrada** o **Salida** en cada conector. Rotato solo usa los que marques; el resto queda libre para otros programas. A cada entrada puedes ponerle un nombre.
+**Las entradas son globales:** la Entrada 1 es la misma en todos los layouts. Si cambias el conector de la Entrada 1, cambia en todos.
 
 **Centro: la salida en directo, que es también el editor.**
 - Haz clic en una capa para seleccionarla, arrástrala para moverla o tira de sus bordes y esquinas para cambiar su tamaño.
+- Las capas no pueden salir del lienzo.
 - "Imantar a rejilla" ajusta a mitades, tercios, cuartos y sextos.
 - Las teclas **1-9** cambian de layout en vivo.
 
 **Derecha: layouts, capas y salida.**
-- **Layouts:** crea, duplica o borra layouts, o parte de una plantilla (side by side, quad, 2 o 3 apiladas en vertical, pantalla completa).
+- **Layouts:** "Nuevo..." parte de una plantilla (side by side, quad, 2 o 3 apiladas en vertical, pantalla completa) o de un layout vacío. "Restablecer" devuelve posición, tamaño y rotación a los de la plantilla, sin tocar entradas, recortes ni salida.
 - **Capa seleccionada:**
   - **Entrada:** qué entrada muestra.
   - **Rotación:** 0, 90, 180 o 270°.
   - **Encaje:** entera, llenar o estirar.
-  - **Recortar una zona de la entrada:** aparece la imagen de la entrada con un recuadro que puedes mover y redimensionar. Así se separan las cámaras de un multiview de Livegrade o se quitan los menús de cámara. Puedes sacar varias capas de la misma entrada.
+  - **Recortar una zona de la entrada:** aparece la imagen de esa entrada con un recuadro que puedes mover y redimensionar. Así se separan las cámaras de un multiview de Livegrade o se quitan los menús de cámara.
 - **Salida:**
-  - **Formato:** automático (sigue a la primera entrada) o fijo, de 23,98 a 60, en 1080 o 2160.
-  - **Escalado:** Lanczos-3 con anti-ringing, o píxel exacto, ideal para ×2 de 1080 a 2160.
-  - **Pre-enfoque:** para monitores 4K que reciben 1080.
+  - **Conector:** solo ofrece los conectores con salida que no están en uso.
+  - **Formato:** automático (sigue a la primera entrada con señal) o fijo.
+  - **Escalado:** Lanczos-3 o píxel exacto.
+  - **Pre-enfoque.**
   - **Preroll:** latencia de la salida.
 
-Todo se guarda solo en `rotato.ini`, junto al programa. Al volver a abrir Rotato, reabre las mismas entradas y la misma salida.
+Todo se guarda solo en `rotato.ini`, junto al programa.
 
 ## Notas
 
