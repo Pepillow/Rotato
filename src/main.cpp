@@ -132,7 +132,8 @@ int main(int argc, char** argv) {
     std::map<int, InputDevice*> inputs;
     for (auto& [id, ic] : sh.cfg.inputs) {
         if (!devOk(ic.device)) { printf("Entrada %d: dispositivo %d no existe\n", id, ic.device); continue; }
-        if (ic.device == sh.cfg.output.device) { printf("Entrada %d: usa el mismo dispositivo que la salida\n", id); continue; }
+        // Un mismo dispositivo puede ser entrada y salida a la vez si es bidireccional
+        // (p. ej. UltraStudio Mini Replay 12G o un conector en full duplex).
         auto* in = new InputDevice(id, devs[ic.device], ic.name.empty() ? "Entrada " + std::to_string(id) : ic.name);
         if (!in->Start(err)) { printf("Entrada %d: %s\n", id, err.c_str()); in->Release(); continue; }
         inputs[id] = in;
