@@ -2,4 +2,5 @@ build/
 *.zip
 # El SDK de Blackmagic no se sube: cada uno lo descarga de blackmagicdesign.com
 sdk/
+!third_party/decklink-sdk/
 .vs/

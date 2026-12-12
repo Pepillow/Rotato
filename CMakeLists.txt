@@ -4,7 +4,12 @@ project(Multiview C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-set(DECKLINK_SDK_DIR "" CACHE PATH "Carpeta Win/include del Blackmagic Desktop Video SDK")
+# Runtime de C++ estático: el .exe funciona sin instalar el redistribuible de Visual C++
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+# Por defecto usa las cabeceras incluidas en el repositorio (Desktop Video SDK 16.6)
+set(DECKLINK_SDK_DIR "${CMAKE_SOURCE_DIR}/third_party/decklink-sdk/Win/include"
+    CACHE PATH "Carpeta Win/include del Blackmagic Desktop Video SDK")
 if(NOT EXISTS "${DECKLINK_SDK_DIR}/DeckLinkAPI.idl")
     message(FATAL_ERROR
         "No encuentro DeckLinkAPI.idl. Indica la carpeta Win/include del SDK, por ejemplo:\n"

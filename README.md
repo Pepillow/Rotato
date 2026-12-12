@@ -13,10 +13,14 @@ Toma varias entradas SDI, las compone en la GPU como quieras (side by side, quad
 - Timecode RP188 de cada entrada, mostrado en la consola.
 - Contadores de fotogramas tardíos o perdidos, y tiempo de render por fotograma.
 
-## 1. Preparación (una vez)
+## Descargar el programa ya compilado
+
+Cada vez que se sube código, GitHub lo compila para Windows automáticamente. En el repositorio, entra en **Actions** → la ejecución más reciente de "Compilar Windows" → **Artifacts** → `Rotato-windows`. Descomprime el zip: dentro están `multiview.exe` y `multiview.ini`. Solo necesitas tener instalados los drivers Desktop Video.
+
+## 1. Preparación para compilar tú mismo (opcional)
 
 1. **Drivers Desktop Video** de Blackmagic instalados (ya los tendrás).
-2. **Desktop Video SDK**: descárgalo gratis en blackmagicdesign.com → Soporte → "Desktop Video SDK" y descomprímelo. Solo necesitas la carpeta `Win\include`.
+2. **Desktop Video SDK**: no hace falta descargarlo, porque las cabeceras de la versión 16.6 están en `third_party/decklink-sdk` (con su licencia de Blackmagic, que permite redistribuirlas).
 3. **Visual Studio 2022 Community** (gratis) con la carga de trabajo "Desarrollo para el escritorio con C++". Ya incluye CMake.
 4. **Configura la Duo 2**: abre *Blackmagic Desktop Video Setup* → Duo 2 → elige el perfil de **4 sub-dispositivos en half duplex**. Así cada conector SDI es un dispositivo independiente.
 
@@ -25,7 +29,7 @@ Toma varias entradas SDI, las compone en la GPU como quieras (side by side, quad
 Abre "Developer Command Prompt for VS 2022", ve a esta carpeta y ejecuta:
 
 ```
-compilar.bat "C:\ruta\a\Blackmagic DeckLink SDK 15.x\Win\include"
+compilar.bat
 ```
 
 El ejecutable queda en `build\Release\multiview.exe`, con `multiview.ini` al lado.
