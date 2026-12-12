@@ -738,6 +738,8 @@ static LayoutConfig FromPreset(int k) {
 }
 
 static void SidePanel(std::vector<ID3D11ShaderResourceView*>& refs) {
+    ImGui::PushItemWidth(-ImGui::GetFontSize() * 7.5f);  // deja sitio a las etiquetas a la derecha
+    struct PopW { ~PopW() { ImGui::PopItemWidth(); } } popw;
     // ---- layouts
     ImGui::SeparatorText("Layouts");
     for (int i = 0; i < (int)g.ui.layouts.size(); ++i) {
