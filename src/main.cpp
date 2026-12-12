@@ -1263,7 +1263,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         ImGui::Begin("Rotato", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_NoBringToFrontOnFocus);
-        float leftW = 330 * dpi, rightW = 380 * dpi;
+        // Paneles laterales proporcionales: en pantallas pequeñas la vista previa sigue siendo grande.
+        float fullW = ImGui::GetContentRegionAvail().x;
+        float leftW = std::clamp(fullW * 0.2f, 220 * dpi, 330 * dpi);
+        float rightW = std::clamp(fullW * 0.24f, 280 * dpi, 380 * dpi);
         float bodyH = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 1.4f;
         ImGui::BeginChild("izq", ImVec2(leftW, bodyH), ImGuiChildFlags_Borders);
         DevicesPanel(refs);

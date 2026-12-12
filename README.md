@@ -8,6 +8,10 @@ Cada vez que se sube código, GitHub compila Rotato automáticamente. En el repo
 
 Solo necesitas los drivers **Desktop Video** de Blackmagic. No hace falta configurar la tarjeta: Rotato lee el perfil que tenga activo.
 
+## Probar sin tarjeta
+
+Ejecuta `rotato.exe --demo` (desde una ventana de comandos, o creando un acceso directo con ese argumento). Aparecen tres entradas de prueba generadas, así que puedes usar el editor, los layouts y los recortes sin hardware.
+
 ## Uso
 
 La ventana tiene tres zonas.
