@@ -21,12 +21,12 @@ Cada vez que se sube código, GitHub lo compila para Windows automáticamente. E
 
 1. **Drivers Desktop Video** de Blackmagic instalados (ya los tendrás).
 2. **Desktop Video SDK**: no hace falta descargarlo, porque las cabeceras de la versión 16.6 están en `third_party/decklink-sdk` (con su licencia de Blackmagic, que permite redistribuirlas).
-3. **Visual Studio 2022 Community** (gratis) con la carga de trabajo "Desarrollo para el escritorio con C++". Ya incluye CMake.
+3. **Visual Studio Community (2022 o posterior)** (gratis) con la carga de trabajo "Desarrollo para el escritorio con C++". Ya incluye CMake.
 4. **Configura la Duo 2**: abre *Blackmagic Desktop Video Setup* → Duo 2 → elige el perfil de **4 sub-dispositivos en half duplex**. Así cada conector SDI es un dispositivo independiente.
 
 ## 2. Compilar
 
-Abre "Developer Command Prompt for VS 2022", ve a esta carpeta y ejecuta:
+Abre "Developer Command Prompt for VS", ve a esta carpeta y ejecuta:
 
 ```
 compilar.bat
