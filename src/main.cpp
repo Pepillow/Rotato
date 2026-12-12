@@ -105,6 +105,7 @@ struct App {
     bool snap = true;
     bool editCrop = false;
 
+    std::string driverVer;       // versión de Desktop Video instalada
     bool demo = false;           // entradas de prueba generadas (sin tarjeta)
     bool demoUploaded = false;
 } g;
@@ -389,6 +390,13 @@ static void DevicesPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         }
     }
     ImGui::SeparatorText("Tarjetas y conectores");
+    if (!g.driverVer.empty()) {
+        int a = 0, b = 0;
+        sscanf(g.driverVer.c_str(), "%d.%d", &a, &b);
+        ImGui::TextDisabled("Desktop Video %s", g.driverVer.c_str());
+        if (a < 14 || (a == 14 && b < 3))
+            ImGui::TextColored(ImVec4(1, .45f, .45f, 1), "Rotato necesita Desktop Video 14.3 o posterior.");
+    }
     if (g.devs.empty()) {
         ImGui::TextWrapped("No se ha encontrado ninguna tarjeta DeckLink. Comprueba que los drivers Desktop Video están instalados.");
         return;
@@ -428,7 +436,9 @@ static void DevicesPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
             ImGui::TextColored(ImVec4(1, .6f, .3f, 1), "En uso por otro programa (%s)",
                                d.busyCapture ? "captura" : "salida");
         } else if (!isIn && !isOut) {
-            if (d.signalKnown && d.hasInput)
+            if (!d.statusOk)
+                ImGui::TextDisabled("Libre (la tarjeta no informa de su estado)");
+            else if (d.signalKnown && d.hasInput)
                 ImGui::TextDisabled("Libre  |  %s", d.signalLocked
                                                        ? (d.detectedMode.empty() ? "hay señal" : ("señal " + d.detectedMode).c_str())
                                                        : "sin señal");
@@ -498,7 +508,8 @@ static void DevicesPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         ImGui::Separator();
         ImGui::PopID();
     }
-    ImGui::TextDisabled("Solo se usan los conectores que marques;\nel resto queda libre para otros programas.");
+    ImGui::TextWrapped("Solo se usan los conectores que marques; el resto queda libre para otros programas. "
+                       "La imagen en miniatura aparece al marcar un conector como Entrada.");
 }
 
 // Editor visual de la salida: arrastrar para mover, esquinas/bordes para redimensionar.
@@ -1194,6 +1205,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             it->Release();
         }
     }
+    g.driverVer = DriverVersion();
     RefreshInfo();
     // Reabre lo que estaba asignado la última vez (si un conector está ocupado, se avisa en la lista).
     for (auto& [id, ic] : std::map<int, InputConfig>(g.ui.inputs))

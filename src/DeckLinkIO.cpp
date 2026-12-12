@@ -12,16 +12,50 @@
 #define DL_USE_VIDEO_BUFFER 1
 #endif
 
+// ---- Compatibilidad con drivers Desktop Video anteriores a 16.x
+// El SDK 16.6 cambió el identificador (IID) de varias interfaces. Un driver más
+// antiguo (14.3 - 15.x, muy habitual con DaVinci Resolve) solo responde a los IID
+// de la versión 15.3.1. Input, Output, Status y ProfileAttributes tienen los mismos
+// métodos en el mismo orden (o la versión nueva solo añade métodos al final), así
+// que basta con pedir el IID antiguo. IDeckLinkVideoBuffer sí cambió de forma y se
+// trata aparte en FrameAccess.
+template <class T>
+static HRESULT QueryCompat(IUnknown* obj, REFIID iidNew, REFIID iidOld, T** out) {
+    HRESULT hr = obj->QueryInterface(iidNew, (void**)out);
+    if (FAILED(hr)) hr = obj->QueryInterface(iidOld, (void**)out);
+    return hr;
+}
+#define QI_INPUT(o, p) QueryCompat((o), IID_IDeckLinkInput, IID_IDeckLinkInput_v15_3_1, (p))
+#define QI_OUTPUT(o, p) QueryCompat((o), IID_IDeckLinkOutput, IID_IDeckLinkOutput_v15_3_1, (p))
+#define QI_STATUS(o, p) QueryCompat((o), IID_IDeckLinkStatus, IID_IDeckLinkStatus_v15_3_1, (p))
+#define QI_PROFATTR(o, p) QueryCompat((o), IID_IDeckLinkProfileAttributes, IID_IDeckLinkProfileAttributes_v15_3_1, (p))
+
+std::string DriverVersion() {
+    IDeckLinkAPIInformation* info = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_CDeckLinkAPIInformation, nullptr, CLSCTX_ALL, IID_IDeckLinkAPIInformation,
+                                (void**)&info)))
+        return "";
+    LONGLONG v = 0;
+    std::string s;
+    if (SUCCEEDED(info->GetInt(BMDDeckLinkAPIVersion, &v))) {
+        char b[32];
+        snprintf(b, sizeof(b), "%d.%d.%d", (int)((v >> 24) & 0xff), (int)((v >> 16) & 0xff), (int)((v >> 8) & 0xff));
+        s = b;
+    }
+    info->Release();
+    return s;
+}
+
 namespace {
 class FrameAccess {
 public:
     FrameAccess(IDeckLinkVideoFrame* f, bool write) {
 #ifdef DL_USE_VIDEO_BUFFER
         flags_ = write ? bmdBufferAccessWrite : bmdBufferAccessRead;
-        if (SUCCEEDED(f->QueryInterface(IID_IDeckLinkVideoBuffer, (void**)&buf_)) &&
-            SUCCEEDED(buf_->StartAccess(flags_))) {
-            started_ = true;
-            buf_->GetBytes(&p_);
+        if (SUCCEEDED(f->QueryInterface(IID_IDeckLinkVideoBuffer, (void**)&buf_))) {
+            if (SUCCEEDED(buf_->StartAccess(flags_))) { started_ = true; buf_->GetBytes(&p_); }
+        } else if (SUCCEEDED(f->QueryInterface(IID_IDeckLinkVideoBuffer_v15_3_1, (void**)&old_))) {
+            if (SUCCEEDED(old_->StartAccess(flags_))) { started_ = true; old_->GetBytes(&p_); }
         }
 #else
         (void)write;
@@ -30,8 +64,9 @@ public:
     }
     ~FrameAccess() {
 #ifdef DL_USE_VIDEO_BUFFER
-        if (started_) buf_->EndAccess(flags_);
+        if (started_) { if (buf_) buf_->EndAccess(flags_); else old_->EndAccess(flags_); }
         if (buf_) buf_->Release();
+        if (old_) old_->Release();
 #endif
     }
     uint8_t* Bytes() const { return (uint8_t*)p_; }
@@ -40,6 +75,7 @@ private:
     void* p_ = nullptr;
 #ifdef DL_USE_VIDEO_BUFFER
     IDeckLinkVideoBuffer* buf_ = nullptr;
+    IDeckLinkVideoBuffer_v15_3_1* old_ = nullptr;
     BMDBufferAccessFlags flags_;
     bool started_ = false;
 #endif
@@ -71,12 +107,12 @@ bool ModeInfo(IDeckLink* dl, bool output, BMDDisplayMode mode, int& w, int& h,
     IDeckLinkDisplayModeIterator* it = nullptr;
     if (output) {
         IDeckLinkOutput* o = nullptr;
-        if (FAILED(dl->QueryInterface(IID_IDeckLinkOutput, (void**)&o))) return false;
+        if (FAILED(QI_OUTPUT(dl, &o))) return false;
         o->GetDisplayModeIterator(&it);
         o->Release();
     } else {
         IDeckLinkInput* i = nullptr;
-        if (FAILED(dl->QueryInterface(IID_IDeckLinkInput, (void**)&i))) return false;
+        if (FAILED(QI_INPUT(dl, &i))) return false;
         i->GetDisplayModeIterator(&it);
         i->Release();
     }
@@ -105,13 +141,13 @@ DeviceInfo QueryDeviceInfo(IDeckLink* dl) {
     if (SUCCEEDED(dl->GetModelName(&b))) { d.model = BstrToUtf8(b); SysFreeString(b); }
     IDeckLinkInput* in = nullptr;
     IDeckLinkOutput* out = nullptr;
-    d.hasInput = SUCCEEDED(dl->QueryInterface(IID_IDeckLinkInput, (void**)&in));
-    d.hasOutput = SUCCEEDED(dl->QueryInterface(IID_IDeckLinkOutput, (void**)&out));
+    d.hasInput = SUCCEEDED(QI_INPUT(dl, &in));
+    d.hasOutput = SUCCEEDED(QI_OUTPUT(dl, &out));
     if (in) in->Release();
     if (out) out->Release();
 
     IDeckLinkProfileAttributes* attr = nullptr;
-    if (SUCCEEDED(dl->QueryInterface(IID_IDeckLinkProfileAttributes, (void**)&attr))) {
+    if (SUCCEEDED(QI_PROFATTR(dl, &attr))) {
         LONGLONG v = 0;
         if (SUCCEEDED(attr->GetInt(BMDDeckLinkDuplex, &v))) {
             switch ((BMDDuplexMode)v) {
@@ -136,7 +172,9 @@ DeviceInfo QueryDeviceInfo(IDeckLink* dl) {
     }
 
     IDeckLinkStatus* st = nullptr;
-    if (SUCCEEDED(dl->QueryInterface(IID_IDeckLinkStatus, (void**)&st))) {
+    d.statusOk = false;
+    if (SUCCEEDED(QI_STATUS(dl, &st))) {
+        d.statusOk = true;
         LONGLONG v = 0;
         if (SUCCEEDED(st->GetInt(bmdDeckLinkStatusBusy, &v))) {
             d.busyCapture = (v & bmdDeviceCaptureBusy) != 0;
@@ -171,7 +209,7 @@ InputDevice::~InputDevice() {
 }
 
 bool InputDevice::Start(std::string& err) {
-    if (FAILED(dl_->QueryInterface(IID_IDeckLinkInput, (void**)&in_))) {
+    if (FAILED(QI_INPUT(dl_, &in_))) {
         err = "el dispositivo no tiene entrada de vídeo";
         return false;
     }
@@ -299,7 +337,7 @@ OutputDevice::~OutputDevice() {
 
 bool OutputDevice::Start(BMDDisplayMode mode, int preroll, RenderFn render, std::string& err) {
     render_ = std::move(render);
-    if (FAILED(dl_->QueryInterface(IID_IDeckLinkOutput, (void**)&out_))) {
+    if (FAILED(QI_OUTPUT(dl_, &out_))) {
         err = "el dispositivo no tiene salida de vídeo";
         return false;
     }

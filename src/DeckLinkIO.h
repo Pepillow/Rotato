@@ -27,7 +27,10 @@ struct DeviceInfo {
     bool signalKnown = false;    // si la tarjeta informa de la señal sin capturar
     bool signalLocked = false;
     std::string detectedMode;    // formato detectado, si la tarjeta lo informa
+    bool statusOk = false;       // la tarjeta responde a consultas de estado
 };
+// Versión del driver Desktop Video instalado ("15.3.1"...), vacío si no se sabe.
+std::string DriverVersion();
 DeviceInfo QueryDeviceInfo(IDeckLink* dl);
 bool ModeInfo(IDeckLink* dl, bool output, BMDDisplayMode mode, int& w, int& h,
               BMDTimeValue& duration, BMDTimeScale& scale, std::string& name);
