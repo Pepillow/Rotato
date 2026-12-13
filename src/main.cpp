@@ -120,6 +120,7 @@ struct App {
     bool loupe = false;
     int openQuality = -1;        // autoprueba: abrir/cerrar el apartado de calidad
     bool scaleEditOpen = false;  // apartado "Ajustar" del escalado de la capa
+    bool scrollRightEnd = false; // autoprueba: panel derecho desplazado hasta el final
     bool showLeft = true, showRight = true;
     std::set<int> editing;       // entradas desplegadas para elegir conector
     int forceTab = 0;            // pestaña de layout a seleccionar en el próximo fotograma
@@ -2675,6 +2676,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             if (sc.edit == -2) g.renameIdx = sc.layout;  // diálogo de renombrar
             g.openQuality = sc.edit == -3 ? 1 : 0;       // apartado de calidad de salida
             g.scaleEditOpen = sc.edit == -5;              // ajustes de escalado de la capa
+            g.scrollRightEnd = sc.edit == -5;
             if (sc.crop) {  // la capa de delante del side by side, recortando su mitad izquierda
                 LayerConfig& l = g.ui.layouts[sc.layout].layers[sc.sel];
                 l.cropMode = 2;
@@ -2757,6 +2759,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             ImGui::PopStyleColor(3);
             RightPanel(refs);
             rightScrolls = ImGui::GetScrollMaxY() > 0.5f;
+            if (g.scrollRightEnd) ImGui::SetScrollY(ImGui::GetScrollMaxY());  // autoprueba
             ImGui::EndChild();
         }
         StatusBar();
