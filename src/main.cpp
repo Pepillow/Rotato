@@ -2379,15 +2379,14 @@ static void RunRenderChecks(SelfTest& st) {
     // ampliadas x2. Sin nitidez Lanczos las deja en ~0,79 de su amplitud; con el preset
     // Ampliación (nitidez 0,2) deben volver a ~1 sin pasarse. A 1:1 sin nitidez, intactas.
     {
-        const float f = 0.4f;  // ciclos por píxel de la fuente
         std::vector<uint8_t> src((size_t)W * 2 * H);
-        for (int y = 0; y < H; ++y)
-            for (int x = 0; x < W; ++x) {
-                uint8_t* p = &src[(size_t)y * W * 2 + x * 2];
-                p[0] = 128;
-                p[1] = (uint8_t)std::lround(126 + 60 * std::sin(2 * 3.14159265 * f * (x + 0.5)));
-            }
-        auto amplitude = [&](float zoom, int scaler, float sharpen) {
+        auto amplitude = [&](float zoom, int scaler, float sharpen, float f = 0.4f /* ciclos por píxel de la fuente */) {
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    uint8_t* p = &src[(size_t)y * W * 2 + x * 2];
+                    p[0] = 128;
+                    p[1] = (uint8_t)std::lround(126 + 40 * std::sin(2 * 3.14159265 * f * (x + 0.5)));
+                }
             {
                 std::lock_guard<std::mutex> lk(g.gpu);
                 g.comp.UploadInput(15, src.data(), W, H, W * 2, false, 0);
@@ -2420,15 +2419,19 @@ static void RunRenderChecks(SelfTest& st) {
                 for (int k = i + 1; k < 3; ++k) z[i] -= M[i][k] * z[k];
                 z[i] /= M[i][i];
             }
-            return std::hypot(z[0], z[1]) / 60.0;
+            return std::hypot(z[0], z[1]) / 40.0;
         };
         const double a11 = amplitude(1, 0, 0), aL3 = amplitude(2, 0, 0), aL3s = amplitude(2, 0, 0.2f),
                      aL4s = amplitude(2, 2, 0.2f), aOver = amplitude(2, 0, 1.0f);
-        char what[220];
+        // Detalle medio (10 y 6,7 px por ciclo) a 1:1 con nitidez 1,0: tiene que verse, como el antiguo
+        // realce de salida a 2 (x1,19 y x1,42). Y con 0,2 casi intacto.
+        const double m10 = amplitude(1, 0, 1.0f, 0.1f), m15 = amplitude(1, 0, 1.0f, 0.15f), m10s = amplitude(1, 0, 0.2f, 0.1f);
+        char what[320];
         snprintf(what, sizeof(what), "nitidez medida en GPU (80 %% del límite, x2): 1:1 %.2f; Lanczos-3 %.2f; con 0,2 %.2f; "
-                 "Lanczos-4 con 0,2 %.2f; con 1,0 %.2f (realce)", a11, aL3, aL3s, aL4s, aOver);
+                 "Lanczos-4 con 0,2 %.2f; con 1,0 %.2f (realce); detalle medio a 1:1 con 1,0: %.2f (10 px) %.2f (6,7 px), con 0,2 %.2f",
+                 a11, aL3, aL3s, aL4s, aOver, m10, m15, m10s);
         st.Check(std::fabs(a11 - 1) < 0.04 && aL3 < 0.86 && aL3s > 0.92 && aL3s < 1.06 && aL4s > 0.94 && aL4s < 1.08 &&
-                     aOver > 1.15,
+                     aOver > 1.15 && m10 > 1.10 && m15 > 1.25 && std::fabs(m10s - 1) < 0.06,
                  what);
     }
 

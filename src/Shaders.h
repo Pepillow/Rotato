@@ -166,8 +166,10 @@ float4 PSLut(float4 pos : SV_Position) : SV_Target {
 //  - Píxel exacto: vecino más próximo. Ideal para factores enteros (1080->2160):
 //    cada píxel se convierte en un bloque 2x2, sin interpolación.
 //  - Nitidez (por capa): compensa la pérdida de detalle del propio escalado, integrada en el
-//    núcleo: K(u) = (1+s1-s2) L(u) - s1/2 (L(u-1)+L(u+1)) + s2/2 (L(u-2)+L(u+2)), con s2 = 0,4 s1,
-//    en unidades del núcleo. Sube sobre todo el tramo más fino, que es donde Lanczos pierde.
+//    núcleo: K(u) = (1+s1-s2) L(u) - s1/2 (L(u-1)+L(u+1)) + s2/2 (L(u-2)+L(u+2)), con
+//    s2 = 0,4 min(s1, 0,2), en unidades del núcleo. Hasta 0,2 compensa justo lo que pierde
+//    Lanczos en el tramo más fino; por encima, s2 deja de crecer y el realce llega también al
+//    detalle medio (5-10 px), que es el que se ve: a 1,0 equivale al antiguo realce de salida a 2.
 Texture2D<float4> gSrc : register(t0);
 cbuffer LayerCB : register(b0) {
     float4 gDest;     // x y w h en píxeles de salida
@@ -193,7 +195,7 @@ float Lanczos(float x, float a) {
 float Kernel(float u, float a, float s1) {
     float k = Lanczos(u, a);
     if (s1 <= 0.0) return k;
-    float s2 = 0.4 * s1;
+    float s2 = 0.4 * min(s1, 0.2);
     return (1.0 + s1 - s2) * k - 0.5 * s1 * (Lanczos(u - 1.0, a) + Lanczos(u + 1.0, a)) +
            0.5 * s2 * (Lanczos(u - 2.0, a) + Lanczos(u + 2.0, a));
 }
@@ -238,7 +240,7 @@ float4 PSLayer(float4 pos : SV_Position) : SV_Target {
     // Anti-ringing (solo al ampliar): limita al rango de los 4 píxeles vecinos, con un margen
     // proporcional a la nitidez para no deshacerla (el realce de una textura es pequeño frente
     // al contraste local; el halo de un borde fuerte sigue limitado).
-    if (gAntiRing > 0.0 && gKScale.x <= 1.0 && gKScale.y <= 1.0) {
+    if (gAntiRing > 0.0 && gKScale.x < 0.97 && gKScale.y < 0.97) {
         int2 b = int2(floor(sp - 0.5));
         float3 n0 = gSrc.Load(int3(clamp(b,              lim0, lim1), 0)).rgb;
         float3 n1 = gSrc.Load(int3(clamp(b + int2(1, 0), lim0, lim1), 0)).rgb;
@@ -298,7 +300,7 @@ float4 PSScaleH(float4 pos : SV_Position) : SV_Target {
         ws += w;
     }
     float3 c = acc / max(ws, 1e-5);
-    if (gSAnti > 0.0 && gSK.x <= 1.0) {
+    if (gSAnti > 0.0 && gSK.x < 0.97) {
         int b = int(floor(sp - 0.5));
         float3 n0 = gScaleSrc.Load(int3(clamp(b, gSLim0.x, gSLim1.x), y, 0)).rgb;
         float3 n1 = gScaleSrc.Load(int3(clamp(b + 1, gSLim0.x, gSLim1.x), y, 0)).rgb;
@@ -325,7 +327,7 @@ float4 PSScaleV(float4 pos : SV_Position) : SV_Target {
         ws += w;
     }
     float3 c = acc / max(ws, 1e-5);
-    if (gSAnti > 0.0 && gSK.y <= 1.0) {
+    if (gSAnti > 0.0 && gSK.y < 0.97) {
         int b = int(floor(sp - 0.5));
         float3 n0 = gScaleSrc.Load(int3(col, clamp(b, gSLim0.y, gSLim1.y) - gSLim0.y, 0)).rgb;
         float3 n1 = gScaleSrc.Load(int3(col, clamp(b + 1, gSLim0.y, gSLim1.y) - gSLim0.y, 0)).rgb;
