@@ -4,8 +4,10 @@
 // Cada toma (SDI 1, HDMI In...) es un conector. Una tarjeta AJA mueve el vídeo por "frame
 // stores" (canales) y un enrutador interno: para capturar se conecta la entrada SDI/HDMI a un
 // frame store en modo captura; para sacar señal, un frame store en modo reproducción a la salida
-// SDI. Rotato reparte los frame stores libres entre las tomas que se usan y trabaja en modo
-// multiformato, de modo que cada canal puede ir a su propio formato.
+// SDI. Rotato trabaja en modo multiformato y comparte la tarjeta con otros programas, como en
+// DeckLink: solo usa los frame stores y las tomas que nadie más está usando, sin reservar la
+// tarjeta entera. El 4K va por una sola toma 12G-SDI en las tarjetas que lo permiten (Kona 5,
+// Corvid 44 12G, Kona X...), con el multiplexado TSI integrado en el frame store.
 #include "VideoIO.h"
 #include "LevelTracker.h"
 
@@ -19,6 +21,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstdio>
 #include <chrono>
 #include <cstring>
 #include <map>
@@ -37,6 +41,11 @@ const struct { const char* key; NTV2VideoFormat fmt; } kAjaModes[] = {
     {"1080p59.94", NTV2_FORMAT_1080p_5994_A}, {"1080p60", NTV2_FORMAT_1080p_6000_A},
     {"1080i50", NTV2_FORMAT_1080i_5000},    {"1080i59.94", NTV2_FORMAT_1080i_5994},
     {"1080i60", NTV2_FORMAT_1080i_6000},
+    // UHD por una sola toma 12G (formatos "TSI")
+    {"2160p23.98", NTV2_FORMAT_3840x2160p_2398}, {"2160p24", NTV2_FORMAT_3840x2160p_2400},
+    {"2160p25", NTV2_FORMAT_3840x2160p_2500},    {"2160p29.97", NTV2_FORMAT_3840x2160p_2997},
+    {"2160p30", NTV2_FORMAT_3840x2160p_3000},    {"2160p50", NTV2_FORMAT_3840x2160p_5000},
+    {"2160p59.94", NTV2_FORMAT_3840x2160p_5994}, {"2160p60", NTV2_FORMAT_3840x2160p_6000},
 };
 
 NTV2VideoFormat FormatFromKey(const std::string& k) {
@@ -45,96 +54,121 @@ NTV2VideoFormat FormatFromKey(const std::string& k) {
     return NTV2_FORMAT_UNKNOWN;
 }
 
+bool Is4K(NTV2VideoFormat f) { return NTV2_IS_4K_VIDEO_FORMAT(f) || NTV2_IS_QUAD_FRAME_FORMAT(f); }
+
 // Nivel B (3G) -> equivalente en nivel A, que es como se guarda en el frame store.
 NTV2VideoFormat LevelA(NTV2VideoFormat f) {
     switch (f) {
         case NTV2_FORMAT_1080p_5000_B: return NTV2_FORMAT_1080p_5000_A;
         case NTV2_FORMAT_1080p_5994_B: return NTV2_FORMAT_1080p_5994_A;
         case NTV2_FORMAT_1080p_6000_B: return NTV2_FORMAT_1080p_6000_A;
+        case NTV2_FORMAT_3840x2160p_5000_B: return NTV2_FORMAT_3840x2160p_5000;
+        case NTV2_FORMAT_3840x2160p_5994_B: return NTV2_FORMAT_3840x2160p_5994;
+        case NTV2_FORMAT_3840x2160p_6000_B: return NTV2_FORMAT_3840x2160p_6000;
         default: return f;
     }
 }
 
-// Clave estándar de un formato detectado. PsF se trata como progresivo (cada fotograma es completo).
+double Fps(NTV2VideoFormat f) { return ::GetFramesPerSecond(::GetNTV2FrameRateFromVideoFormat(f)); }
+
+// Clave estándar ("1080p25", "2160p50"...) a partir del tamaño y la cadencia, así sirven igual
+// las variantes de nivel B, PsF (cada fotograma es completo: se trata como progresivo) y 4K.
 std::string KeyFromFormat(NTV2VideoFormat f) {
+    if (f == NTV2_FORMAT_UNKNOWN) return "";
     f = LevelA(f);
-    switch (f) {
-        case NTV2_FORMAT_1080psf_2398: return "1080p23.98";
-        case NTV2_FORMAT_1080psf_2400: return "1080p24";
-        case NTV2_FORMAT_1080psf_2500_2: return "1080p25";
-        case NTV2_FORMAT_1080psf_2997_2: return "1080p29.97";
-        case NTV2_FORMAT_1080psf_3000_2: return "1080p30";
-        default: break;
-    }
-    for (auto& m : kAjaModes)
-        if (m.fmt == f) return m.key;
-    return "";
+    NTV2FormatDescriptor fd(f, NTV2_FBF_10BIT_YCBCR);
+    const int w = (int)fd.GetRasterWidth(), h = (int)fd.GetRasterHeight(true);
+    const double fps = Fps(f);
+    const bool interlaced = !::IsProgressivePicture(f);
+    if (!((w == 1920 && h == 1080) || (w == 3840 && h == 2160))) return "";
+    const double rate = interlaced ? fps * 2 : fps;  // 1080i50 = 25 fotogramas
+    char r[16];
+    if (std::fabs(rate - std::round(rate)) < 0.01) snprintf(r, sizeof(r), "%d", (int)std::lround(rate));
+    else snprintf(r, sizeof(r), "%.2f", rate);  // 23.976 -> 23.98, 59.94...
+    std::string key = std::to_string(h) + (interlaced ? "i" : "p") + r;
+    const auto& keys = StandardModeKeys();
+    return std::find(keys.begin(), keys.end(), key) != keys.end() ? key : "";
 }
 
 std::string FormatName(NTV2VideoFormat f) {
-    if (NTV2_IS_PSF_VIDEO_FORMAT(f)) {
-        std::string k = KeyFromFormat(f);
-        if (!k.empty()) return "1080PsF" + k.substr(5);
-    }
     std::string k = KeyFromFormat(f);
-    return k.empty() ? ::NTV2VideoFormatToString(f, true) : k;
+    if (k.empty()) return ::NTV2VideoFormatToString(f, true);
+    if (NTV2_IS_PSF_VIDEO_FORMAT(f)) return k.substr(0, 4) + "PsF" + k.substr(5);
+    return k;
 }
 
-double Fps(NTV2VideoFormat f) { return ::GetFramesPerSecond(::GetNTV2FrameRateFromVideoFormat(f)); }
-
 // ------------------------------------------------------------------ dispositivo
-// Estado compartido de una tarjeta AJA: la reservamos para Rotato mientras usemos alguna toma
-// y repartimos sus frame stores.
+// Estado compartido de una tarjeta AJA. La tarjeta no se reserva: varios programas pueden usarla
+// a la vez, cada uno con sus frame stores y sus tomas (modo multiformato).
 struct AjaDevice {
     ULWord index = 0;
     std::string model, serial, label;
     std::mutex mtx;
-    CNTV2Card card;            // para consultas y reservas (bajo mtx)
+    CNTV2Card card;            // para consultas (bajo mtx)
     int users = 0;
     NTV2TaskMode savedTasks = NTV2_TASK_MODE_INVALID;
+    bool changedTasks = false;
     std::vector<bool> fsUsed;  // frame stores en uso por Rotato
-    bool bidir = false, multiFormat = false, dualLink = false, levelConv = false;
+    bool bidir = false, multiFormat = false, dualLink = false, levelConv = false, twelveG = false;
 
-    bool OwnedByOther() {
+    // Otro programa ha reservado la tarjeta en exclusiva (lo hacen algunos programas que no la comparten).
+    bool ReservedByOther() {
         ULWord app = 0;
         int32_t pid = 0;
         if (!card.IsOpen() || !card.GetStreamingApplication(app, pid)) return false;
         return pid != 0 && pid != (int32_t)AJAProcess::GetPid();
     }
 
-    // Reserva la tarjeta para Rotato (la primera toma que se usa). Falla si otro programa la tiene.
-    bool Acquire(std::string& err) {
+    // Frame stores que está usando otro programa (con AutoCirculate en marcha). Bajo mtx.
+    std::vector<bool> ForeignFrameStores() {
+        std::vector<bool> f(fsUsed.size(), false);
+        for (size_t i = 0; i < fsUsed.size(); ++i) {
+            if (fsUsed[i]) continue;
+            AUTOCIRCULATE_STATUS s;
+            if (card.AutoCirculateGetStatus(NTV2Channel(i), s) && !s.IsStopped()) f[i] = true;
+        }
+        return f;
+    }
+
+    // Primera toma que usa Rotato: modo multiformato y servicios de AJA en modo OEM (que no
+    // reconfiguren la tarjeta por su cuenta), como hacen los programas que la comparten.
+    bool Use(std::string& err) {
         std::lock_guard<std::mutex> lk(mtx);
         if (!card.IsOpen()) { err = "la tarjeta AJA no responde"; return false; }
+        if (ReservedByOther()) { err = "otro programa ha reservado la tarjeta AJA en exclusiva"; return false; }
         if (users == 0) {
-            if (!card.AcquireStreamForApplication(kAppSignature, (int32_t)AJAProcess::GetPid())) {
-                err = "la tarjeta AJA está en uso por otro programa";
-                return false;
+            changedTasks = false;
+            if (card.GetTaskMode(savedTasks) && savedTasks == NTV2_STANDARD_TASKS) {
+                card.SetTaskMode(NTV2_OEM_TASKS);
+                changedTasks = true;
             }
-            card.GetTaskMode(savedTasks);
-            card.SetTaskMode(NTV2_OEM_TASKS);  // que los servicios de AJA no toquen nuestro enrutado
             if (multiFormat) card.SetMultiFormatMode(true);
         }
         ++users;
         return true;
     }
 
-    void Release() {
+    // Última toma que deja de usar: si cambiamos el modo de los servicios y nadie más usa la
+    // tarjeta, se deja como estaba.
+    void Unuse() {
         std::lock_guard<std::mutex> lk(mtx);
         if (users <= 0 || --users > 0) return;
-        if (NTV2_IS_VALID_TASK_MODE(savedTasks)) card.SetTaskMode(savedTasks);
-        card.ReleaseStreamForApplication(kAppSignature, (int32_t)AJAProcess::GetPid());
+        if (!changedTasks) return;
+        auto foreign = ForeignFrameStores();
+        if (std::find(foreign.begin(), foreign.end(), true) == foreign.end()) card.SetTaskMode(savedTasks);
+        changedTasks = false;
     }
 
-    // Frame store libre, a ser posible el del mismo número que la toma.
-    int AllocFrameStore(int preferred) {
+    // Frame store libre (ni nuestro ni de otro programa), a ser posible el del mismo número que
+    // la toma. 'exact': solo ese (el 4K por 12G necesita el frame store de su toma).
+    int AllocFrameStore(int preferred, bool exact = false) {
         std::lock_guard<std::mutex> lk(mtx);
-        if (preferred >= 0 && preferred < (int)fsUsed.size() && !fsUsed[preferred]) {
-            fsUsed[preferred] = true;
-            return preferred;
-        }
+        auto foreign = ForeignFrameStores();
+        auto free = [&](int i) { return i >= 0 && i < (int)fsUsed.size() && !fsUsed[i] && !foreign[i]; };
+        if (free(preferred)) { fsUsed[preferred] = true; return preferred; }
+        if (exact) return -1;
         for (int i = 0; i < (int)fsUsed.size(); ++i)
-            if (!fsUsed[i]) { fsUsed[i] = true; return i; }
+            if (free(i)) { fsUsed[i] = true; return i; }
         return -1;
     }
 
@@ -157,11 +191,11 @@ public:
     ~AjaCapture() override { Stop(); }
 
     bool Start(std::string& err) override {
-        if (!dev_->Acquire(err)) return false;
+        if (!dev_->Use(err)) return false;
         acquired_ = true;
         fs_ = dev_->AllocFrameStore(spigot_);
         if (fs_ < 0) {
-            err = "no quedan canales libres en la tarjeta AJA";
+            err = "no quedan canales libres en la tarjeta AJA (los usan otros programas)";
             return false;
         }
         quit_ = false;
@@ -173,7 +207,7 @@ public:
         quit_ = true;
         if (th_.joinable()) th_.join();
         if (fs_ >= 0) { dev_->FreeFrameStore(fs_); fs_ = -1; }
-        if (acquired_) { dev_->Release(); acquired_ = false; }
+        if (acquired_) { dev_->Unuse(); acquired_ = false; }
     }
 
     CaptureStatus GetStatus() override {
@@ -232,6 +266,20 @@ private:
         } else if (kind_ == Kind::Sdi && dev_->levelConv) {
             card.SetSDIInLevelBtoLevelAConversion(UWord(spigot_), false);
         }
+        const bool uhd = Is4K(vf);
+        if (uhd) {  // por 12G el frame store usa el formato UHD "TSI" (3840x2160), no el de cuatro cuadrantes
+            NTV2VideoFormat tsi = FormatFromKey(KeyFromFormat(vf));
+            if (tsi != NTV2_FORMAT_UNKNOWN) vf = tsi;
+        }
+        if (uhd && (kind_ != Kind::Sdi || !dev_->twelveG)) {
+            note = "Llega 4K y esta toma no puede capturarlo: Rotato captura 4K por una sola toma 12G-SDI "
+                   "(Kona 5, Corvid 44 12G...). Saca la señal en 1080.";
+            return false;
+        }
+        if (uhd && fs_ != spigot_) {
+            note = "Llega 4K, pero el canal de esta toma lo está usando otro programa.";
+            return false;
+        }
         const bool rgb = InputIsRGB(card);
         NTV2PixelFormat pf = rgb ? NTV2_FBF_10BIT_DPX : ten_ ? NTV2_FBF_10BIT_YCBCR : NTV2_FBF_8BIT_YCBCR;
         if (rgb && kind_ == Kind::Sdi && !dev_->dualLink) {
@@ -245,6 +293,7 @@ private:
         card.EnableChannel(fs);
         card.SetMode(fs, NTV2_MODE_CAPTURE);
         card.SetVideoFormat(vf, false, false, fs);
+        if (dev_->twelveG) card.SetTsiFrameEnable(uhd, fs);  // 4K: multiplexado TSI integrado en el frame store
         card.SetVANCMode(NTV2_VANCMODE_OFF, fs);
         card.SetFrameBufferFormat(fs, pf);
         card.EnableInputInterrupt(fs);
@@ -394,12 +443,18 @@ public:
         render_ = std::move(render);
         const NTV2VideoFormat vf = FormatFromKey(modeKey);
         if (vf == NTV2_FORMAT_UNKNOWN) { err = "la salida AJA no admite ese formato"; return false; }
-        if (!dev_->Acquire(err)) return false;
+        const bool uhd = Is4K(vf);
+        if (uhd && !dev_->twelveG) { err = "esta toma AJA no saca 4K por un solo cable (hace falta 12G-SDI)"; return false; }
+        if (!dev_->Use(err)) return false;
         acquired_ = true;
         if (!OpenCard(*dev_, card_)) { err = "no se pudo abrir la tarjeta AJA"; return false; }
         if (!card_.features().CanDoVideoFormat(vf)) { err = "la salida AJA no admite ese formato"; return false; }
-        fs_ = dev_->AllocFrameStore(spigot_);
-        if (fs_ < 0) { err = "no quedan canales libres en la tarjeta AJA"; return false; }
+        fs_ = dev_->AllocFrameStore(spigot_, uhd);
+        if (fs_ < 0) {
+            err = uhd ? "el canal 4K de esta toma lo está usando otro programa"
+                      : "no quedan canales libres en la tarjeta AJA (los usan otros programas)";
+            return false;
+        }
         const NTV2Channel fs = NTV2Channel(fs_), sp = NTV2Channel(spigot_);
         const NTV2PixelFormat pf = tenBit ? NTV2_FBF_10BIT_YCBCR : NTV2_FBF_8BIT_YCBCR;
 
@@ -407,6 +462,7 @@ public:
         card_.EnableChannel(fs);
         card_.SetMode(fs, NTV2_MODE_DISPLAY);
         card_.SetVideoFormat(vf, false, false, fs);
+        if (dev_->twelveG) card_.SetTsiFrameEnable(uhd, fs);  // 4K: multiplexado TSI integrado
         card_.SetVANCMode(NTV2_VANCMODE_OFF, fs);
         card_.SetFrameBufferFormat(fs, pf);
         card_.SubscribeOutputVerticalEvent(fs);
@@ -415,9 +471,9 @@ public:
             return false;
         }
         card_.SetSDIOutputStandard(UWord(spigot_), ::GetNTV2StandardFromVideoFormat(vf));
-        // Referencia: la entrada de referencia si tiene señal (genlock), si no, reloj interno.
-        card_.SetReference(card_.GetReferenceVideoFormat() != NTV2_FORMAT_UNKNOWN ? NTV2_REFERENCE_EXTERNAL
-                                                                                  : NTV2_REFERENCE_FREERUN);
+        // Referencia: la entrada de referencia si tiene señal (genlock). Si no, se deja como esté:
+        // la referencia es de toda la tarjeta y otro programa puede estar usándola.
+        if (card_.GetReferenceVideoFormat() != NTV2_FORMAT_UNKNOWN) card_.SetReference(NTV2_REFERENCE_EXTERNAL);
 
         NTV2FormatDescriptor fd(vf, pf);
         w_ = (int)fd.GetRasterWidth();
@@ -448,7 +504,7 @@ public:
             dev_->FreeFrameStore(fs_);
             fs_ = -1;
         }
-        if (acquired_) { dev_->Release(); acquired_ = false; }
+        if (acquired_) { dev_->Unuse(); acquired_ = false; }
     }
 
     int Width() const override { return w_; }
@@ -527,7 +583,8 @@ public:
         std::lock_guard<std::mutex> lk(dev_->mtx);
         d.statusOk = dev_->card.IsOpen();
         if (!d.statusOk) return d;
-        if (dev_->users == 0 && dev_->OwnedByOther()) d.busyCapture = d.busyPlayback = true;
+        if (dev_->ReservedByOther()) d.busyCapture = d.busyPlayback = true;
+        else if (UsedByOther()) d.busyCapture = d.busyPlayback = true;
         if (in_) {
             bool transmitting = false;
             if (kind_ == Kind::Sdi && dev_->bidir) dev_->card.GetSDITransmitEnable(NTV2Channel(spigot_), transmitting);
@@ -553,6 +610,7 @@ public:
         if (!out_) return false;
         const NTV2VideoFormat vf = FormatFromKey(key);
         if (vf == NTV2_FORMAT_UNKNOWN) return false;
+        if (Is4K(vf) && (!dev_->twelveG || kind_ != Kind::Sdi)) return false;
         {
             std::lock_guard<std::mutex> lk(dev_->mtx);
             if (!dev_->card.IsOpen() || !dev_->card.features().CanDoVideoFormat(vf)) return false;
@@ -568,6 +626,40 @@ public:
     }
 
 private:
+    // ¿Otro programa está usando esta toma? Se mira qué frame stores de otros programas están en
+    // marcha y si están conectados a ella. Bajo dev_->mtx.
+    bool UsedByOther() {
+        CNTV2Card& card = dev_->card;
+        auto foreign = dev_->ForeignFrameStores();
+        const NTV2Channel sp = NTV2Channel(spigot_);
+        const NTV2InputSource src = ::NTV2ChannelToInputSource(sp, kind_ == Kind::Hdmi ? NTV2_IOKINDS_HDMI : NTV2_IOKINDS_SDI);
+        NTV2OutputXptID sdiOutFrom = NTV2_XptBlack;
+        if (out_) card.GetConnectedOutput(::GetSDIOutputInputXpt(sp, false), sdiOutFrom);
+        for (size_t i = 0; i < foreign.size(); ++i) {
+            if (!foreign[i]) continue;
+            const NTV2Channel fs = NTV2Channel(i);
+            NTV2Mode mode = NTV2_MODE_INVALID;
+            card.GetMode(fs, mode);
+            if (in_ && mode == NTV2_MODE_CAPTURE) {
+                NTV2OutputXptID from = NTV2_XptBlack;
+                card.GetConnectedOutput(::GetFrameStoreInputXptFromChannel(fs), from);
+                if (from == ::GetInputSourceOutputXpt(src, false, false) || from == ::GetInputSourceOutputXpt(src, false, true))
+                    return true;
+                if (kind_ == Kind::Sdi && from == ::GetDLInOutputXptFromChannel(fs)) {
+                    NTV2OutputXptID dl = NTV2_XptBlack;
+                    card.GetConnectedOutput(::GetDLInInputXptFromChannel(fs, false), dl);
+                    if (dl == ::GetSDIInputOutputXptFromChannel(sp, false)) return true;
+                }
+            }
+            if (out_ && mode == NTV2_MODE_DISPLAY &&
+                (sdiOutFrom == ::GetFrameStoreOutputXptFromChannel(fs, false, false) ||
+                 sdiOutFrom == ::GetFrameStoreOutputXptFromChannel(fs, true, false) ||
+                 sdiOutFrom == ::GetFrameStoreOutputXptFromChannel(fs, false, true)))
+                return true;
+        }
+        return false;
+    }
+
     std::shared_ptr<AjaDevice> dev_;
     Kind kind_;
     int spigot_;
@@ -595,6 +687,7 @@ std::string EnumerateAja(ConnectorList& out) {
         dev->multiFormat = f.CanDoMultiFormat();
         dev->dualLink = f.CanDoDualLink();
         dev->levelConv = f.CanDo3GLevelConversion();
+        dev->twelveG = f.CanDo12gRouting();
         dev->fsUsed.assign(f.GetNumFrameStores(), false);
         if (version.empty()) {
             UWord a = 0, b = 0, p = 0, bd = 0;

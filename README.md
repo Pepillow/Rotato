@@ -40,7 +40,8 @@ Todo se guarda solo en `%APPDATA%\Rotato\rotato.ini` (la carpeta de ajustes de t
 - **Interlazado:** las fuentes 1080i se desentrelazan automáticamente.
 - **Latencia:** son unos 2 fotogramas con preroll 2. Si la barra inferior muestra fotogramas tardíos, sube a 3.
 - **Sin IA en el escalado:** a propósito. Inventaría detalle y podría hacer que un plano desenfocado pareciera enfocado.
-- **AJA:** mientras Rotato usa una tarjeta AJA, la reserva para sí (como hace cualquier programa de captura AJA) y la devuelve al cerrar. Si otro programa la tiene reservada, sus tomas aparecen "en uso por otro programa". Las salidas AJA se enganchan a la entrada de referencia si le llega señal (genlock); si no, usan el reloj interno. De momento, en AJA: hasta 1080p60 por una sola toma SDI (sin 4K) y sin salida HDMI.
+- **AJA:** Rotato comparte la tarjeta con otros programas, como en DeckLink: solo usa las tomas y los canales que nadie más está usando, y las tomas ocupadas aparecen "en uso por otro programa". Si otro programa reserva la tarjeta entera (algunos lo hacen), Rotato no la toca. Las salidas AJA se enganchan a la entrada de referencia si le llega señal (genlock).
+- **4K en AJA:** por una sola toma 12G-SDI, en las tarjetas que lo permiten (Kona 5, Corvid 44 12G, Kona X...), tanto en entrada como en salida. En las tarjetas sin 12G (Kona 4, Corvid 88, Io 4K Plus...) el 4K necesita cuatro cables (quad link) y Rotato aún no lo hace: la salida 4K pasa a su 1080 equivalente. AJA tampoco tiene todavía salida HDMI en Rotato.
 
 ## Compilar tú mismo (opcional)
 
@@ -52,7 +53,7 @@ Necesitas Visual Studio Community (2022 o posterior) con "Desarrollo para el esc
 2. LUT 3D .cube de 65 puntos por entrada.
 3. Etiquetas y timecode sobre la imagen; marcos de tally.
 4. Modo "alineado por timecode".
-5. AJA: 4K por 12G-SDI y salida HDMI.
+5. AJA: 4K por cuatro cables (quad link) y salida HDMI.
 6. Versión nativa macOS (Metal + SwiftUI).
 
 ## Código
