@@ -3000,6 +3000,7 @@ static int RunGuardian(DWORD pid) {
     if (!h) return 0;
     WaitForSingleObject(h, INFINITE);
     CloseHandle(h);
+    AjaLog("vigilante: Rotato ha terminado, limpieza");
     CleanStaleAja();  // si cerró bien no queda nada suyo y no hace nada
     return 0;
 }
@@ -3030,7 +3031,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         if (a == "--demo") g.demo = true;
         if (a == "--selftest" && i + 1 < __argc) { st.dir = __argv[++i]; g.demo = true; }
     }
-    if (st.dir.empty() && !g.demo) StartGuardian();
+    if (st.dir.empty() && !g.demo) { AjaLog("arranque"); StartGuardian(); }
     if (!st.dir.empty()) {
         CreateDirectoryA(st.dir.c_str(), nullptr);
         st.log = fopen((st.dir + "/resultado.txt").c_str(), "w");

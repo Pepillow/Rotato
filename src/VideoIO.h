@@ -116,3 +116,4 @@ std::string EnumerateAja(ConnectorList& out);
 // salida a negro y canales libres. Devuelve cuántos ha parado.
 int CleanStaleAja();
 bool AjaRegistryTest();
+void AjaLog(const char* text);  // al diario del registro de canales AJA

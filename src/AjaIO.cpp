@@ -28,6 +28,8 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <cstdarg>
+#include <ctime>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -131,6 +133,30 @@ std::string RegPath() {
 #endif
 }
 
+// Diario de lo que hace el registro (aja_canales.log, junto al registro): para diagnosticar.
+void RegLog(const char* fmt, ...) {
+    std::string p = RegPath();
+    p = p.substr(0, p.size() - 4) + ".log";
+    FILE* f = fopen(p.c_str(), "a+");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    if (ftell(f) > 512 * 1024) {  // no crece sin límite
+        fclose(f);
+        f = fopen(p.c_str(), "w");
+        if (!f) return;
+    }
+    time_t t = time(nullptr);
+    char ts[32];
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", localtime(&t));
+    fprintf(f, "%s pid %ld  ", ts, (long)AJAProcess::GetPid());
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
 struct RegLock {  // entre procesos
 #ifdef _WIN32
     HANDLE h = nullptr;
@@ -196,6 +222,8 @@ void RegAdd(const RegLine& add) {
             }), v.end());
     v.push_back(add);
     RegWrite(v);
+    RegLog("apunta %s canal %d toma %d %s modo %d (%d líneas)", add.serial.c_str(), add.fs + 1, add.spigot + 1,
+           add.out ? "salida" : "entrada", add.tasks, (int)v.size());
 }
 
 void RegRemove(const std::string& serial, int fs) {
@@ -206,6 +234,7 @@ void RegRemove(const std::string& serial, int fs) {
                 return l.pid == me && l.serial == serial && l.fs == fs;
             }), v.end());
     RegWrite(v);
+    RegLog("borra %s canal %d (%d líneas)", serial.c_str(), fs + 1, (int)v.size());
 }
 
 // ------------------------------------------------------------------ dispositivo
@@ -236,7 +265,14 @@ struct AjaDevice {
         for (size_t i = 0; i < fsUsed.size(); ++i) {
             if (fsUsed[i]) continue;
             AUTOCIRCULATE_STATUS s;
-            if (card.AutoCirculateGetStatus(NTV2Channel(i), s) && !s.IsStopped()) f[i] = true;
+            if (card.AutoCirculateGetStatus(NTV2Channel(i), s) && !s.IsStopped()) {
+                f[i] = true;
+                static int logged[16] = {};  // sin llenar el diario: una vez por canal y estado
+                if (i < 16 && logged[i] != (int)s.GetState() + 1) {
+                    logged[i] = (int)s.GetState() + 1;
+                    RegLog("canal %d en marcha y no es nuestro (estado %d)", (int)i + 1, (int)s.GetState());
+                }
+            }
         }
         return f;
     }
@@ -816,7 +852,10 @@ int CleanStaleAja() {
     std::vector<RegLine> keep;
     std::map<std::string, std::vector<RegLine>> dead;
     for (const RegLine& l : v) {
-        if (PidAlive(l.pid)) keep.push_back(l);
+        const bool alive = PidAlive(l.pid);
+        RegLog("limpieza: línea pid %ld %s canal %d %s -> %s", l.pid, l.serial.c_str(), l.fs + 1,
+               l.fs < 0 ? "modo" : l.out ? "salida" : "entrada", alive ? "vivo, se deja" : "muerto, se para");
+        if (alive) keep.push_back(l);
         else dead[l.serial].push_back(l);
     }
     if (dead.empty()) return 0;
@@ -832,7 +871,15 @@ int CleanStaleAja() {
         for (const RegLine& l : it->second) {
             if (l.fs < 0) { tasks = l.tasks; continue; }
             const NTV2Channel fs = NTV2Channel(l.fs);
-            c.AutoCirculateStop(fs);
+            AUTOCIRCULATE_STATUS before, after;
+            c.AutoCirculateGetStatus(fs, before);
+            c.AutoCirculateStop(fs, true);  // abortar: sin esperar a un dueño que ya no existe
+            c.AutoCirculateGetStatus(fs, after);
+            if (!after.IsStopped()) {
+                c.AutoCirculateStop(fs);
+                c.AutoCirculateGetStatus(fs, after);
+            }
+            RegLog("limpieza: %s canal %d estado %d -> %d", s.c_str(), l.fs + 1, (int)before.GetState(), (int)after.GetState());
             if (l.out) c.Disconnect(::GetSDIOutputInputXpt(NTV2Channel(l.spigot), false));
             else c.Disconnect(::GetFrameStoreInputXptFromChannel(fs));
             c.DisableChannel(fs);
@@ -848,6 +895,7 @@ int CleanStaleAja() {
         }
         dead.erase(it);
     }
+    for (auto& [s, ls] : dead) RegLog("limpieza: tarjeta %s no encontrada (%d líneas)", s.c_str(), (int)ls.size());
     RegWrite(keep);  // lo de tarjetas que ya no están también se olvida
     return n;
 }
@@ -869,6 +917,8 @@ bool AjaRegistryTest() {
     RegRemove("autoprueba", 3);
     return !hasDead && hasMine;
 }
+
+void AjaLog(const char* text) { RegLog("%s", text); }
 
 std::string EnumerateAja(ConnectorList& out) {
     CleanStaleAja();  // lo que dejó en marcha una copia de Rotato que murió sin pararlo

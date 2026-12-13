@@ -17,4 +17,5 @@ std::string HdEquivalentKey(const std::string& key) {
 std::string EnumerateAja(ConnectorList&) { return ""; }
 int CleanStaleAja() { return 0; }
 bool AjaRegistryTest() { return true; }
+void AjaLog(const char*) {}
 #endif
