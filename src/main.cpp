@@ -123,6 +123,11 @@ struct App {
 
     int selLayer = -1;
     bool snap = true;
+    bool showLeft = true, showRight = true;
+    std::set<int> editing;       // entradas desplegadas para elegir conector
+    int forceTab = 0;            // pestaña de layout a seleccionar en el próximo fotograma
+    int gridCols = 2, gridRows = 2;
+    bool gridVertical = false;
     bool demo = false;
     bool demoUploaded = false;
     float dpi = 1;
@@ -405,12 +410,63 @@ static void RefreshInfo() {
     g.infoTime = Now();
 }
 
-// ============================================================ ayudas de interfaz
-static const ImU32 kLayerCol[] = {IM_COL32(80, 200, 255, 255), IM_COL32(255, 170, 60, 255),
-                                  IM_COL32(120, 230, 120, 255), IM_COL32(240, 100, 200, 255),
-                                  IM_COL32(250, 230, 90, 255),  IM_COL32(170, 140, 255, 255),
-                                  IM_COL32(100, 230, 220, 255), IM_COL32(255, 120, 120, 255)};
-static const ImVec4 kGreen(.45f, .9f, .45f, 1), kAmber(.95f, .75f, .3f, 1), kRed(1, .45f, .45f, 1), kBlue(.45f, .8f, 1, 1);
+// ============================================================ estilo y ayudas
+static ImFont* gFontBold = nullptr;
+static const ImU32 kLayerCol[] = {IM_COL32(86, 170, 255, 255), IM_COL32(255, 166, 77, 255),
+                                  IM_COL32(110, 214, 140, 255), IM_COL32(236, 112, 196, 255),
+                                  IM_COL32(240, 214, 90, 255),  IM_COL32(160, 140, 255, 255),
+                                  IM_COL32(90, 214, 214, 255),  IM_COL32(255, 120, 120, 255)};
+static const ImVec4 kGreen(.42f, .85f, .55f, 1), kAmber(.96f, .72f, .32f, 1), kRed(1, .45f, .45f, 1),
+    kBlue(.45f, .72f, 1, 1), kAccent(.26f, .52f, 1.0f, 1);
+
+static ImU32 LayerColor(const LayerConfig& l) { return kLayerCol[(l.id + 7) % 8]; }
+static ImU32 Alpha(ImU32 c, int a) { return (c & 0x00FFFFFF) | ((ImU32)a << 24); }
+
+static void ApplyStyle(float dpi) {
+    ImGuiStyle& s = ImGui::GetStyle();
+    s.WindowRounding = 0; s.ChildRounding = 10; s.FrameRounding = 6; s.PopupRounding = 8;
+    s.GrabRounding = 6; s.TabRounding = 6; s.ScrollbarRounding = 6;
+    s.WindowPadding = ImVec2(14, 12); s.FramePadding = ImVec2(10, 6); s.ItemSpacing = ImVec2(8, 8);
+    s.ItemInnerSpacing = ImVec2(6, 4); s.CellPadding = ImVec2(6, 4);
+    s.ChildBorderSize = 0; s.FrameBorderSize = 0; s.WindowBorderSize = 0; s.PopupBorderSize = 1;
+    s.ScrollbarSize = 10; s.GrabMinSize = 10; s.TabBorderSize = 0;
+    s.SeparatorTextBorderSize = 1; s.SeparatorTextPadding = ImVec2(0, 4);
+    ImVec4* c = s.Colors;
+    const ImVec4 bg(.067f, .071f, .078f, 1), panel(.102f, .106f, .118f, 1), frame(.15f, .155f, .17f, 1),
+        frameH(.19f, .195f, .215f, 1), text(.91f, .92f, .94f, 1), muted(.53f, .55f, .6f, 1);
+    c[ImGuiCol_Text] = text;
+    c[ImGuiCol_TextDisabled] = muted;
+    c[ImGuiCol_WindowBg] = bg;
+    c[ImGuiCol_ChildBg] = panel;
+    c[ImGuiCol_PopupBg] = ImVec4(.12f, .125f, .14f, 1);
+    c[ImGuiCol_Border] = ImVec4(1, 1, 1, .08f);
+    c[ImGuiCol_FrameBg] = frame;
+    c[ImGuiCol_FrameBgHovered] = frameH;
+    c[ImGuiCol_FrameBgActive] = frameH;
+    c[ImGuiCol_Button] = frame;
+    c[ImGuiCol_ButtonHovered] = frameH;
+    c[ImGuiCol_ButtonActive] = ImVec4(.22f, .23f, .26f, 1);
+    c[ImGuiCol_Header] = ImVec4(kAccent.x, kAccent.y, kAccent.z, .22f);
+    c[ImGuiCol_HeaderHovered] = ImVec4(1, 1, 1, .06f);
+    c[ImGuiCol_HeaderActive] = ImVec4(kAccent.x, kAccent.y, kAccent.z, .32f);
+    c[ImGuiCol_CheckMark] = kAccent;
+    c[ImGuiCol_SliderGrab] = kAccent;
+    c[ImGuiCol_SliderGrabActive] = ImVec4(.4f, .62f, 1, 1);
+    c[ImGuiCol_Separator] = ImVec4(1, 1, 1, .07f);
+    c[ImGuiCol_SeparatorHovered] = c[ImGuiCol_SeparatorActive] = kAccent;
+    c[ImGuiCol_Tab] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_TabHovered] = frameH;
+    c[ImGuiCol_TabSelected] = frame;
+    c[ImGuiCol_TabSelectedOverline] = kAccent;
+    c[ImGuiCol_TabDimmed] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_TabDimmedSelected] = frame;
+    c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_ScrollbarGrab] = ImVec4(1, 1, 1, .1f);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1, 1, 1, .18f);
+    c[ImGuiCol_ScrollbarGrabActive] = ImVec4(1, 1, 1, .25f);
+    c[ImGuiCol_PopupBg] = ImVec4(.12f, .125f, .14f, 1);
+    s.ScaleAllSizes(dpi);
+}
 
 static std::string SlotName(int s) {
     auto it = g.ui.inputs.find(s);
@@ -419,13 +475,15 @@ static std::string SlotName(int s) {
     return base + " · " + it->second.name;
 }
 
+static std::string SlotShort(int s) {  // "Cam A" o "Entrada 2"
+    auto it = g.ui.inputs.find(s);
+    if (it == g.ui.inputs.end() || it->second.name.empty()) return "Entrada " + std::to_string(s + 1);
+    return it->second.name;
+}
+
 static bool SlotHasConnector(int s) {
     auto it = g.ui.inputs.find(s);
     return it != g.ui.inputs.end() && it->second.device >= 0 && it->second.device < (int)g.conns.size();
-}
-
-static std::string SlotSource(int s) {
-    return SlotHasConnector(s) ? g.conns[g.ui.inputs[s].device].info.name : "sin conector";
 }
 
 static void Wrapped(const ImVec4& col, const char* fmt, ...) {
@@ -443,6 +501,44 @@ static void Hint(const char* text) {
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     ImGui::TextWrapped("%s", text);
     ImGui::PopStyleColor();
+}
+
+static void HelpMarker(const char* text) {
+    ImGui::SameLine();
+    ImGui::TextDisabled("(?)");
+    if (ImGui::BeginItemTooltip()) {
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24);
+        ImGui::TextUnformatted(text);
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+}
+
+static void Section(const char* title) {
+    ImGui::Spacing();
+    if (gFontBold) ImGui::PushFont(gFontBold);
+    ImGui::TextUnformatted(title);
+    if (gFontBold) ImGui::PopFont();
+}
+
+static bool ToggleButton(const char* label, bool on, ImVec2 size = ImVec2(0, 0)) {
+    if (on) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(kAccent.x, kAccent.y, kAccent.z, .85f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(kAccent.x, kAccent.y, kAccent.z, 1));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(kAccent.x, kAccent.y, kAccent.z, 1));
+    }
+    bool r = ImGui::Button(label, size);
+    if (on) ImGui::PopStyleColor(3);
+    return r;
+}
+
+static void ColorDot(ImU32 col) {
+    float sz = ImGui::GetTextLineHeight() * 0.55f;
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float y = p.y + (ImGui::GetTextLineHeight() - sz) / 2;
+    ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x, y), ImVec2(p.x + sz, y + sz), col, 3);
+    ImGui::Dummy(ImVec2(sz, ImGui::GetTextLineHeight()));
+    ImGui::SameLine();
 }
 
 static ID3D11ShaderResourceView* GrabSRV(int conn, int& w, int& h, std::vector<ID3D11ShaderResourceView*>& refs) {
@@ -473,35 +569,58 @@ static LayoutConfig* CurrentLayout() {
     return &g.ui.layouts[g.uiLayout];
 }
 
+static void SelectLayout(int i) {
+    g.uiLayout = i;
+    g.selLayer = -1;
+    g.forceTab = i;
+    MarkDirty();
+}
+
 static void SanitizeName(std::string& n) {
     n.erase(std::remove_if(n.begin(), n.end(), [](char c) { return c == ';' || c == '#'; }), n.end());
 }
 
-// Imagen 16:9 con marco; texto centrado cuando no hay imagen.
 static void PreviewBox(ID3D11ShaderResourceView* srv, int w, int h, const char* emptyText, ImU32 border) {
     float tw = ImGui::GetContentRegionAvail().x;
     float th = tw * 9.0f / 16.0f;
     ImVec2 p0 = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p0, ImVec2(p0.x + tw, p0.y + th), IM_COL32(0, 0, 0, 255), 6);
     if (srv && w > 0) {
         float ih = std::min(th, tw * h / w), iw = ih * w / h;
-        dl->AddRectFilled(p0, ImVec2(p0.x + tw, p0.y + th), IM_COL32(0, 0, 0, 255));
         ImGui::SetCursorScreenPos(ImVec2(p0.x + (tw - iw) / 2, p0.y + (th - ih) / 2));
         ImGui::Image(Tex(srv), ImVec2(iw, ih));
     } else {
-        dl->AddRectFilled(p0, ImVec2(p0.x + tw, p0.y + th), IM_COL32(25, 25, 28, 255));
         float wrap = tw - 16;
         ImVec2 ts = ImGui::CalcTextSize(emptyText, nullptr, false, wrap);
         dl->AddText(nullptr, 0, ImVec2(p0.x + (tw - ts.x) / 2, p0.y + (th - ts.y) / 2),
                     ImGui::GetColorU32(ImGuiCol_TextDisabled), emptyText, nullptr, wrap);
     }
-    dl->AddRect(p0, ImVec2(p0.x + tw, p0.y + th), border, 0, 0, 2);
+    dl->AddRect(p0, ImVec2(p0.x + tw, p0.y + th), border, 6, 0, 1.5f);
     ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + th + ImGui::GetStyle().ItemSpacing.y));
     ImGui::Dummy(ImVec2(tw, 0));
 }
 
+// Estado corto de una entrada: texto y color.
+static std::string SlotStatus(int s, ImVec4& col) {
+    col = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+    if (!SlotHasConnector(s)) return "Sin conector";
+    int c = g.ui.inputs[s].device;
+    Connector& k = g.conns[c];
+    std::string src = k.info.name + "  ·  ";
+    if (BusyByOther(c)) { col = kAmber; return src + "en uso por otro programa"; }
+    if (k.demoPattern >= 0) { col = kGreen; return src + "1080p25"; }
+    if (k.cap) {
+        auto st = k.cap->GetStatus();
+        if (st.signal) { col = kGreen; return src + st.modeName + (st.interlaced ? " (entrelazado)" : ""); }
+        col = kAmber;
+        return src + "sin señal";
+    }
+    if (!k.capErr.empty()) { col = kRed; return src + "no se pudo abrir"; }
+    return src + "abriendo...";
+}
+
 // ============================================================ panel izquierdo: entradas y salida
-// Conectores que se pueden elegir para la entrada 'slot'.
 static bool ConnectorAvailable(int c, int slot, std::string* why) {
     const DeviceInfo& d = g.conns[c].info;
     int owner = SlotOfConnector(c);
@@ -513,23 +632,33 @@ static bool ConnectorAvailable(int c, int slot, std::string* why) {
 }
 
 static void InputsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
-    ImGui::SeparatorText("Entradas");
+    Section("Entradas");
     if (!g.driverVer.empty()) {
         int a = 0, b = 0;
         sscanf(g.driverVer.c_str(), "%d.%d", &a, &b);
         if (a < 14 || (a == 14 && b < 3)) Wrapped(kRed, "Rotato necesita Desktop Video 14.3 o posterior (tienes %s).", g.driverVer.c_str());
     }
-    if (g.conns.empty())
-        Wrapped(kAmber, "No se ha encontrado ninguna tarjeta DeckLink. Comprueba que los drivers Desktop Video están instalados.");
+    if (g.conns.empty()) Wrapped(kAmber, "No se ha encontrado ninguna tarjeta DeckLink. Comprueba que Desktop Video está instalado.");
 
     int removeSlot = -1;
+    const float btnW = ImGui::CalcTextSize("Editar").x + ImGui::GetStyle().FramePadding.x * 2;
     for (auto& [s, ic] : g.ui.inputs) {
         ImGui::PushID(s);
-        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kLayerCol[s % 8]));
-        bool open = ImGui::CollapsingHeader((SlotName(s) + "###hdr").c_str(), ImGuiTreeNodeFlags_DefaultOpen);
-        ImGui::PopStyleColor();
-        if (open) {
-            ImGui::Indent(4 * g.dpi);
+        bool editing = g.editing.count(s) != 0;
+        ImGui::Spacing();
+        ColorDot(kLayerCol[s % 8]);
+        if (gFontBold) ImGui::PushFont(gFontBold);
+        ImGui::TextUnformatted(SlotName(s).c_str());
+        if (gFontBold) ImGui::PopFont();
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - btnW);
+        if (ImGui::SmallButton(editing ? "Listo" : "Editar")) {
+            if (editing) g.editing.erase(s); else g.editing.insert(s);
+        }
+        if (!editing) {
+            ImVec4 col;
+            std::string st = SlotStatus(s, col);
+            Wrapped(col, "%s", st.c_str());
+        } else {
             char buf[64];
             snprintf(buf, sizeof(buf), "%s", ic.name.c_str());
             ImGui::SetNextItemWidth(-1);
@@ -553,64 +682,57 @@ static void InputsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
                 }
                 ImGui::EndCombo();
             }
-            // Preview de la entrada
             ImU32 border = kLayerCol[s % 8];
-            if (c < 0) {
-                PreviewBox(nullptr, 0, 0, "Sin conector", IM_COL32(70, 70, 75, 255));
-            } else if (BusyByOther(c)) {
-                PreviewBox(nullptr, 0, 0, "En uso por otro programa", IM_COL32(150, 110, 40, 255));
-                Wrapped(kAmber, "Otro programa está usando %s. Ciérralo o elige otro conector.", g.conns[c].info.name.c_str());
-            } else if (Capturing(c)) {
+            int w = 0, h = 0;
+            ID3D11ShaderResourceView* srv = nullptr;
+            bool signal = false;
+            const char* empty = "Sin conector";
+            if (c >= 0) {
                 Connector& k = g.conns[c];
-                int w = 0, h = 0;
-                ID3D11ShaderResourceView* srv = GrabSRV(c, w, h, refs);
-                bool signal = k.demoPattern >= 0;
-                InputDevice::Status st;
-                if (k.cap) { st = k.cap->GetStatus(); signal = st.signal; }
-                PreviewBox(signal ? srv : nullptr, w, h, "Sin señal", border);
-                if (k.cap) {
-                    if (signal)
-                        Wrapped(kGreen, "%s   TC %s%s", st.modeName.c_str(), st.timecode.c_str(), st.interlaced ? "  (entrelazado)" : "");
-                    if (!st.note.empty()) Wrapped(kAmber, "%s", st.note.c_str());
-                    if (signal && g.out && g.outFps > 0 && std::fabs(st.fps - g.outFps) > 0.01)
-                        Wrapped(kAmber, "Cadencia distinta a la salida: se repiten o descartan fotogramas.");
-                    char diag[96];
-                    snprintf(diag, sizeof(diag), "Fotogramas recibidos: %llu  ·  con señal: %llu",
-                             (unsigned long long)st.callbacks, (unsigned long long)st.frames);
-                    Hint(diag);
-                } else {
-                    Wrapped(kGreen, "1080p25 (carta de prueba)");
-                }
-            } else if (!g.conns[c].capErr.empty()) {
-                PreviewBox(nullptr, 0, 0, "No se pudo abrir", border);
-                Wrapped(kRed, "%s", g.conns[c].capErr.c_str());
-            } else {
-                PreviewBox(nullptr, 0, 0, "Abriendo...", border);
+                if (BusyByOther(c)) empty = "En uso por otro programa";
+                else if (Capturing(c)) {
+                    signal = k.demoPattern >= 0 || (k.cap && k.cap->GetStatus().signal);
+                    if (signal) srv = GrabSRV(c, w, h, refs);
+                    empty = "Sin señal";
+                } else if (!k.capErr.empty()) empty = "No se pudo abrir";
+                else empty = "Abriendo...";
             }
+            PreviewBox(srv, w, h, empty, border);
+            ImVec4 col;
+            std::string st = SlotStatus(s, col);
+            Wrapped(col, "%s", st.c_str());
+            if (c >= 0 && g.conns[c].cap) {
+                auto stt = g.conns[c].cap->GetStatus();
+                if (!stt.note.empty()) Wrapped(kAmber, "%s", stt.note.c_str());
+                if (stt.signal && g.out && g.outFps > 0 && std::fabs(stt.fps - g.outFps) > 0.01)
+                    Wrapped(kAmber, "Cadencia distinta a la salida: se repiten o descartan fotogramas.");
+            }
+            if (c >= 0 && !g.conns[c].capErr.empty()) Wrapped(kRed, "%s", g.conns[c].capErr.c_str());
             if (ImGui::SmallButton("Quitar entrada")) removeSlot = s;
-            ImGui::Unindent(4 * g.dpi);
-            ImGui::Spacing();
         }
+        ImGui::Spacing();
+        ImGui::Separator();
         ImGui::PopID();
     }
     if (removeSlot >= 0) {
         g.ui.inputs.erase(removeSlot);
+        g.editing.erase(removeSlot);
         MarkDirty();
     }
-    if ((int)g.ui.inputs.size() < kMaxInputs) {
-        if (ImGui::Button("+  Añadir entrada", ImVec2(-1, 0))) {
-            int s = 0;
-            while (g.ui.inputs.count(s)) ++s;
-            g.ui.inputs[s] = InputConfig();
-            MarkDirty();
-        }
+    ImGui::Spacing();
+    if ((int)g.ui.inputs.size() < kMaxInputs && ImGui::Button("+  Añadir entrada", ImVec2(-1, 0))) {
+        int s = 0;
+        while (g.ui.inputs.count(s)) ++s;
+        g.ui.inputs[s] = InputConfig();
+        g.editing.insert(s);
+        MarkDirty();
     }
-    if (g.ui.inputs.empty()) Hint("Añade una entrada por cada cámara o señal que quieras usar y elige su conector.");
+    if (g.ui.inputs.empty()) Hint("Añade una entrada por cada cámara o señal y elige su conector.");
 }
 
-static void OutputSection(std::vector<ID3D11ShaderResourceView*>& refs) {
+static void OutputSection() {
     ImGui::Spacing();
-    ImGui::SeparatorText("Salida");
+    Section("Salida");
     int c = (g.ui.output.device >= 0 && g.ui.output.device < (int)g.conns.size()) ? g.ui.output.device : -1;
     ImGui::SetNextItemWidth(-1);
     if (ImGui::BeginCombo("##salida", c >= 0 ? g.conns[c].info.name.c_str() : "Elegir conector de salida...")) {
@@ -637,22 +759,6 @@ static void OutputSection(std::vector<ID3D11ShaderResourceView*>& refs) {
         }
         ImGui::EndCombo();
     }
-    ID3D11ShaderResourceView* srv = nullptr;
-    int ow = 0, oh = 0;
-    {
-        std::lock_guard<std::mutex> lk(g.gpu);
-        srv = g.comp.OutputSRV();
-        if (srv) { srv->AddRef(); refs.push_back(srv); }
-        ow = g.comp.OutputWidth();
-        oh = g.comp.OutputHeight();
-    }
-    bool live = g.out || g.demoOut;
-    PreviewBox(live ? srv : nullptr, ow, oh, c < 0 ? "Sin salida" : (g.outErr.empty() ? "Arrancando..." : "Error"),
-               live ? IM_COL32(110, 200, 255, 255) : IM_COL32(70, 70, 75, 255));
-    if (live) Wrapped(kBlue, "Saliendo por %s en %s", g.conns[c].info.name.c_str(), g.outModeName.c_str());
-    else if (c >= 0 && !g.outErr.empty()) Wrapped(kRed, "%s", g.outErr.c_str());
-    else if (c < 0) Hint("Solo se ofrecen los conectores con salida que no están en uso.");
-
     const char* cur = g.ui.output.mode == "auto" ? "Automático" : g.ui.output.mode.c_str();
     ImGui::SetNextItemWidth(-1);
     if (ImGui::BeginCombo("##formato", (std::string("Formato: ") + cur).c_str())) {
@@ -669,15 +775,27 @@ static void OutputSection(std::vector<ID3D11ShaderResourceView*>& refs) {
             }
         ImGui::EndCombo();
     }
-    if (!g.driverVer.empty()) Hint(("Desktop Video " + g.driverVer).c_str());
+    if (g.out || g.demoOut) Wrapped(kBlue, "Saliendo en %s", g.outModeName.c_str());
+    else if (c >= 0 && !g.outErr.empty()) Wrapped(kRed, "%s", g.outErr.c_str());
+    else if (c < 0) Hint("Sin salida. Solo se ofrecen conectores libres.");
+    if (!g.driverVer.empty()) {
+        ImGui::Spacing();
+        Hint(("Desktop Video " + g.driverVer).c_str());
+    }
 }
 
 static void LeftPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     InputsPanel(refs);
-    OutputSection(refs);
+    OutputSection();
 }
 
 // ============================================================ editor (centro)
+static std::string LayerLabel(const LayerConfig& l) {
+    std::string s = "Capa " + std::to_string(l.id) + " · " + SlotShort(l.input);
+    if (l.cropMode) s += " (recorte)";
+    return s;
+}
+
 static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     ID3D11ShaderResourceView* srv = nullptr;
     int ow, oh;
@@ -690,30 +808,23 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     }
     if (!srv || ow <= 0) return;
 
-    LayoutConfig* L = CurrentLayout();
-    ImGui::TextUnformatted(L ? L->name.c_str() : "");
-    ImGui::SameLine();
-    std::string info = std::to_string(ow) + "×" + std::to_string(oh) + "  ·  " +
-                       ((g.out || g.demoOut) ? "salida " + g.outModeName : std::string("sin salida"));
-    ImGui::TextDisabled("%s", info.c_str());
-
-    float helpH = ImGui::GetFrameHeightWithSpacing() + ImGui::GetTextLineHeightWithSpacing() * 3;
     ImVec2 avail = ImGui::GetContentRegionAvail();
-    avail.y = std::max(50.0f, avail.y - helpH);
+    avail.y = std::max(50.0f, avail.y - ImGui::GetFrameHeightWithSpacing());
     float s = std::min(avail.x / ow, avail.y / oh);
     ImVec2 size(ow * s, oh * s);
     ImVec2 p0 = ImGui::GetCursorScreenPos();
     p0.x += (avail.x - size.x) * 0.5f;
-    p0.y += std::max(0.0f, (avail.y - size.y) * 0.35f);  // centrado (algo por encima del centro)
+    p0.y += (avail.y - size.y) * 0.5f;
     ImGui::SetCursorScreenPos(p0);
     ImGui::Image(Tex(srv), size);
     ImGui::SetCursorScreenPos(p0);
     ImGui::InvisibleButton("##lienzo", size);
     bool hovered = ImGui::IsItemHovered(), active = ImGui::IsItemActive(), clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRect(p0, ImVec2(p0.x + size.x, p0.y + size.y), IM_COL32(90, 90, 90, 255));
+    dl->AddRect(ImVec2(p0.x - 1, p0.y - 1), ImVec2(p0.x + size.x + 1, p0.y + size.y + 1), IM_COL32(255, 255, 255, 30));
     dl->PushClipRect(p0, ImVec2(p0.x + size.x, p0.y + size.y), true);
 
+    LayoutConfig* L = CurrentLayout();
     if (L) {
         if (g.selLayer >= (int)L->layers.size()) g.selLayer = -1;
         auto cellRect = [&](const LayerConfig& l, ImVec2& a, ImVec2& b) {
@@ -721,41 +832,37 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
             b = ImVec2(a.x + l.cell[2] * size.x, a.y + l.cell[3] * size.y);
         };
         ImVec2 m = ImGui::GetMousePos();
-        for (int i = 0; i < (int)L->layers.size(); ++i) {
-            const LayerConfig& l = L->layers[i];
-            ImU32 col = kLayerCol[l.input % 8];
-            ImVec2 a, b;
-            cellRect(l, a, b);
-            int sw, sh;
-            SourceSize(l.input, sw, sh);
-            LayerPlacement pl;
-            InputConfig ic = g.ui.inputs.count(l.input) ? g.ui.inputs[l.input] : InputConfig();
-            if (PlaceLayer(l, ic, sw, sh, ow, oh, pl)) {
-                ImVec2 da(p0.x + pl.dest[0] * s, p0.y + pl.dest[1] * s);
-                ImVec2 db(da.x + pl.dest[2] * s, da.y + pl.dest[3] * s);
-                dl->AddRect(da, db, (col & 0x00FFFFFF) | 0x50000000);
+        for (int pass = 0; pass < 2; ++pass)  // la seleccionada se dibuja la última, por encima
+            for (int i = 0; i < (int)L->layers.size(); ++i) {
+                bool sel = i == g.selLayer;
+                if ((pass == 1) != sel) continue;
+                const LayerConfig& l = L->layers[i];
+                ImU32 col = LayerColor(l);
+                ImVec2 a, b;
+                cellRect(l, a, b);
+                if (!SlotHasConnector(l.input)) {
+                    dl->AddRectFilled(a, b, Alpha(col, 24));
+                    const char* t = g.ui.inputs.count(l.input) ? "sin conector" : "entrada no creada";
+                    ImVec2 ts = ImGui::CalcTextSize(t);
+                    dl->AddText(ImVec2((a.x + b.x - ts.x) / 2, (a.y + b.y - ts.y) / 2), Alpha(col, 170), t);
+                }
+                if (sel) dl->AddRectFilled(a, b, Alpha(col, 28));
+                dl->AddRect(a, b, sel ? col : Alpha(col, 150), 0, 0, sel ? 2.5f : 1.0f);
+                std::string lab = LayerLabel(l);
+                if (l.rotation) lab += "  " + std::to_string(l.rotation) + "°";
+                ImVec2 ts = ImGui::CalcTextSize(lab.c_str());
+                dl->PushClipRect(a, b, true);
+                dl->AddRectFilled(ImVec2(a.x + 3, a.y + 3), ImVec2(a.x + 11 + ts.x, a.y + 7 + ts.y), sel ? col : IM_COL32(0, 0, 0, 170), 4);
+                dl->AddText(ImVec2(a.x + 7, a.y + 5), sel ? IM_COL32(10, 10, 12, 255) : col, lab.c_str());
+                dl->PopClipRect();
+                if (sel)
+                    for (float hx : {a.x, (a.x + b.x) / 2, b.x})
+                        for (float hy : {a.y, (a.y + b.y) / 2, b.y})
+                            if (!(hx == (a.x + b.x) / 2 && hy == (a.y + b.y) / 2)) {
+                                dl->AddRectFilled(ImVec2(hx - 5, hy - 5), ImVec2(hx + 5, hy + 5), IM_COL32(255, 255, 255, 255), 2);
+                                dl->AddRect(ImVec2(hx - 5, hy - 5), ImVec2(hx + 5, hy + 5), col, 2, 0, 2);
+                            }
             }
-            if (!SlotHasConnector(l.input)) {  // capa sin fuente: se ve dónde está
-                dl->AddRectFilled(a, b, (col & 0x00FFFFFF) | 0x18000000);
-                const char* t = "sin conector";
-                ImVec2 ts = ImGui::CalcTextSize(t);
-                dl->AddText(ImVec2((a.x + b.x - ts.x) / 2, (a.y + b.y - ts.y) / 2), (col & 0x00FFFFFF) | 0xB0000000, t);
-            }
-            bool sel = i == g.selLayer;
-            dl->AddRect(a, b, sel ? col : (col & 0x00FFFFFF) | 0x90000000, 0, 0, sel ? 3.0f : 1.0f);
-            std::string lab = SlotName(l.input);
-            if (l.rotation) lab += "  " + std::to_string(l.rotation) + "°";
-            ImVec2 ts = ImGui::CalcTextSize(lab.c_str());
-            dl->PushClipRect(a, b, true);
-            dl->AddRectFilled(ImVec2(a.x + 2, a.y + 2), ImVec2(a.x + 8 + ts.x, a.y + 6 + ts.y), IM_COL32(0, 0, 0, 170));
-            dl->AddText(ImVec2(a.x + 5, a.y + 4), col, lab.c_str());
-            dl->PopClipRect();
-            if (sel)
-                for (float hx : {a.x, (a.x + b.x) / 2, b.x})
-                    for (float hy : {a.y, (a.y + b.y) / 2, b.y})
-                        if (!(hx == (a.x + b.x) / 2 && hy == (a.y + b.y) / 2))
-                            dl->AddRectFilled(ImVec2(hx - 4, hy - 4), ImVec2(hx + 4, hy + 4), col);
-        }
 
         static int dragMode = 0;  // 1 izq, 2 dcha, 4 arriba, 8 abajo, 16 mover
         static float startCell[4];
@@ -784,7 +891,7 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         if (clicked) {
             dragMode = 0;
             if (g.selLayer >= 0) dragMode = edgeMask(L->layers[g.selLayer]);
-            if (!dragMode) {
+            if (!dragMode) {  // la capa de delante bajo el ratón (la última del vector)
                 g.selLayer = -1;
                 for (int i = (int)L->layers.size() - 1; i >= 0; --i)
                     if (edgeMask(L->layers[i]) == 16) { g.selLayer = i; dragMode = 16; break; }
@@ -797,7 +904,7 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         if (active && g.selLayer >= 0 && dragMode && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 1.0f)) {
             float dx = (m.x - startMouse.x) / size.x, dy = (m.y - startMouse.y) / size.y;
             float x0 = startCell[0], y0 = startCell[1], x1 = x0 + startCell[2], y1 = y0 + startCell[3];
-            if (dragMode == 16) {  // mover sin salirse del lienzo
+            if (dragMode == 16) {
                 float w = startCell[2], h = startCell[3];
                 float nx = std::clamp(x0 + dx, 0.0f, 1.0f - w), ny = std::clamp(y0 + dy, 0.0f, 1.0f - h);
                 float sx = Snap(nx), sx1 = Snap(nx + w);
@@ -820,11 +927,15 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     }
     dl->PopClipRect();
 
-    ImGui::SetCursorScreenPos(ImVec2(ImGui::GetWindowPos().x + ImGui::GetStyle().WindowPadding.x,
-                                     p0.y + size.y + ImGui::GetStyle().ItemSpacing.y));
+    // Barra bajo el lienzo
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + size.y + ImGui::GetStyle().ItemSpacing.y));
     ImGui::Checkbox("Imantar a rejilla", &g.snap);
-    Hint("Clic en una capa para seleccionarla. Arrástrala para moverla; tira de bordes y esquinas para cambiar su tamaño. "
-         "Las teclas 1-9 cambian de layout.");
+    HelpMarker("Clic en una capa para seleccionarla. Arrástrala para moverla; tira de bordes y esquinas para "
+               "cambiar su tamaño. Supr o Retroceso borra la capa seleccionada. Las teclas 1-9 cambian de layout.");
+    std::string info = std::to_string(ow) + "×" + std::to_string(oh);
+    float iw = ImGui::CalcTextSize(info.c_str()).x;
+    ImGui::SameLine(p0.x + size.x - ImGui::GetWindowPos().x - iw);
+    ImGui::TextDisabled("%s", info.c_str());
 }
 
 // Recorte sobre la imagen de la entrada.
@@ -833,10 +944,10 @@ static void CropEditor(LayerConfig& l, std::vector<ID3D11ShaderResourceView*>& r
     int w = 0, h = 0;
     ID3D11ShaderResourceView* srv = conn >= 0 && Capturing(conn) ? GrabSRV(conn, w, h, refs) : nullptr;
     if (!srv || w <= 0) {
-        Hint("Asigna a esta entrada un conector con señal para dibujar el recorte sobre su imagen.");
+        Hint("Conecta una señal a esta entrada para dibujar el recorte sobre su imagen.");
         return;
     }
-    if (l.cropMode != 2) {  // a píxeles para editar
+    if (l.cropMode != 2) {
         float c[4] = {0, 0, 1, 1};
         if (l.cropMode == 1) memcpy(c, l.crop, sizeof(c));
         l.crop[0] = c[0] * w; l.crop[1] = c[1] * h; l.crop[2] = c[2] * w; l.crop[3] = c[3] * h;
@@ -853,12 +964,12 @@ static void CropEditor(LayerConfig& l, std::vector<ID3D11ShaderResourceView*>& r
     bool active = ImGui::IsItemActive(), hovered = ImGui::IsItemHovered();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 a(p0.x + l.crop[0] * s, p0.y + l.crop[1] * s), b(a.x + l.crop[2] * s, a.y + l.crop[3] * s);
-    ImU32 shade = IM_COL32(0, 0, 0, 150);
+    ImU32 shade = IM_COL32(0, 0, 0, 160);
     dl->AddRectFilled(p0, ImVec2(p0.x + size.x, a.y), shade);
     dl->AddRectFilled(ImVec2(p0.x, b.y), ImVec2(p0.x + size.x, p0.y + size.y), shade);
     dl->AddRectFilled(ImVec2(p0.x, a.y), ImVec2(a.x, b.y), shade);
     dl->AddRectFilled(ImVec2(b.x, a.y), ImVec2(p0.x + size.x, b.y), shade);
-    dl->AddRect(a, b, IM_COL32(255, 210, 60, 255), 0, 0, 2);
+    dl->AddRect(a, b, LayerColor(l), 0, 0, 2);
 
     ImVec2 m = ImGui::GetMousePos();
     static int mode = 0;
@@ -883,7 +994,7 @@ static void CropEditor(LayerConfig& l, std::vector<ID3D11ShaderResourceView*>& r
     }
     if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
         mode = mask();
-        if (!mode) {  // clic fuera del recuadro: dibujar uno nuevo
+        if (!mode) {
             mode = 2 | 8;
             l.crop[0] = (m.x - p0.x) / s; l.crop[1] = (m.y - p0.y) / s; l.crop[2] = l.crop[3] = 1;
         }
@@ -912,8 +1023,8 @@ static void CropEditor(LayerConfig& l, std::vector<ID3D11ShaderResourceView*>& r
             MarkDirty();
         }
     }
-    Hint("Arrastra el recuadro o sus bordes. Clic fuera de él para dibujar uno nuevo.");
     if (ImGui::DragFloat4("Recorte px", l.crop, 1.0f, 0, 8192, "%.0f")) MarkDirty();
+    HelpMarker("Arrastra el recuadro o sus bordes sobre la imagen. Clic fuera de él para dibujar uno nuevo.");
     if (ImGui::SmallButton("Imagen completa")) {
         l.crop[0] = l.crop[1] = 0; l.crop[2] = (float)w; l.crop[3] = (float)h;
         MarkDirty();
@@ -924,9 +1035,10 @@ static void CropEditor(LayerConfig& l, std::vector<ID3D11ShaderResourceView*>& r
 static void ResetLayout(LayoutConfig& L) {
     if (L.preset >= 0) {
         std::vector<LayerConfig> layers = PresetLayout(L.preset).layers;
-        for (size_t i = 0; i < layers.size() && i < L.layers.size(); ++i) {  // conserva entrada y recorte
+        for (size_t i = 0; i < layers.size() && i < L.layers.size(); ++i) {  // conserva entrada, recorte e id
             layers[i].input = L.layers[i].input;
             layers[i].cropMode = L.layers[i].cropMode;
+            layers[i].id = L.layers[i].id;
             memcpy(layers[i].crop, L.layers[i].crop, sizeof(layers[i].crop));
         }
         L.layers = layers;
@@ -935,69 +1047,104 @@ static void ResetLayout(LayoutConfig& L) {
     }
 }
 
-static void SidePanel(std::vector<ID3D11ShaderResourceView*>& refs) {
-    ImGui::PushItemWidth(-ImGui::GetFontSize() * 6.5f);  // sitio para las etiquetas
-    struct PopW { ~PopW() { ImGui::PopItemWidth(); } } popw;
-    const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
+// Divide una capa en varias, cada una con el recorte de una cámara del multiview.
+static void SplitLayer(LayoutConfig& L, int idx, int mode) {
+    LayerConfig base = L.layers[idx];
+    int w, h;
+    SourceSize(base.input, w, h);
+    const float W = (float)w, H = (float)h, *c = base.cell;
+    struct R { float x, y, w, h; };
+    std::vector<R> src, cells;
+    switch (mode) {
+        case 0:  // 2 lado a lado
+            src = {{0, 0, W / 2, H}, {W / 2, 0, W / 2, H}};
+            cells = {{c[0], c[1], c[2] / 2, c[3]}, {c[0] + c[2] / 2, c[1], c[2] / 2, c[3]}};
+            break;
+        case 1:  // 2 lado a lado, 16:9 con bandas negras arriba y abajo
+            src = {{0, H / 4, W / 2, H / 2}, {W / 2, H / 4, W / 2, H / 2}};
+            cells = {{c[0], c[1], c[2] / 2, c[3]}, {c[0] + c[2] / 2, c[1], c[2] / 2, c[3]}};
+            break;
+        case 2:  // 2 arriba y abajo
+            src = {{0, 0, W, H / 2}, {0, H / 2, W, H / 2}};
+            cells = {{c[0], c[1], c[2], c[3] / 2}, {c[0], c[1] + c[3] / 2, c[2], c[3] / 2}};
+            break;
+        default:  // quad
+            src = {{0, 0, W / 2, H / 2}, {W / 2, 0, W / 2, H / 2}, {0, H / 2, W / 2, H / 2}, {W / 2, H / 2, W / 2, H / 2}};
+            cells = {{c[0], c[1], c[2] / 2, c[3] / 2}, {c[0] + c[2] / 2, c[1], c[2] / 2, c[3] / 2},
+                     {c[0], c[1] + c[3] / 2, c[2] / 2, c[3] / 2}, {c[0] + c[2] / 2, c[1] + c[3] / 2, c[2] / 2, c[3] / 2}};
+            break;
+    }
+    L.layers.erase(L.layers.begin() + idx);
+    int nextId = std::max(NextLayerId(L), base.id + 1);
+    std::vector<LayerConfig> nl;
+    for (size_t k = 0; k < src.size(); ++k) {
+        LayerConfig l = base;
+        l.cropMode = 2;
+        l.crop[0] = src[k].x; l.crop[1] = src[k].y; l.crop[2] = src[k].w; l.crop[3] = src[k].h;
+        l.cell[0] = cells[k].x; l.cell[1] = cells[k].y; l.cell[2] = cells[k].w; l.cell[3] = cells[k].h;
+        l.id = k == 0 ? base.id : nextId++;
+        nl.push_back(l);
+    }
+    // la primera queda delante: se insertan en orden inverso de dibujo
+    L.layers.insert(L.layers.begin() + idx, nl.rbegin(), nl.rend());
+}
 
-    // ---- layouts
-    ImGui::SeparatorText("Layouts");
-    for (int i = 0; i < (int)g.ui.layouts.size(); ++i) {
-        char lab[128];
-        snprintf(lab, sizeof(lab), "%d   %s##L%d", i + 1, g.ui.layouts[i].name.c_str(), i);
-        if (ImGui::Selectable(lab, i == g.uiLayout)) {
-            g.uiLayout = i;
-            g.selLayer = -1;
-            MarkDirty();
+static void NewLayoutPopup() {
+    if (!ImGui::BeginPopup("nuevo")) return;
+    ImGui::TextDisabled("Plantillas");
+    for (int k = 0; k < PresetCount(); ++k)
+        if (ImGui::Selectable(PresetName(k))) {
+            g.ui.layouts.push_back(PresetLayout(k));
+            SelectLayout((int)g.ui.layouts.size() - 1);
         }
-    }
-    if (ImGui::Button("Nuevo...", ImVec2(bw, 0))) ImGui::OpenPopup("plantillas");
-    if (ImGui::BeginPopup("plantillas")) {
-        ImGui::TextDisabled("Partir de una plantilla");
-        for (int k = 0; k < PresetCount(); ++k)
-            if (ImGui::Selectable(PresetName(k))) {
-                g.ui.layouts.push_back(PresetLayout(k));
-                g.uiLayout = (int)g.ui.layouts.size() - 1;
-                g.selLayer = -1;
-                MarkDirty();
+    ImGui::Separator();
+    ImGui::TextDisabled("Rejilla");
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 9);
+    ImGui::SliderInt("Columnas", &g.gridCols, 1, 4);
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 9);
+    ImGui::SliderInt("Filas", &g.gridRows, 1, 4);
+    if (ImGui::RadioButton("Horizontal", !g.gridVertical)) g.gridVertical = false;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Vertical (monitor girado)", g.gridVertical)) g.gridVertical = true;
+    // Miniatura de la rejilla tal como se verá en el monitor
+    {
+        float bw = ImGui::GetFontSize() * (g.gridVertical ? 4.5f : 8), bh = ImGui::GetFontSize() * (g.gridVertical ? 8 : 4.5f);
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        for (int r = 0; r < g.gridRows; ++r)
+            for (int q = 0; q < g.gridCols; ++q) {
+                ImVec2 a(p.x + q * bw / g.gridCols, p.y + r * bh / g.gridRows);
+                ImVec2 b(a.x + bw / g.gridCols - 2, a.y + bh / g.gridRows - 2);
+                dl->AddRectFilled(a, b, Alpha(kLayerCol[(r * g.gridCols + q) % 8], 120), 3);
             }
-        ImGui::Separator();
-        if (ImGui::Selectable("Vacío")) {
-            g.ui.layouts.push_back({"Layout " + std::to_string(g.ui.layouts.size() + 1), {}, -1});
-            g.uiLayout = (int)g.ui.layouts.size() - 1;
-            g.selLayer = -1;
-            MarkDirty();
-        }
-        ImGui::EndPopup();
+        ImGui::Dummy(ImVec2(bw, bh));
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Duplicar", ImVec2(bw, 0)) && CurrentLayout()) {
-        LayoutConfig c = *CurrentLayout();
-        c.name += " (copia)";
-        g.ui.layouts.push_back(c);
-        g.uiLayout = (int)g.ui.layouts.size() - 1;
-        MarkDirty();
+    if (ImGui::Button("Crear rejilla")) {
+        std::vector<int> ins;
+        for (auto& [s, ic] : g.ui.inputs) ins.push_back(s);
+        g.ui.layouts.push_back(GridLayout(g.gridCols, g.gridRows, g.gridVertical, ins));
+        SelectLayout((int)g.ui.layouts.size() - 1);
+        ImGui::CloseCurrentPopup();
     }
+    ImGui::Separator();
+    if (ImGui::Selectable("Vacío")) {
+        g.ui.layouts.push_back({"Layout " + std::to_string(g.ui.layouts.size() + 1), {}, -1});
+        SelectLayout((int)g.ui.layouts.size() - 1);
+    }
+    ImGui::EndPopup();
+}
+
+static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
+    ImGui::PushItemWidth(-ImGui::GetFontSize() * 6.0f);
+    struct PopW { ~PopW() { ImGui::PopItemWidth(); } } popw;
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float full = ImGui::GetContentRegionAvail().x;
+    const float b3 = (full - st.ItemSpacing.x * 2) / 3;
     LayoutConfig* L = CurrentLayout();
-    if (ImGui::Button("Restablecer", ImVec2(bw, 0)) && L) {
-        ResetLayout(*L);
-        g.selLayer = -1;
-        MarkDirty();
-    }
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(L && L->preset >= 0 ? "Devuelve posición, tamaño y rotación a los de la plantilla.\nNo cambia entradas, recortes ni salida."
-                                              : "Reparte las capas en una rejilla, sin giro.\nNo cambia entradas, recortes ni salida.");
-    ImGui::SameLine();
-    ImGui::BeginDisabled(g.ui.layouts.size() <= 1);
-    if (ImGui::Button("Borrar", ImVec2(bw, 0)) && L) {
-        g.ui.layouts.erase(g.ui.layouts.begin() + g.uiLayout);
-        g.uiLayout = std::max(0, g.uiLayout - 1);
-        g.selLayer = -1;
-        MarkDirty();
-    }
-    ImGui::EndDisabled();
-    L = CurrentLayout();
     if (!L) return;
+
+    // ---- layout
+    Section("Layout");
     char nb[64];
     snprintf(nb, sizeof(nb), "%s", L->name.c_str());
     ImGui::SetNextItemWidth(-1);
@@ -1006,110 +1153,198 @@ static void SidePanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         SanitizeName(L->name);
         MarkDirty();
     }
-
-    // ---- capas
-    ImGui::SeparatorText("Capas de este layout");
-    for (int i = 0; i < (int)L->layers.size(); ++i) {
-        const LayerConfig& l = L->layers[i];
-        std::string lab = std::to_string(i + 1) + "   " + SlotName(l.input) + "##C" + std::to_string(i);
-        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kLayerCol[l.input % 8]));
-        if (ImGui::Selectable(lab.c_str(), i == g.selLayer)) g.selLayer = i;
-        ImGui::PopStyleColor();
-        if (!SlotHasConnector(l.input)) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("(sin conector)");
-        }
+    if (ImGui::Button("Duplicar", ImVec2(b3, 0))) {
+        LayoutConfig c = *L;
+        c.name += " (copia)";
+        g.ui.layouts.push_back(c);
+        SelectLayout((int)g.ui.layouts.size() - 1);
+        L = CurrentLayout();
     }
-    if (L->layers.empty()) Hint("Este layout no tiene capas.");
-    if (ImGui::Button("Añadir capa", ImVec2(bw, 0))) {
+    ImGui::SameLine();
+    if (ImGui::Button("Restablecer", ImVec2(b3, 0))) {
+        ResetLayout(*L);
+        g.selLayer = -1;
+        MarkDirty();
+    }
+    ImGui::SetItemTooltip(L->preset >= 0 ? "Devuelve posición, tamaño y rotación a los de la plantilla.\nNo cambia entradas, recortes ni salida."
+                                         : "Reparte las capas en una rejilla, sin giro.\nNo cambia entradas, recortes ni salida.");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(g.ui.layouts.size() <= 1);
+    if (ImGui::Button("Borrar", ImVec2(b3, 0))) {
+        g.ui.layouts.erase(g.ui.layouts.begin() + g.uiLayout);
+        SelectLayout(std::max(0, g.uiLayout - 1));
+        ImGui::EndDisabled();
+        return;
+    }
+    ImGui::EndDisabled();
+
+    // ---- capas (la primera de la lista es la de delante)
+    ImGui::Spacing();
+    Section("Capas");
+    int n = (int)L->layers.size();
+    for (int i = n - 1; i >= 0; --i) {
+        const LayerConfig& l = L->layers[i];
+        ImGui::PushID(i);
+        ColorDot(LayerColor(l));
+        std::string lab = LayerLabel(l);
+        if (l.rotation) lab += "   " + std::to_string(l.rotation) + "°";
+        if (ImGui::Selectable(lab.c_str(), i == g.selLayer)) g.selLayer = i;
+        ImGui::PopID();
+    }
+    if (n == 0) Hint("Sin capas. Añade una o crea un layout desde una plantilla o rejilla (+ en la barra de arriba).");
+    const float b4 = (full - st.ItemSpacing.x * 3) / 4;
+    if (ImGui::Button("+ Capa", ImVec2(b4, 0))) {
         LayerConfig l;
-        std::set<int> used;
-        for (auto& x : L->layers) used.insert(x.input);
-        l.input = 0;
-        while (used.count(l.input) && l.input < kMaxInputs - 1) ++l.input;
+        l.input = g.ui.inputs.empty() ? 0 : g.ui.inputs.begin()->first;
         l.cell[0] = l.cell[1] = 0.25f; l.cell[2] = l.cell[3] = 0.5f;
+        l.id = NextLayerId(*L);
         L->layers.push_back(l);
         g.selLayer = (int)L->layers.size() - 1;
         MarkDirty();
     }
+    ImGui::SetItemTooltip("Añadir una capa delante de las demás");
     ImGui::SameLine();
-    ImGui::BeginDisabled(g.selLayer < 0);
-    if (ImGui::Button("Quitar capa", ImVec2(bw, 0)) && g.selLayer >= 0) {
-        L->layers.erase(L->layers.begin() + g.selLayer);
-        g.selLayer = -1;
-        MarkDirty();
-    }
-    if (ImGui::Button("Traer delante", ImVec2(bw, 0)) && g.selLayer >= 0 && g.selLayer + 1 < (int)L->layers.size()) {
+    ImGui::BeginDisabled(g.selLayer < 0 || g.selLayer + 1 >= n);
+    if (ImGui::Button("↑", ImVec2(b4, 0))) {
         std::swap(L->layers[g.selLayer], L->layers[g.selLayer + 1]);
         ++g.selLayer;
         MarkDirty();
     }
+    ImGui::SetItemTooltip("Subir (más delante)");
+    ImGui::EndDisabled();
     ImGui::SameLine();
-    if (ImGui::Button("Enviar detrás", ImVec2(bw, 0)) && g.selLayer > 0) {
+    ImGui::BeginDisabled(g.selLayer <= 0);
+    if (ImGui::Button("↓", ImVec2(b4, 0))) {
         std::swap(L->layers[g.selLayer], L->layers[g.selLayer - 1]);
         --g.selLayer;
         MarkDirty();
     }
+    ImGui::SetItemTooltip("Bajar (más detrás)");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(g.selLayer < 0);
+    if (ImGui::Button("Borrar##capa", ImVec2(b4, 0))) {
+        L->layers.erase(L->layers.begin() + g.selLayer);
+        g.selLayer = -1;
+        MarkDirty();
+    }
+    ImGui::SetItemTooltip("Borrar la capa (Supr)");
     ImGui::EndDisabled();
 
+    // ---- capa seleccionada
     if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) {
         LayerConfig& l = L->layers[g.selLayer];
-        ImGui::SeparatorText(("Capa " + std::to_string(g.selLayer + 1)).c_str());
-        std::string curIn = g.ui.inputs.count(l.input) ? SlotName(l.input) : SlotName(l.input) + " (no existe)";
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LayerColor(l)));
+        Section(("Capa " + std::to_string(l.id)).c_str());
+        ImGui::PopStyleColor();
+        std::string curIn = g.ui.inputs.count(l.input) ? SlotName(l.input) : SlotName(l.input) + " (no creada)";
         if (ImGui::BeginCombo("Entrada", curIn.c_str())) {
             for (auto& [s, ic] : g.ui.inputs)
-                if (ImGui::Selectable((SlotName(s) + "   (" + SlotSource(s) + ")").c_str(), s == l.input)) {
-                    l.input = s;
-                    MarkDirty();
-                }
-            if (g.ui.inputs.empty()) ImGui::TextDisabled("Añade entradas en el panel izquierdo.");
+                if (ImGui::Selectable(SlotName(s).c_str(), s == l.input)) { l.input = s; MarkDirty(); }
+            if (g.ui.inputs.empty()) ImGui::TextDisabled("Crea entradas en el panel izquierdo.");
             ImGui::EndCombo();
         }
-        Hint("Las entradas son las mismas en todos los layouts. Se crean y se conectan en el panel izquierdo.");
         ImGui::TextUnformatted("Rotación");
+        ImGui::SameLine(ImGui::GetFontSize() * 5.5f);
+        float rb = (ImGui::GetContentRegionAvail().x - st.ItemSpacing.x * 3) / 4;
         for (int r : {0, 90, 180, 270}) {
-            ImGui::SameLine();
             char lab[16];
             snprintf(lab, sizeof(lab), "%d°", r);
-            if (ImGui::RadioButton(lab, l.rotation == r)) { l.rotation = r; MarkDirty(); }
+            if (ToggleButton(lab, l.rotation == r, ImVec2(rb, 0))) { l.rotation = r; MarkDirty(); }
+            if (r != 270) ImGui::SameLine();
         }
         int fit = (int)l.fit;
         const char* fits[] = {"Encajar entera", "Llenar (recorta)", "Estirar"};
         if (ImGui::Combo("Encaje", &fit, fits, 3)) { l.fit = (FitMode)fit; MarkDirty(); }
         float pct[4] = {l.cell[0] * 100, l.cell[1] * 100, l.cell[2] * 100, l.cell[3] * 100};
-        if (ImGui::DragFloat4("X Y An Al %", pct, 0.1f, 0, 100, "%.1f")) {
+        if (ImGui::DragFloat4("Posición %", pct, 0.1f, 0, 100, "%.1f")) {
             for (int k = 0; k < 4; ++k) l.cell[k] = pct[k] / 100;
             ClampCell(l.cell);
             MarkDirty();
         }
+        ImGui::SetItemTooltip("X, Y, ancho y alto en %% de la salida");
+
+        if (ImGui::Button("Dividir...", ImVec2(b3, 0))) ImGui::OpenPopup("dividir");
+        ImGui::SetItemTooltip("Separar en varias capas las cámaras que vienen juntas en esta entrada (p. ej. un multiview de Livegrade)");
+        if (ImGui::BeginPopup("dividir")) {
+            ImGui::TextDisabled("La entrada trae...");
+            const char* opts[] = {"2 cámaras lado a lado", "2 lado a lado con bandas negras (16:9)", "2 cámaras arriba y abajo",
+                                  "4 cámaras (quad)"};
+            for (int k = 0; k < 4; ++k)
+                if (ImGui::Selectable(opts[k])) {
+                    SplitLayer(*L, g.selLayer, k);
+                    MarkDirty();
+                }
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine();
         bool ownCrop = l.cropMode != 0;
-        if (ImGui::Checkbox("Recortar una zona de la entrada", &ownCrop)) {
+        if (ImGui::Checkbox("Recortar", &ownCrop)) {
             if (!ownCrop) l.cropMode = 0;
             else { l.cropMode = 1; l.crop[0] = l.crop[1] = 0; l.crop[2] = l.crop[3] = 1; }
             MarkDirty();
         }
-        Hint("Para separar cámaras de un multiview (p. ej. Livegrade) o quitar los menús de cámara.");
-        if (l.cropMode != 0) CropEditor(l, refs);
+        HelpMarker("Elige qué zona de la entrada muestra esta capa: para separar cámaras de un multiview o quitar los menús de cámara.");
+        if (g.selLayer < (int)L->layers.size() && L->layers[g.selLayer].cropMode != 0) CropEditor(L->layers[g.selLayer], refs);
     }
 
     // ---- calidad de salida
-    ImGui::SeparatorText("Calidad de la salida");
-    int scaler = g.ui.output.scaler;
-    const char* scalers[] = {"Lanczos-3 (calidad)", "Píxel exacto (×2 sin interpolar)"};
-    if (ImGui::Combo("Escalado", &scaler, scalers, 2)) { g.ui.output.scaler = scaler; MarkDirty(); }
-    if (ImGui::SliderFloat("Anti-ringing", &g.ui.output.antiRing, 0, 1, "%.2f")) MarkDirty();
-    if (ImGui::SliderFloat("Pre-enfoque", &g.ui.output.sharpen, 0, 2, "%.2f")) MarkDirty();
-    int pr = g.ui.output.preroll;
-    if (ImGui::SliderInt("Preroll", &pr, 1, 4)) {
-        g.ui.output.preroll = pr;
-        MarkDirty();
-        g.pending.push_back([] { StartOutput(); });
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("Calidad de la salida")) {
+        int scaler = g.ui.output.scaler;
+        const char* scalers[] = {"Lanczos-3", "Píxel exacto"};
+        if (ImGui::Combo("Escalado", &scaler, scalers, 2)) { g.ui.output.scaler = scaler; MarkDirty(); }
+        ImGui::SameLine();
+        ImGui::TextDisabled("(?)");
+        ImGui::SetItemTooltip("Lanczos-3: máxima calidad sin halos.\nPíxel exacto: sin interpolar, ideal para x2 (1080 -> 2160).");
+        if (ImGui::SliderFloat("Anti-ringing", &g.ui.output.antiRing, 0, 1, "%.2f")) MarkDirty();
+        if (ImGui::SliderFloat("Pre-enfoque", &g.ui.output.sharpen, 0, 2, "%.2f")) MarkDirty();
+        int pr = g.ui.output.preroll;
+        if (ImGui::SliderInt("Preroll", &pr, 1, 4)) {
+            g.ui.output.preroll = pr;
+            MarkDirty();
+            g.pending.push_back([] { StartOutput(); });
+        }
+        ImGui::SetItemTooltip("Fotogramas en cola en la tarjeta. 2 = baja latencia; 3 si hay fotogramas tardíos.");
     }
-    Hint("Preroll 2 = baja latencia. Súbelo a 3 si la barra inferior muestra fotogramas tardíos.");
+}
+
+// ============================================================ barra superior e inferior
+static void TopBar() {
+    const ImGuiStyle& st = ImGui::GetStyle();
+    float bw = ImGui::CalcTextSize("Entradas").x + st.FramePadding.x * 2;
+    if (ToggleButton("Entradas", g.showLeft, ImVec2(bw, 0))) g.showLeft = !g.showLeft;
+    ImGui::SameLine();
+    float rbw = ImGui::CalcTextSize("Capas").x + st.FramePadding.x * 2;
+    float tabsW = ImGui::GetContentRegionAvail().x - rbw - st.ItemSpacing.x;
+    ImGui::BeginChild("tabs", ImVec2(tabsW, ImGui::GetFrameHeight() + 4), 0,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
+    if (ImGui::BeginTabBar("layouts", ImGuiTabBarFlags_FittingPolicyScroll | ImGuiTabBarFlags_NoTooltip)) {
+        int force = g.forceTab;
+        for (int i = 0; i < (int)g.ui.layouts.size(); ++i) {
+            char lab[96];
+            snprintf(lab, sizeof(lab), "%d  %s###L%d", i + 1, g.ui.layouts[i].name.c_str(), i);
+            if (ImGui::BeginTabItem(lab, nullptr, force == i ? ImGuiTabItemFlags_SetSelected : 0)) {
+                if (force < 0 && i != g.uiLayout) {
+                    g.uiLayout = i;
+                    g.selLayer = -1;
+                    MarkDirty();
+                }
+                ImGui::EndTabItem();
+            }
+        }
+        g.forceTab = -1;
+        if (ImGui::TabItemButton("+", ImGuiTabItemFlags_Trailing | ImGuiTabItemFlags_NoTooltip)) ImGui::OpenPopup("nuevo");
+        NewLayoutPopup();
+        ImGui::EndTabBar();
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+    if (ToggleButton("Capas", g.showRight, ImVec2(rbw, 0))) g.showRight = !g.showRight;
 }
 
 static void StatusBar() {
-    ImGui::Separator();
     std::string left;
     if (g.out) {
         char b[160];
@@ -1119,15 +1354,14 @@ static void StatusBar() {
     } else if (g.demoOut) {
         left = "Salida " + g.outModeName;
     } else {
-        left = "Sin salida: elige un conector en Salida (panel izquierdo). La vista previa funciona igualmente.";
+        left = "Sin salida";
     }
-    const char* right = g.dirty ? "Guardando..." : "Configuración guardada";
+    const char* right = g.dirty ? "Guardando..." : "Guardado";
     float rw = ImGui::CalcTextSize(right).x;
     float winR = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
     ImVec2 c0 = ImGui::GetCursorScreenPos();
     ImGui::PushClipRect(c0, ImVec2(winR - rw - 20, c0.y + ImGui::GetTextLineHeight() + 4), true);
-    if (g.out || g.demoOut) ImGui::TextUnformatted(left.c_str());
-    else ImGui::TextDisabled("%s", left.c_str());
+    ImGui::TextDisabled("%s", left.c_str());
     ImGui::PopClipRect();
     ImGui::SameLine();
     ImGui::SetCursorScreenPos(ImVec2(winR - rw, c0.y));
@@ -1332,12 +1566,13 @@ static void SaveBackbuffer(const std::string& path, ID3D11Texture2D* bb) {
 }
 
 // Escenas de la autoprueba: tamaño de ventana + estado de la interfaz.
-struct Scene { int w, h, layout, sel; bool crop; int out; const char* file; };
+struct Scene { int w, h, layout, sel; bool crop; int out; bool left, right; int edit; const char* file; };
 static const Scene kScenes[] = {
-    {1280, 720, 2, 0, false, -1, "ventana_1280x720.ppm"},
-    {1920, 1080, 1, 1, false, 3, "ventana_1920x1080_quad.ppm"},
-    {1600, 900, 0, 0, true, 3, "ventana_1600x900_recorte.ppm"},
-    {1000, 640, 3, 2, false, -1, "ventana_1000x640.ppm"},
+    {1280, 720, 2, 0, false, -1, true, true, -1, "a_2apiladas.ppm"},
+    {1920, 1080, 1, 1, false, 3, true, true, 0, "b_quad_editando_entrada.ppm"},
+    {1600, 900, 0, 1, true, 3, true, true, -1, "c_recorte.ppm"},
+    {1600, 900, 3, -1, false, -1, false, false, -1, "d_sin_paneles.ppm"},
+    {1000, 640, 1, 2, false, -1, true, true, -1, "e_ventana_minima.ppm"},
 };
 static const int kSceneCount = (int)(sizeof(kScenes) / sizeof(kScenes[0]));
 
@@ -1392,6 +1627,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             }
     }
     g.uiLayout = std::clamp(g.ui.startLayout, 0, (int)g.ui.layouts.size() - 1);
+    g.forceTab = g.uiLayout;
 
     // ---- GPU
     if (!g.comp.Init(err)) {
@@ -1424,17 +1660,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
     g.dpi = ImGui_ImplWin32_GetDpiScaleForHwnd(gHwnd);
-    style.FrameRounding = 3;
-    style.GrabRounding = 3;
-    style.ItemSpacing = ImVec2(8, 6);
-    style.WindowPadding = ImVec2(10, 10);
-    style.ScaleAllSizes(g.dpi);
+    ApplyStyle(g.dpi);
     ImFontConfig fc;
     static const ImWchar ranges[] = {0x0020, 0x00FF, 0x2010, 0x2027, 0x2190, 0x2193, 0};  // latín, guiones, flechas
-    if (GetFileAttributesA("C:\\Windows\\Fonts\\segoeui.ttf") != INVALID_FILE_ATTRIBUTES)
-        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 17.0f * g.dpi, &fc, ranges);
-    else
+    if (GetFileAttributesA("C:\\Windows\\Fonts\\segoeui.ttf") != INVALID_FILE_ATTRIBUTES) {
+        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 16.5f * g.dpi, &fc, ranges);
+        const char* bold = GetFileAttributesA("C:\\Windows\\Fonts\\seguisb.ttf") != INVALID_FILE_ATTRIBUTES
+                               ? "C:\\Windows\\Fonts\\seguisb.ttf" : "C:\\Windows\\Fonts\\segoeuib.ttf";
+        if (GetFileAttributesA(bold) != INVALID_FILE_ATTRIBUTES) gFontBold = io.Fonts->AddFontFromFileTTF(bold, 16.5f * g.dpi, &fc, ranges);
+    } else {
         io.FontGlobalScale = g.dpi;
+    }
     ImGui_ImplWin32_Init(gHwnd);
     ImGui_ImplDX11_Init(g.comp.Device(), g.comp.Context());
 
@@ -1491,9 +1727,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             const Scene& sc = kScenes[scene];
             SetWindowPos(gHwnd, nullptr, 0, 0, sc.w, sc.h, SWP_NOMOVE | SWP_NOZORDER);
             g.uiLayout = sc.layout;
+            g.forceTab = sc.layout;
             g.selLayer = sc.sel;
-            if (sc.crop) {  // la Entrada 1 del side by side, recortando su mitad izquierda
-                LayerConfig& l = g.ui.layouts[sc.layout].layers[0];
+            g.showLeft = sc.left;
+            g.showRight = sc.right;
+            g.editing.clear();
+            if (sc.edit >= 0) g.editing.insert(sc.edit);
+            if (sc.crop) {  // la capa de delante del side by side, recortando su mitad izquierda
+                LayerConfig& l = g.ui.layouts[sc.layout].layers[sc.sel];
                 l.cropMode = 2;
                 l.crop[0] = 0; l.crop[1] = 0; l.crop[2] = 960; l.crop[3] = 1080;
             }
@@ -1524,13 +1765,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         ImGui::NewFrame();
         std::vector<ID3D11ShaderResourceView*> refs;
 
-        if (!io.WantTextInput)
+        if (!io.WantTextInput) {
             for (int k = 0; k < 9; ++k)
-                if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_1 + k), false) && k < (int)g.ui.layouts.size()) {
-                    g.uiLayout = k;
-                    g.selLayer = -1;
-                    MarkDirty();
-                }
+                if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_1 + k), false) && k < (int)g.ui.layouts.size()) SelectLayout(k);
+            LayoutConfig* L = CurrentLayout();
+            if (L && g.selLayer >= 0 && g.selLayer < (int)L->layers.size() &&
+                (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false))) {
+                L->layers.erase(L->layers.begin() + g.selLayer);
+                g.selLayer = -1;
+                MarkDirty();
+            }
+        }
 
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(vp->WorkPos);
@@ -1538,22 +1783,29 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         ImGui::Begin("Rotato", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_NoBringToFrontOnFocus);
+        TopBar();
         float fullW = ImGui::GetContentRegionAvail().x;
-        float leftW = std::clamp(fullW * 0.21f, 230 * g.dpi, 340 * g.dpi);
-        float rightW = std::clamp(fullW * 0.27f, 300 * g.dpi, 420 * g.dpi);
-        float bodyH = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() - style.ItemSpacing.y;
-        ImGui::BeginChild("izq", ImVec2(leftW, bodyH), ImGuiChildFlags_Borders);
-        LeftPanel(refs);
-        ImGui::EndChild();
-        ImGui::SameLine();
-        ImGui::BeginChild("centro", ImVec2(ImGui::GetContentRegionAvail().x - rightW - style.ItemSpacing.x, bodyH),
-                          ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        float leftW = std::clamp(fullW * 0.2f, 240 * g.dpi, 330 * g.dpi);
+        float rightW = std::clamp(fullW * 0.25f, 300 * g.dpi, 400 * g.dpi);
+        float bodyH = ImGui::GetContentRegionAvail().y - ImGui::GetTextLineHeightWithSpacing() - style.ItemSpacing.y;
+        if (g.showLeft) {
+            ImGui::BeginChild("izq", ImVec2(leftW, bodyH), ImGuiChildFlags_AlwaysUseWindowPadding);
+            LeftPanel(refs);
+            ImGui::EndChild();
+            ImGui::SameLine();
+        }
+        float centerW = ImGui::GetContentRegionAvail().x - (g.showRight ? rightW + style.ItemSpacing.x : 0);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+        ImGui::BeginChild("centro", ImVec2(centerW, bodyH), 0, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         EditorPanel(refs);
         ImGui::EndChild();
-        ImGui::SameLine();
-        ImGui::BeginChild("dcha", ImVec2(0, bodyH), ImGuiChildFlags_Borders);
-        SidePanel(refs);
-        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        if (g.showRight) {
+            ImGui::SameLine();
+            ImGui::BeginChild("dcha", ImVec2(0, bodyH), ImGuiChildFlags_AlwaysUseWindowPadding);
+            RightPanel(refs);
+            ImGui::EndChild();
+        }
         StatusBar();
         ImGui::End();
 

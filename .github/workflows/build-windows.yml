@@ -34,7 +34,7 @@ jobs:
           from PIL import Image
           for f in sorted(glob.glob('selftest/*.ppm')):
               im = Image.open(f); im.save(f[:-4] + '.png')
-              if 'ventana' in f:
+              if True:
                   b = io.BytesIO(); im.save(b, 'PNG', optimize=True)
                   print('BEGIN_PNG ' + f[9:-4]); print(base64.b64encode(b.getvalue()).decode()); print('END_PNG')
           "

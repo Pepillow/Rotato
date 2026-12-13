@@ -22,6 +22,7 @@ struct LayerConfig {
     // varias imágenes de una misma señal, p. ej. una salida multiview de Livegrade.
     int cropMode = 0;              // 0 = usa el de la entrada, 1 = normalizado, 2 = píxeles
     float crop[4] = {0, 0, 1, 1};
+    int id = 0;                    // número fijo de la capa dentro del layout ("Capa 3"), da su color
 };
 
 struct LayoutConfig {
@@ -58,6 +59,10 @@ int PresetCount();
 void GridGeometry(std::vector<LayerConfig>& layers);
 // Mantiene la celda dentro de la salida y con un tamaño mínimo.
 void ClampCell(float* c);
+int NextLayerId(const LayoutConfig& L);
+// Rejilla de cols x rows. 'vertical' = monitor girado 90° a la izquierda: la rejilla se
+// reparte sobre la pantalla en vertical y cada capa va girada 90°.
+LayoutConfig GridLayout(int cols, int rows, bool vertical, const std::vector<int>& inputs);
 
 bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err);
 bool SaveConfig(const std::string& path, const AppConfig& cfg);

@@ -130,8 +130,11 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
         }
     }
     if (c.layouts.empty()) c.layouts = DefaultLayouts();
-    for (auto& L : c.layouts)
+    for (auto& L : c.layouts) {
         for (auto& l : L.layers) ClampCell(l.cell);
+        for (auto& l : L.layers)
+            if (l.id <= 0) l.id = NextLayerId(L);
+    }
     if (c.startLayout >= (int)c.layouts.size()) c.startLayout = 0;
     cfg = c;
     return true;
@@ -217,8 +220,8 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     for (auto& L : c.layouts) {
         fprintf(f, "[layout]\nname = %s\npreset = %d\n", L.name.c_str(), L.preset);
         for (auto& l : L.layers) {
-            fprintf(f, "layer = %d  %.5f %.5f %.5f %.5f  rot=%d %s", l.input, l.cell[0], l.cell[1], l.cell[2],
-                    l.cell[3], l.rotation, FitName(l.fit));
+            fprintf(f, "layer = %d  %.5f %.5f %.5f %.5f  rot=%d %s id=%d", l.input, l.cell[0], l.cell[1], l.cell[2],
+                    l.cell[3], l.rotation, FitName(l.fit), l.id);
             if (l.cropMode == 1) fprintf(f, " crop=%.5f,%.5f,%.5f,%.5f", l.crop[0], l.crop[1], l.crop[2], l.crop[3]);
             if (l.cropMode == 2) fprintf(f, " croppx=%.1f,%.1f,%.1f,%.1f", l.crop[0], l.crop[1], l.crop[2], l.crop[3]);
             fprintf(f, "\n");
@@ -263,6 +266,35 @@ LayoutConfig PresetLayout(int k) {
         case 2: v.layers = {L(0, .5f, 0, .5f, 1, 90), L(1, 0, 0, .5f, 1, 90)}; break;
         case 3: v.layers = {L(0, 2 * t, 0, t, 1, 90), L(1, t, 0, t, 1, 90), L(2, 0, 0, t, 1, 90)}; break;
         default: v.layers = {L(0, 0, 0, 1, 1)}; break;
+    }
+    for (size_t i = 0; i < v.layers.size(); ++i) v.layers[i].id = (int)i + 1;
+    return v;
+}
+
+int NextLayerId(const LayoutConfig& L) {
+    int m = 0;
+    for (auto& l : L.layers) m = std::max(m, l.id);
+    return m + 1;
+}
+
+LayoutConfig GridLayout(int cols, int rows, bool vertical, const std::vector<int>& inputs) {
+    LayoutConfig v;
+    v.name = std::to_string(cols) + "x" + std::to_string(rows) + (vertical ? " vertical" : "");
+    v.preset = -1;
+    int n = cols * rows;
+    for (int i = 0; i < n; ++i) {
+        float u0 = (float)(i % cols) / cols, v0 = (float)(i / cols) / rows, w = 1.0f / cols, h = 1.0f / rows;
+        LayerConfig l;
+        l.input = inputs.empty() ? i : inputs[i % inputs.size()];
+        l.id = i + 1;
+        if (!vertical) {
+            l.cell[0] = u0; l.cell[1] = v0; l.cell[2] = w; l.cell[3] = h;
+        } else {
+            // (u, v) en la pantalla vertical -> señal: x = 1 - v, y = u (monitor girado a la izquierda)
+            l.cell[0] = 1 - (v0 + h); l.cell[1] = u0; l.cell[2] = h; l.cell[3] = w;
+            l.rotation = 90;
+        }
+        v.layers.push_back(l);
     }
     return v;
 }
