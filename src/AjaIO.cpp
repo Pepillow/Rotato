@@ -843,9 +843,76 @@ private:
 
 }  // namespace
 
+// Canales huérfanos: AutoCirculate en marcha sin nadie que los atienda. El driver de AJA no los
+// para cuando muere el programa que los abrió (el de Blackmagic, sí). Se reconocen sin saber de
+// quién eran: en ~0,25 s no avanza ningún fotograma procesado y sí los descartados (la captura
+// se llena; la salida repite). Un programa vivo, capturando o sacando señal, siempre procesa.
+// Se paran: salida desconectada de su toma (negro), captura desconectada, canal libre.
+int ReclaimOrphans(CNTV2Card& c, const std::string& serial) {
+    const UWord n = (UWord)c.features().GetNumFrameStores();
+    std::vector<AUTOCIRCULATE_STATUS> a(n), b(n);
+    std::vector<bool> ok(n, false);
+    for (UWord i = 0; i < n; ++i) ok[i] = c.AutoCirculateGetStatus(NTV2Channel(i), a[i]) && a[i].GetState() == NTV2_AUTOCIRCULATE_RUNNING;
+    if (std::find(ok.begin(), ok.end(), true) == ok.end()) return 0;
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    int count = 0;
+    for (UWord i = 0; i < n; ++i) {
+        if (!ok[i] || !c.AutoCirculateGetStatus(NTV2Channel(i), b[i])) continue;
+        const long proc = (long)b[i].acFramesProcessed - (long)a[i].acFramesProcessed;
+        const long drop = (long)b[i].acFramesDropped - (long)a[i].acFramesDropped;
+        const bool orphan = b[i].GetState() == NTV2_AUTOCIRCULATE_RUNNING && proc == 0 && drop > 0;
+        RegLog("huérfanos: %s canal %d %s procesados +%ld descartados +%ld -> %s", serial.c_str(), (int)i + 1,
+               b[i].IsInput() ? "entrada" : "salida", proc, drop, orphan ? "huérfano, se para" : "atendido, se deja");
+        if (!orphan) continue;
+        const NTV2Channel fs = NTV2Channel(i);
+        const bool input = b[i].IsInput();
+        c.AutoCirculateStop(fs, true);
+        AUTOCIRCULATE_STATUS after;
+        c.AutoCirculateGetStatus(fs, after);
+        if (!after.IsStopped()) c.AutoCirculateStop(fs);
+        if (input) {
+            c.Disconnect(::GetFrameStoreInputXptFromChannel(fs));
+        } else {
+            for (UWord s = 0; s < 8; ++s) {  // la toma SDI que lo sacaba, de vuelta a negro
+                NTV2OutputXptID src = NTV2_XptBlack;
+                const NTV2InputXptID dst = ::GetSDIOutputInputXpt(NTV2Channel(s), false);
+                if (!c.GetConnectedOutput(dst, src)) continue;
+                if (src == ::GetFrameStoreOutputXptFromChannel(fs, false, false) ||
+                    src == ::GetFrameStoreOutputXptFromChannel(fs, true, false))
+                    c.Disconnect(dst);
+            }
+        }
+        c.DisableChannel(fs);
+        c.AutoCirculateGetStatus(fs, after);
+        RegLog("huérfanos: %s canal %d parado (estado %d)", serial.c_str(), (int)i + 1, (int)after.GetState());
+        ++count;
+    }
+    return count;
+}
+
+int CleanStaleRegistry();
+
+int ReclaimAllOrphans() {
+    int n = 0;
+    for (ULWord i = 0; i < 16; ++i) {
+        CNTV2Card c;
+        if (!CNTV2DeviceScanner::GetDeviceAtIndex(i, c)) break;
+        if (!c.IsDeviceReady()) continue;
+        std::string s;
+        if (!c.GetSerialNumberString(s) || s.empty()) s = "idx" + std::to_string(i);
+        n += ReclaimOrphans(c, s);
+    }
+    return n;
+}
+
 // Para los canales que dejó en marcha una copia de Rotato que ya no existe: salida a negro
 // (se desconecta de la toma), captura parada, canal libre, y el modo de servicios como estaba.
 int CleanStaleAja() {
+    const int stale = CleanStaleRegistry();
+    return stale + ReclaimAllOrphans();
+}
+
+int CleanStaleRegistry() {
     RegLock k;
     auto v = RegRead();
     if (v.empty()) return 0;
