@@ -103,6 +103,8 @@ public:
     virtual IPlayout* CreatePlayout() = 0;                                                  // nullptr si no puede
     // ¿Puede sacar este formato? Rellena sus datos.
     virtual bool OutputMode(const std::string& key, VideoMode& out) = 0;
+    // Si OutputMode dice que no, el motivo para el usuario (vacío si no hay nada útil que decir).
+    virtual std::string OutputModeWhyNot(const std::string&) { return ""; }
 };
 
 using ConnectorList = std::vector<std::unique_ptr<IConnector>>;

@@ -170,7 +170,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             if (key == "name") p.name = val;
             else if (key == "scaler") { std::string v = Lower(val); p.s.scaler = v == "pixel" ? 1 : v == "lanczos4" ? 2 : 0; }
             else if (key == "antiring") p.s.antiRing = std::clamp((float)atof(val.c_str()), 0.0f, 1.0f);
-            else if (key == "sharpen") p.s.sharpen = std::clamp((float)atof(val.c_str()), 0.0f, 1.0f);
+            else if (key == "sharpen") p.s.sharpen = std::clamp((float)atof(val.c_str()), 0.0f, 1.5f);
         } else if (section == "general") {
             if (key == "version") version = atoi(val.c_str());
             else if (key == "start_layout") c.startLayout = std::max(0, atoi(val.c_str()) - 1);

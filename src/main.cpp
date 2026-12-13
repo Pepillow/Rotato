@@ -111,6 +111,7 @@ struct App {
     IPlayout* out = nullptr;
     bool demoOut = false;
     std::string outErr;
+    std::string outNote;                 // aviso: sale en otro formato del elegido, y por qué
     std::string outMode;                 // formato de salida ("1080p25"...), vacío si no hay
     std::string outModeName;
     double outFps = 0;
@@ -399,6 +400,7 @@ static std::string AutoMode() {
 static void StartOutput() {
     StopOutput();
     g.outErr.clear();
+    g.outNote.clear();
     g.outMode.clear();
     int c = g.ui.output.device;
     if (c < 0 || c >= (int)g.conns.size()) return;
@@ -418,10 +420,12 @@ static void StartOutput() {
     VideoMode vm;
     if (!dev->OutputMode(mode, vm)) {
         std::string hd = HdEquivalentKey(mode);  // p. ej. entrada 4K y salida 3G
+        const std::string why = dev->OutputModeWhyNot(mode);
         if (hd == mode || !dev->OutputMode(hd, vm)) {
-            g.outErr = "Este conector no admite el formato elegido.";
+            g.outErr = why.empty() ? "Este conector no admite el formato elegido." : why;
             return;
         }
+        g.outNote = "No puede sacar " + mode + ", sale en " + hd + "." + (why.empty() ? "" : " " + why);
         mode = hd;
     }
     {
@@ -922,6 +926,7 @@ static void OutputSection() {
         ImGui::EndCombo();
     }
     if (g.out || g.demoOut) Wrapped(kBlue, "Saliendo en %s", g.outModeName.c_str());
+    if ((g.out || g.demoOut) && !g.outNote.empty()) Wrapped(kAmber, "%s", g.outNote.c_str());
     else if (c >= 0 && !g.outErr.empty()) Wrapped(kRed, "%s", g.outErr.c_str());
     else if (c < 0) Hint("Sin salida. Solo se ofrecen conectores libres.");
     // Calidad: afecta a toda la salida, no a una capa
@@ -1909,7 +1914,7 @@ static void ScaleSection(LayerConfig& l) {
                       : "Filtro sinc multi-tap: al reducir conserva el detalle sin aliasing; al ampliar, transiciones limpias.");
     ImGui::BeginDisabled(v.scaler == 1);
     Field("Nitidez");
-    if (ImGui::SliderFloat("##nitidez", &v.sharpen, 0, 1, "%.2f")) changed = true;
+    if (ImGui::SliderFloat("##nitidez", &v.sharpen, 0, 1.5f, "%.2f")) changed = true;
     Tip("Compensa el detalle fino que pierde el propio escalado. Medido: 0,20 al ampliar y 0,10 al reducir dejan la "
         "imagen como el original. Por encima, sale con más definición que el original, y puede engañar al juzgar el foco.");
     Field("Anti-ringing");

@@ -169,7 +169,7 @@ float4 PSLut(float4 pos : SV_Position) : SV_Target {
 //    núcleo: K(u) = (1+s1-s2) L(u) - s1/2 (L(u-1)+L(u+1)) + s2/2 (L(u-2)+L(u+2)), con
 //    s2 = 0,4 min(s1, 0,2), en unidades del núcleo. Hasta 0,2 compensa justo lo que pierde
 //    Lanczos en el tramo más fino; por encima, s2 deja de crecer y el realce llega también al
-//    detalle medio (5-10 px), que es el que se ve: a 1,0 equivale al antiguo realce de salida a 2.
+//    detalle medio (5-10 px), que es el que se ve: a ~1,3 equivale al antiguo realce de salida a 2.
 Texture2D<float4> gSrc : register(t0);
 cbuffer LayerCB : register(b0) {
     float4 gDest;     // x y w h en píxeles de salida

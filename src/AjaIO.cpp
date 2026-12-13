@@ -610,6 +610,18 @@ public:
 
     IPlayout* CreatePlayout() override { return out_ ? new AjaPlayout(dev_, spigot_) : nullptr; }
 
+    std::string OutputModeWhyNot(const std::string& key) override {
+        const NTV2VideoFormat vf = FormatFromKey(key);
+        if (!Is4K(vf)) return "";
+        if (kind_ != Kind::Sdi) return "Esta toma no saca 4K.";
+        if (dev_->twelveG) return "";
+        if (dev_->model.find("KONA5") != std::string::npos || dev_->model.find("Kona5") != std::string::npos ||
+            dev_->model.find("KONA 5") != std::string::npos)
+            return "Con el firmware 4K de la Kona 5 no se puede sacar 4K por un cable en esta toma. "
+                   "Con el firmware 8K (AJA Control Panel > Firmware) sale por cualquier SDI.";
+        return "Esta tarjeta AJA, con su firmware actual, no saca 4K por un solo cable (12G-SDI).";
+    }
+
     bool OutputMode(const std::string& key, VideoMode& out) override {
         if (!out_) return false;
         const NTV2VideoFormat vf = FormatFromKey(key);
