@@ -20,7 +20,7 @@ struct LayerConfig {
     int rotation = 0;              // 0, 90, 180, 270 (sentido horario)
     FitMode fit = FitMode::Fit;
     // Recorte propio de la capa (sustituye al de la entrada). Permite sacar
-    // varias imágenes de una misma señal, p. ej. una salida multiview de Livegrade.
+    // varias imágenes de una misma señal, p. ej. una señal multiview.
     int cropMode = 0;              // 0 = usa el de la entrada, 1 = normalizado, 2 = píxeles
     float crop[4] = {0, 0, 1, 1};
     int id = 0;                    // número fijo de la capa dentro del layout ("Capa 3"), da su color

@@ -1488,7 +1488,7 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
 
         Field("Zona de la entrada");
         if (ImGui::Button("Dividir...", ImVec2(b3, 0))) ImGui::OpenPopup("dividir");
-        Tip("Separa en capas las cámaras que vienen juntas en esta entrada (p. ej. un multiview de Livegrade), "
+        Tip("Separa en capas las cámaras de una señal multiview, "
             "cada una con su recorte.");
         if (ImGui::BeginPopup("dividir")) {
             ImGui::TextDisabled("La entrada trae...");
