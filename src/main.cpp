@@ -848,13 +848,25 @@ static void OutputSection() {
     else if (c < 0) Hint("Sin salida. Solo se ofrecen conectores libres.");
     // Calidad: afecta a toda la salida, no a una capa
     ImGui::Spacing();
-    if (g.openQuality >= 0) { ImGui::SetNextItemOpen(g.openQuality == 1); g.openQuality = -1; }
-    // El encabezado plegable de ImGui sobresale media sangría a cada lado: se recorta al ancho
-    // de los demás controles para que todo quede alineado.
-    const ImVec2 hdrMin = ImGui::GetCursorScreenPos();
-    ImGui::PushClipRect(hdrMin, ImVec2(hdrMin.x + ImGui::GetContentRegionAvail().x, hdrMin.y + ImGui::GetFrameHeight() + 2), true);
-    const bool qualityOpen = ImGui::CollapsingHeader("Calidad de la salida");
-    ImGui::PopClipRect();
+    // Encabezado plegable propio: mismo ancho y esquinas que el resto de controles.
+    static bool qualityOpen = false;
+    if (g.openQuality >= 0) { qualityOpen = g.openQuality == 1; g.openQuality = -1; }
+    {
+        ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0, 0.5f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_Header));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float fs = ImGui::GetFontSize();
+        if (ImGui::Button("##calidad", ImVec2(-1, 0))) qualityOpen = !qualityOpen;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImVec2 pad = ImGui::GetStyle().FramePadding;
+        ImGui::RenderArrow(dl, ImVec2(p.x + pad.x + 2, p.y + pad.y), ImGui::GetColorU32(ImGuiCol_Text),
+                           qualityOpen ? ImGuiDir_Down : ImGuiDir_Right, 0.7f);
+        dl->AddText(ImVec2(p.x + pad.x + fs + 8, p.y + pad.y), ImGui::GetColorU32(ImGuiCol_Text), "Calidad de la salida");
+        ImGui::PopStyleColor(3);
+        ImGui::PopStyleVar();
+    }
     if (qualityOpen) {
         ImGui::PushItemWidth(-1);
         Field("Escalado");
