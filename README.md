@@ -1,4 +1,4 @@
-# Rotato — multiview por software (Windows, tarjetas Blackmagic DeckLink)
+# Rotato — multiview por software (Windows, tarjetas Blackmagic DeckLink y AJA)
 
 Toma varias entradas SDI, o una sola señal multiview con varias cámaras dentro, y las compone en la GPU como quieras: side by side, quad, giradas 90° y apiladas para un monitor en vertical… El resultado sale limpio por una salida SDI de la propia tarjeta.
 
@@ -6,7 +6,12 @@ Toma varias entradas SDI, o una sola señal multiview con varias cámaras dentro
 
 Cada vez que se sube código, GitHub compila Rotato automáticamente. En el repositorio, entra en **Actions**, abre la ejecución más reciente de "Compilar Windows" y descarga **Artifacts → Rotato-windows**. Descomprime el zip y abre `Rotato.exe`.
 
-Solo necesitas los drivers **Desktop Video** de Blackmagic. No hace falta configurar la tarjeta: Rotato lee el perfil que tenga activo.
+Solo necesitas los drivers de tu tarjeta:
+
+- **Blackmagic** (DeckLink, UltraStudio): **Desktop Video** 14.3 o posterior. No hace falta configurar la tarjeta: Rotato lee el perfil que tenga activo.
+- **AJA** (Kona, Corvid, Io por Thunderbolt...): **AJA Desktop Software** (el driver NTV2), versión 17 o posterior. Las tomas SDI bidireccionales (Kona 4, Kona 5, Corvid 44, Io 4K Plus...) aparecen una vez, como entrada o salida según las uses; las que son solo de entrada o solo de salida aparecen como "SDI In" y "SDI Out". Las entradas HDMI de los equipos que las tienen también se pueden usar.
+
+Puedes tener tarjetas de las dos marcas a la vez. Cada entrada recuerda su conector aunque cambie el orden de las tarjetas o desconectes un equipo Thunderbolt.
 
 ## Probar sin tarjeta
 
@@ -35,23 +40,26 @@ Todo se guarda solo en `%APPDATA%\Rotato\rotato.ini` (la carpeta de ajustes de t
 - **Interlazado:** las fuentes 1080i se desentrelazan automáticamente.
 - **Latencia:** son unos 2 fotogramas con preroll 2. Si la barra inferior muestra fotogramas tardíos, sube a 3.
 - **Sin IA en el escalado:** a propósito. Inventaría detalle y podría hacer que un plano desenfocado pareciera enfocado.
+- **AJA:** mientras Rotato usa una tarjeta AJA, la reserva para sí (como hace cualquier programa de captura AJA) y la devuelve al cerrar. Si otro programa la tiene reservada, sus tomas aparecen "en uso por otro programa". Las salidas AJA se enganchan a la entrada de referencia si le llega señal (genlock); si no, usan el reloj interno. De momento, en AJA: hasta 1080p60 por una sola toma SDI (sin 4K) y sin salida HDMI.
 
 ## Compilar tú mismo (opcional)
 
-Necesitas Visual Studio Community (2022 o posterior) con "Desarrollo para el escritorio con C++". Abre "Developer Command Prompt for VS" en esta carpeta y ejecuta `compilar.bat`. Las cabeceras del Desktop Video SDK 16.6 están incluidas en `third_party/decklink-sdk`, con la licencia de Blackmagic que permite redistribuirlas. La interfaz (Dear ImGui) se descarga sola al compilar.
+Necesitas Visual Studio Community (2022 o posterior) con "Desarrollo para el escritorio con C++". Abre "Developer Command Prompt for VS" en esta carpeta y ejecuta `compilar.bat`. Las cabeceras del Desktop Video SDK 16.6 están incluidas en `third_party/decklink-sdk`, con la licencia de Blackmagic que permite redistribuirlas. La interfaz (Dear ImGui) y el SDK de AJA (libajantv2, licencia MIT) se descargan solos al compilar.
 
 ## Siguientes pasos
 
-1. LUT 3D .cube de 65 puntos por entrada.
-2. Etiquetas y timecode sobre la imagen; marcos de tally.
+1. Varias salidas con layouts distintos.
+2. LUT 3D .cube de 65 puntos por entrada.
+3. Etiquetas y timecode sobre la imagen; marcos de tally.
 4. Modo "alineado por timecode".
-5. Soporte AJA (SDK NTV2).
-6. Varias salidas con layouts distintos.
-7. Versión nativa macOS (Metal + SwiftUI).
+5. AJA: 4K por 12G-SDI y salida HDMI.
+6. Versión nativa macOS (Metal + SwiftUI).
 
 ## Código
 
 - `src/main.cpp`: la interfaz y la gestión de dispositivos.
 - `src/Config.*`: configuración y geometría de las capas. Es portable a macOS.
-- `src/DeckLinkIO.*`: captura, salida y estado de los dispositivos DeckLink. La API es casi idéntica en macOS.
+- `src/VideoIO.h`: conectores, captura y salida independientes del fabricante. El resto del programa solo usa esto.
+- `src/DeckLinkIO.*`: Blackmagic DeckLink. La API es casi idéntica en macOS.
+- `src/AjaIO.cpp`: AJA (Kona, Corvid, Io) con libajantv2, que también funciona en macOS.
 - `src/Compositor.*` y `src/Shaders.h`: composición en GPU (Direct3D 11 y HLSL). Es la parte que se reescribe en Metal.

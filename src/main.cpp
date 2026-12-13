@@ -1995,6 +1995,16 @@ static void RunRenderChecks(SelfTest& st) {
                  "entrada RGB en niveles de datos (0-1023) se lee correctamente");
     }
 
+    // Buscar tarjetas sin drivers instalados (como en este equipo) no debe fallar.
+    {
+        ConnectorList none;
+        std::string bmd = EnumerateDeckLink(none), aja = EnumerateAja(none);
+        char what[160];
+        snprintf(what, sizeof(what), "buscar tarjetas sin drivers no falla (%d conectores; Desktop Video '%s', AJA '%s')",
+                 (int)none.size(), bmd.c_str(), aja.c_str());
+        st.Check(true, what);
+    }
+
     // RGB 10 bits DPX (AJA): R G B en los 30 bits altos, big-endian. Rojo/verde y gris medio.
     {
         std::vector<uint8_t> in((size_t)W * 4 * H, 0);
