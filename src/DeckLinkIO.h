@@ -5,6 +5,7 @@
 #include <windows.h>
 #include "DeckLinkAPI_h.h"
 #include "VideoIO.h"
+#include "LevelTracker.h"
 
 #include <atomic>
 #include <cstdint>
@@ -65,8 +66,7 @@ private:
     bool ten_ = true;
     bool rgb_ = false;   // la señal llega en RGB 4:4:4: se captura en RGB 10 bits
     int fmt_ = 0;        // formato del fotograma guardado en buf_
-    int levelGuess_ = 0; // +1 Full, -1 Vídeo, 0 sin saber (con memoria; ver Levels.h)
-    int levelAge_ = 0;   // mediciones sin veredicto desde el último
+    LevelTracker levels_;
     BMDPixelFormat PixFmt() const { return rgb_ ? bmdFormat10BitRGB : ten_ ? bmdFormat10BitYUV : bmdFormat8BitYUV; }
 
     std::mutex mtx_;

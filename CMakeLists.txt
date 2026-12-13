@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Multiview C CXX)
+project(Rotato C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,6 +42,23 @@ set(IMGUI_SOURCES
     ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp)
 
+# AJA (Kona, Corvid, Io...): SDK libajantv2 de código abierto (licencia MIT), descargado al configurar.
+option(ROTATO_AJA "Compatibilidad con tarjetas y equipos AJA" ON)
+if(ROTATO_AJA)
+    set(AJANTV2_DISABLE_DEMOS ON CACHE BOOL "" FORCE)
+    set(AJANTV2_DISABLE_TOOLS ON CACHE BOOL "" FORCE)
+    set(AJANTV2_DISABLE_TESTS ON CACHE BOOL "" FORCE)
+    set(AJANTV2_DISABLE_DRIVER ON CACHE BOOL "" FORCE)
+    set(AJANTV2_DISABLE_PLUGIN_LOAD ON CACHE BOOL "" FORCE)
+    set(AJANTV2_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(AJA_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    FetchContent_Declare(ajantv2
+        GIT_REPOSITORY https://github.com/aja-video/libajantv2.git
+        GIT_TAG ntv2_18_0_0
+        GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(ajantv2)
+endif()
+
 add_executable(rotato WIN32
     src/main.cpp
     src/Config.cpp
@@ -58,4 +75,9 @@ target_compile_definitions(rotato PRIVATE NOMINMAX UNICODE _UNICODE _CRT_SECURE_
 target_link_libraries(rotato PRIVATE d3d11 d3dcompiler dxgi ole32 oleaut32)
 if(MSVC)
     target_compile_options(rotato PRIVATE /utf-8 /W3 /O2)
+endif()
+if(ROTATO_AJA)
+    target_sources(rotato PRIVATE src/AjaIO.cpp)
+    target_compile_definitions(rotato PRIVATE ROTATO_WITH_AJA)
+    target_link_libraries(rotato PRIVATE ajantv2)
 endif()

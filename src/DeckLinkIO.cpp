@@ -1,5 +1,5 @@
 #include "DeckLinkIO.h"
-#include "Levels.h"
+#include "LevelTracker.h"
 
 #include <algorithm>
 #include <chrono>
@@ -328,24 +328,13 @@ HRESULT InputDevice::VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame, IDe
     FrameAccess acc(frame, false);
     if (!acc.Bytes()) return S_OK;
 
-    // Profundidad real del contenido y niveles Full/Vídeo (ver Levels.h). Se mide de vez en cuando.
-    int guess = 2, measured = 0;  // 2 = no medido en este cuadro
-    if ((status_.frames % 25) == 0) {
-        FrameLevels fl = AnalyzeFrame(acc.Bytes(), w, h, (int)rb, fmt);
-        guess = fl.levels;
-        measured = fl.bits;
-    }
+    // Profundidad real del contenido y niveles Full/Vídeo (ver LevelTracker.h).
+    FrameLevels fl;
+    const bool due = LevelTracker::Due(status_.frames);
+    if (due) fl = AnalyzeFrame(acc.Bytes(), w, h, (int)rb, fmt);
 
     std::lock_guard<std::mutex> lk(mtx_);
-    // Un veredicto se mantiene unas 12 mediciones (≈12 s a 25p) aunque el plano deje de delatarlo
-    // (un plano oscuro tras uno con el fuego recortado); un veredicto contrario lo sustituye.
-    if (fmt != fmt_) { levelGuess_ = 0; levelAge_ = 0; status_.contentBits = 0; }  // cambio de formato: de cero
-    if (guess == 1 || guess == -1) { levelGuess_ = guess; levelAge_ = 0; }
-    else if (guess == 0 && levelGuess_ != 0 && ++levelAge_ > 12) levelGuess_ = 0;
-    status_.looksFull = levelGuess_ == 1;
-    status_.looksLegal = levelGuess_ == -1;
-    if (measured) status_.contentBits = measured;
-    if (fmt == 0) status_.contentBits = 0;
+    levels_.Apply(fmt, due ? &fl : nullptr, status_);
     fmt_ = fmt;
     buf_.resize((size_t)rb * h);
     memcpy(buf_.data(), acc.Bytes(), buf_.size());

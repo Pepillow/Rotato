@@ -19,7 +19,8 @@ cbuffer DecodeCB : register(b0) {
     int  gInterlaced;
     int  gWords;      // v210: palabras de 32 bits por línea
     int  gFull;       // 1 = niveles Full (0-1023 / 0-255), 0 = Vídeo (64-940 / 16-235)
-    int3 gPad0;
+    int  gDpx;        // RGB 10 bits: 0 = r210 (XX R G B), 1 = DPX (R G B XX), ambos big-endian
+    int2 gPad0;
 };
 
 float3 YuvToRgb(float y, float u, float v) {
@@ -102,14 +103,15 @@ float4 PSDecodeV210(float4 pos : SV_Position) : SV_Target {
     return float4(c, 1);
 }
 
-// ---- RGB 4:4:4 10 bits (r210): un píxel por palabra de 32 bits en big-endian,
-// 2 bits libres + R10 + G10 + B10, niveles de vídeo (64-940).
+// ---- RGB 4:4:4 10 bits: un píxel por palabra de 32 bits en big-endian. r210 (Blackmagic):
+// 2 bits libres + R10 + G10 + B10. DPX (AJA): R10 + G10 + B10 + 2 bits libres.
 Texture2D<uint> gR210 : register(t0);
 
 float3 FetchR210(int2 p) {
     p = clamp(p, int2(0, 0), gSrcSize - 1);
     uint v = gR210.Load(int3(p, 0));
     v = (v >> 24) | ((v >> 8) & 0xff00) | ((v << 8) & 0xff0000) | (v << 24);  // big-endian -> little-endian
+    if (gDpx != 0) v >>= 2;  // DPX (AJA): R G B en los 30 bits altos
     float3 c = float3((v >> 20) & 1023, (v >> 10) & 1023, v & 1023);
     return gFull != 0 ? c / 1023.0 : (c - 64.0) / 876.0;
 }

@@ -7,7 +7,7 @@
 
 template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
-struct DecodeCB { int32_t size[2]; int32_t interlaced; int32_t words; int32_t full; int32_t pad[3]; };
+struct DecodeCB { int32_t size[2]; int32_t interlaced; int32_t words; int32_t full; int32_t dpx; int32_t pad[2]; };
 struct LayerCB { float dest[4]; float crop[4]; float size[2]; float kscale[2]; int32_t rotation; int32_t scaler; float antiRing; float pad; };
 struct EncodeCB { int32_t size[2]; float sharpen; float pad; };
 
@@ -160,7 +160,7 @@ bool Compositor::EnsureInput(int slot, int w, int h, int fmt, int rowBytes) {
     const int words = fmt ? rowBytes / 4 : w / 2;
     if (t.w == w && t.h == h && t.fmt == fmt && t.words == words && t.rgb) return true;
     t.Release();
-    const DXGI_FORMAT uf = fmt == 2 ? DXGI_FORMAT_R32_UINT : fmt == 1 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    const DXGI_FORMAT uf = fmt >= 2 ? DXGI_FORMAT_R32_UINT : fmt == 1 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
     t.upload = MakeTex(dev_, words, h, uf, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE);
     t.rgb = MakeTex(dev_, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
                     D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
@@ -210,13 +210,13 @@ bool Compositor::UploadInput(int slot, const uint8_t* data, int w, int h, int ro
         memcpy((uint8_t*)m.pData + (size_t)y * m.RowPitch, data + (size_t)y * rowBytes, lineBytes);
     ctx_->Unmap(t.upload, 0);
 
-    DecodeCB cb = {{w, h}, interlaced ? 1 : 0, t.words, fullLevels ? 1 : 0, {0, 0, 0}};
+    DecodeCB cb = {{w, h}, interlaced ? 1 : 0, t.words, fullLevels ? 1 : 0, fmt == 3 ? 1 : 0, {0, 0}};
     UpdateCB(cbDecode_, cb);
     ResetState();
     ctx_->RSSetState(rsNoScissor_);
     ctx_->OMSetRenderTargets(1, &t.rgbRTV, nullptr);
     SetViewport(ctx_, w, h);
-    ctx_->PSSetShader(fmt == 2 ? psDecodeR210_ : fmt == 1 ? psDecodeV210_ : psDecode_, nullptr, 0);
+    ctx_->PSSetShader(fmt >= 2 ? psDecodeR210_ : fmt == 1 ? psDecodeV210_ : psDecode_, nullptr, 0);
     ctx_->PSSetConstantBuffers(0, 1, &cbDecode_);
     ctx_->PSSetShaderResources(0, 1, &t.uploadSRV);
     ctx_->Draw(3, 0);

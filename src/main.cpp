@@ -679,7 +679,9 @@ static void InputsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         sscanf(g.driverVer.c_str(), "%d.%d", &a, &b);
         if (a < 14 || (a == 14 && b < 3)) Wrapped(kRed, "Rotato necesita Desktop Video 14.3 o posterior (tienes %s).", g.driverVer.c_str());
     }
-    if (g.conns.empty()) Wrapped(kAmber, "No se ha encontrado ninguna tarjeta DeckLink. Comprueba que Desktop Video está instalado.");
+    if (g.conns.empty())
+        Wrapped(kAmber, "No se ha encontrado ninguna tarjeta. Comprueba que está instalado el driver: Desktop Video "
+                        "(Blackmagic) o AJA Desktop Software (AJA).");
 
     int removeSlot = -1;
     const float btnW = ImGui::CalcTextSize("Editar").x + ImGui::GetStyle().FramePadding.x * 2;
@@ -890,9 +892,12 @@ static void OutputSection() {
         Tip("Fotogramas en cola en la tarjeta. 2 = baja latencia; súbelo a 3 si aparecen fotogramas tardíos.");
         ImGui::PopItemWidth();
     }
-    if (!g.driverVer.empty()) {
+    if (!g.driverVer.empty() || !g.ajaVer.empty()) {
         ImGui::Spacing();
-        Hint(("Desktop Video " + g.driverVer).c_str());
+        std::string drivers;
+        if (!g.driverVer.empty()) drivers = "Desktop Video " + g.driverVer;
+        if (!g.ajaVer.empty()) drivers += (drivers.empty() ? "" : "  ·  ") + std::string("AJA ") + g.ajaVer;
+        Hint(drivers.c_str());
     }
 }
 
@@ -1987,6 +1992,35 @@ static void RunRenderChecks(SelfTest& st) {
         }
         st.Check(IsColor(buf.data(), RB, 400, 500, 1, 0, 0) && IsColor(buf.data(), RB, 1500, 500, 0, 1, 0),
                  "entrada RGB en niveles de datos (0-1023) se lee correctamente");
+    }
+
+    // RGB 10 bits DPX (AJA): R G B en los 30 bits altos, big-endian. Rojo/verde y gris medio.
+    {
+        std::vector<uint8_t> in((size_t)W * 4 * H, 0);
+        for (int y = 0; y < H; ++y) {
+            uint8_t* row = &in[(size_t)y * W * 4];
+            for (int x = 0; x < W; ++x) {
+                uint32_t R = x < W / 2 ? 940 : 64, G = x < W / 2 ? 64 : 940, B = 64;
+                if (y > H * 3 / 4) R = G = B = 502;  // gris medio en vídeo
+                uint32_t v = (R << 22) | (G << 12) | (B << 2);
+                row[x * 4 + 0] = v >> 24; row[x * 4 + 1] = v >> 16; row[x * 4 + 2] = v >> 8; row[x * 4 + 3] = v;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g.gpu);
+            g.comp.UploadInput(15, in.data(), W, H, W * 4, false, 3);
+            LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
+            RenderOptions o;
+            g.comp.Render({d}, o, buf.data(), RB);
+        }
+        const int yGray = buf[(size_t)1000 * RB + 960 * 2 + 1];  // luma de salida (gris medio = 126)
+        char what[160];
+        snprintf(what, sizeof(what), "entrada AJA RGB 10 bits (DPX) se lee correctamente (gris medio: luma %d)", yGray);
+        st.Check(IsColor(buf.data(), RB, 400, 500, 1, 0, 0) && IsColor(buf.data(), RB, 1500, 500, 0, 1, 0) &&
+                     std::abs(yGray - 126) <= 2,
+                 what);
+        FrameLevels fl = AnalyzeFrame(in.data(), W, H, W * 4, 3);
+        st.Check(fl.bits == 0 || fl.bits == 10, "análisis de niveles acepta fotogramas DPX");
     }
 
     // Deducción de niveles RGB con un plano nocturno sintético: negros levantados (nunca llegan a

@@ -33,6 +33,22 @@ inline LevelHist HistR210(const uint8_t* p, int w, int h, int rb, int stepY = 16
     return H;
 }
 
+// RGB 10 bits DPX (AJA, big-endian): R10 G10 B10 y 2 bits libres abajo.
+inline LevelHist HistDPX(const uint8_t* p, int w, int h, int rb, int stepY = 16, int stepX = 4) {
+    LevelHist H;
+    for (int y = 0; y < h; y += stepY) {
+        const uint8_t* row = p + (size_t)y * rb;
+        for (int x = 0; x < w; x += stepX) {
+            const uint8_t* q = row + (size_t)x * 4;
+            uint32_t v = ((uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3]) >> 2;
+            H.Add(v);
+            H.Add(v >> 10);
+            H.Add(v >> 20);
+        }
+    }
+    return H;
+}
+
 // YUV: además de la luma se reconstruye el RGB (Rec.709, leyendo los códigos como Vídeo). Si el
 // origen recortó en RGB legal (un fuego con el rojo quemado), el canal recortado se apila en 940
 // aunque la luma no llegue: el azul del fuego no está recortado y la luma se queda en 936.
@@ -136,11 +152,11 @@ struct FrameLevels {
     int bits = 0;    // 8, 10 o 0
 };
 
-// fmt: 0 UYVY 8 bits, 1 v210, 2 r210.
+// fmt: 0 UYVY 8 bits, 1 v210, 2 r210, 3 DPX.
 inline FrameLevels AnalyzeFrame(const uint8_t* p, int w, int h, int rb, int fmt) {
     FrameLevels r;
-    if (fmt == 2) {
-        LevelHist H = HistR210(p, w, h, rb);
+    if (fmt >= 2) {
+        LevelHist H = fmt == 3 ? HistDPX(p, w, h, rb) : HistR210(p, w, h, rb);
         r.levels = ClassifyRgb(H);
         r.bits = ContentBits(H);
     } else {

@@ -1,0 +1,629 @@
+// Rotato: entradas y salidas AJA (Kona, Corvid, Io... por PCIe o Thunderbolt) con libajantv2.
+// Todos usan el mismo driver NTV2, así que una sola implementación sirve para toda la gama.
+//
+// Cada toma (SDI 1, HDMI In...) es un conector. Una tarjeta AJA mueve el vídeo por "frame
+// stores" (canales) y un enrutador interno: para capturar se conecta la entrada SDI/HDMI a un
+// frame store en modo captura; para sacar señal, un frame store en modo reproducción a la salida
+// SDI. Rotato reparte los frame stores libres entre las tomas que se usan y trabaja en modo
+// multiformato, de modo que cada canal puede ir a su propio formato.
+#include "VideoIO.h"
+#include "LevelTracker.h"
+
+#include "ajabase/system/process.h"
+#include "ntv2card.h"
+#include "ntv2devicescanner.h"
+#include "ntv2formatdescriptor.h"
+#include "ntv2signalrouter.h"
+#include "ntv2utils.h"
+#include "ntv2vpid.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <thread>
+
+namespace {
+
+const ULWord kAppSignature = NTV2_FOURCC('R', 'O', 'T', 'A');
+
+// ------------------------------------------------------------------ formatos
+const struct { const char* key; NTV2VideoFormat fmt; } kAjaModes[] = {
+    {"1080p23.98", NTV2_FORMAT_1080p_2398}, {"1080p24", NTV2_FORMAT_1080p_2400},
+    {"1080p25", NTV2_FORMAT_1080p_2500},    {"1080p29.97", NTV2_FORMAT_1080p_2997},
+    {"1080p30", NTV2_FORMAT_1080p_3000},    {"1080p50", NTV2_FORMAT_1080p_5000_A},
+    {"1080p59.94", NTV2_FORMAT_1080p_5994_A}, {"1080p60", NTV2_FORMAT_1080p_6000_A},
+    {"1080i50", NTV2_FORMAT_1080i_5000},    {"1080i59.94", NTV2_FORMAT_1080i_5994},
+    {"1080i60", NTV2_FORMAT_1080i_6000},
+};
+
+NTV2VideoFormat FormatFromKey(const std::string& k) {
+    for (auto& m : kAjaModes)
+        if (k == m.key) return m.fmt;
+    return NTV2_FORMAT_UNKNOWN;
+}
+
+// Nivel B (3G) -> equivalente en nivel A, que es como se guarda en el frame store.
+NTV2VideoFormat LevelA(NTV2VideoFormat f) {
+    switch (f) {
+        case NTV2_FORMAT_1080p_5000_B: return NTV2_FORMAT_1080p_5000_A;
+        case NTV2_FORMAT_1080p_5994_B: return NTV2_FORMAT_1080p_5994_A;
+        case NTV2_FORMAT_1080p_6000_B: return NTV2_FORMAT_1080p_6000_A;
+        default: return f;
+    }
+}
+
+// Clave estándar de un formato detectado. PsF se trata como progresivo (cada fotograma es completo).
+std::string KeyFromFormat(NTV2VideoFormat f) {
+    f = LevelA(f);
+    switch (f) {
+        case NTV2_FORMAT_1080psf_2398: return "1080p23.98";
+        case NTV2_FORMAT_1080psf_2400: return "1080p24";
+        case NTV2_FORMAT_1080psf_2500_2: return "1080p25";
+        case NTV2_FORMAT_1080psf_2997_2: return "1080p29.97";
+        case NTV2_FORMAT_1080psf_3000_2: return "1080p30";
+        default: break;
+    }
+    for (auto& m : kAjaModes)
+        if (m.fmt == f) return m.key;
+    return "";
+}
+
+std::string FormatName(NTV2VideoFormat f) {
+    if (NTV2_IS_PSF_VIDEO_FORMAT(f)) {
+        std::string k = KeyFromFormat(f);
+        if (!k.empty()) return "1080PsF" + k.substr(5);
+    }
+    std::string k = KeyFromFormat(f);
+    return k.empty() ? ::NTV2VideoFormatToString(f, true) : k;
+}
+
+double Fps(NTV2VideoFormat f) { return ::GetFramesPerSecond(::GetNTV2FrameRateFromVideoFormat(f)); }
+
+// ------------------------------------------------------------------ dispositivo
+// Estado compartido de una tarjeta AJA: la reservamos para Rotato mientras usemos alguna toma
+// y repartimos sus frame stores.
+struct AjaDevice {
+    ULWord index = 0;
+    std::string model, serial, label;
+    std::mutex mtx;
+    CNTV2Card card;            // para consultas y reservas (bajo mtx)
+    int users = 0;
+    NTV2TaskMode savedTasks = NTV2_TASK_MODE_INVALID;
+    std::vector<bool> fsUsed;  // frame stores en uso por Rotato
+    bool bidir = false, multiFormat = false, dualLink = false, levelConv = false;
+
+    bool OwnedByOther() {
+        ULWord app = 0;
+        int32_t pid = 0;
+        if (!card.IsOpen() || !card.GetStreamingApplication(app, pid)) return false;
+        return pid != 0 && pid != (int32_t)AJAProcess::GetPid();
+    }
+
+    // Reserva la tarjeta para Rotato (la primera toma que se usa). Falla si otro programa la tiene.
+    bool Acquire(std::string& err) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!card.IsOpen()) { err = "la tarjeta AJA no responde"; return false; }
+        if (users == 0) {
+            if (!card.AcquireStreamForApplication(kAppSignature, (int32_t)AJAProcess::GetPid())) {
+                err = "la tarjeta AJA está en uso por otro programa";
+                return false;
+            }
+            card.GetTaskMode(savedTasks);
+            card.SetTaskMode(NTV2_OEM_TASKS);  // que los servicios de AJA no toquen nuestro enrutado
+            if (multiFormat) card.SetMultiFormatMode(true);
+        }
+        ++users;
+        return true;
+    }
+
+    void Release() {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (users <= 0 || --users > 0) return;
+        if (NTV2_IS_VALID_TASK_MODE(savedTasks)) card.SetTaskMode(savedTasks);
+        card.ReleaseStreamForApplication(kAppSignature, (int32_t)AJAProcess::GetPid());
+    }
+
+    // Frame store libre, a ser posible el del mismo número que la toma.
+    int AllocFrameStore(int preferred) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (preferred >= 0 && preferred < (int)fsUsed.size() && !fsUsed[preferred]) {
+            fsUsed[preferred] = true;
+            return preferred;
+        }
+        for (int i = 0; i < (int)fsUsed.size(); ++i)
+            if (!fsUsed[i]) { fsUsed[i] = true; return i; }
+        return -1;
+    }
+
+    void FreeFrameStore(int fs) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (fs >= 0 && fs < (int)fsUsed.size()) fsUsed[fs] = false;
+    }
+};
+
+// Cada hilo de captura o salida abre su propia instancia de la tarjeta.
+bool OpenCard(const AjaDevice& d, CNTV2Card& card) { return CNTV2DeviceScanner::GetDeviceAtIndex(d.index, card); }
+
+enum class Kind { Sdi, Hdmi };
+
+// ------------------------------------------------------------------ captura
+class AjaCapture final : public ICapture {
+public:
+    AjaCapture(std::shared_ptr<AjaDevice> dev, Kind kind, int spigot, bool tenBit)
+        : dev_(std::move(dev)), kind_(kind), spigot_(spigot), ten_(tenBit) {}
+    ~AjaCapture() override { Stop(); }
+
+    bool Start(std::string& err) override {
+        if (!dev_->Acquire(err)) return false;
+        acquired_ = true;
+        fs_ = dev_->AllocFrameStore(spigot_);
+        if (fs_ < 0) {
+            err = "no quedan canales libres en la tarjeta AJA";
+            return false;
+        }
+        quit_ = false;
+        th_ = std::thread([this] { Run(); });
+        return true;
+    }
+
+    void Stop() override {
+        quit_ = true;
+        if (th_.joinable()) th_.join();
+        if (fs_ >= 0) { dev_->FreeFrameStore(fs_); fs_ = -1; }
+        if (acquired_) { dev_->Release(); acquired_ = false; }
+    }
+
+    CaptureStatus GetStatus() override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return status_;
+    }
+
+    uint64_t WithLatestFrame(uint64_t lastSeq, const FrameFn& f) override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (seq_ != lastSeq && !buf_.empty()) f(buf_.data(), w_, h_, rb_, interlaced_, fmt_);
+        return seq_;
+    }
+    bool TenBit() const override { return ten_; }
+    void Retain() override { ++ref_; }
+    void Drop() override {
+        if (--ref_ == 0) delete this;
+    }
+
+private:
+    NTV2InputSource Source() const {
+        return ::NTV2ChannelToInputSource(NTV2Channel(spigot_), kind_ == Kind::Hdmi ? NTV2_IOKINDS_HDMI : NTV2_IOKINDS_SDI);
+    }
+
+    // RGB 4:4:4 en la entrada? SDI: por el VPID; HDMI: por el espacio de color que informa la tarjeta.
+    bool InputIsRGB(CNTV2Card& card) {
+        if (kind_ == Kind::Hdmi) {
+            NTV2LHIHDMIColorSpace cs = NTV2_LHIHDMIColorSpaceYCbCr;
+            card.GetHDMIInputColor(cs, NTV2Channel(spigot_));
+            return cs == NTV2_LHIHDMIColorSpaceRGB;
+        }
+        ULWord a = 0, b = 0;
+        if (!card.GetVPIDValidA(NTV2Channel(spigot_)) || !card.ReadSDIInVPID(NTV2Channel(spigot_), a, b)) return false;
+        return CNTV2VPID(a).IsRGBSampling();
+    }
+
+    void Unroute(CNTV2Card& card) {
+        const NTV2Channel fs = NTV2Channel(fs_);
+        card.AutoCirculateStop(fs);
+        card.Disconnect(::GetFrameStoreInputXptFromChannel(fs));
+        if (routedDL_) {
+            card.Disconnect(::GetDLInInputXptFromChannel(fs, false));
+            card.Disconnect(::GetDLInInputXptFromChannel(fs, true));
+            routedDL_ = false;
+        }
+        running_ = false;
+    }
+
+    // Configura el frame store para el formato detectado y lo conecta a la toma.
+    bool Configure(CNTV2Card& card, NTV2VideoFormat detected, std::string& note) {
+        const NTV2Channel fs = NTV2Channel(fs_), sp = NTV2Channel(spigot_);
+        Unroute(card);
+        NTV2VideoFormat vf = detected;
+        if (kind_ == Kind::Sdi && ::IsVideoFormatB(vf) && dev_->levelConv) {
+            card.SetSDIInLevelBtoLevelAConversion(UWord(spigot_), true);
+            vf = LevelA(vf);
+        } else if (kind_ == Kind::Sdi && dev_->levelConv) {
+            card.SetSDIInLevelBtoLevelAConversion(UWord(spigot_), false);
+        }
+        const bool rgb = InputIsRGB(card);
+        NTV2PixelFormat pf = rgb ? NTV2_FBF_10BIT_DPX : ten_ ? NTV2_FBF_10BIT_YCBCR : NTV2_FBF_8BIT_YCBCR;
+        if (rgb && kind_ == Kind::Sdi && !dev_->dualLink) {
+            note = "Llega RGB 4:4:4 y esta tarjeta AJA no puede capturarlo: pon el origen en YUV 4:2:2.";
+            pf = ten_ ? NTV2_FBF_10BIT_YCBCR : NTV2_FBF_8BIT_YCBCR;
+        }
+        if (!card.features().CanDoFrameBufferFormat(pf)) {
+            note = "Esta tarjeta AJA no admite el formato de captura necesario.";
+            return false;
+        }
+        card.EnableChannel(fs);
+        card.SetMode(fs, NTV2_MODE_CAPTURE);
+        card.SetVideoFormat(vf, false, false, fs);
+        card.SetVANCMode(NTV2_VANCMODE_OFF, fs);
+        card.SetFrameBufferFormat(fs, pf);
+        card.EnableInputInterrupt(fs);
+        card.SubscribeInputVerticalEvent(fs);
+
+        bool ok = true;
+        const NTV2InputXptID fbIn = ::GetFrameStoreInputXptFromChannel(fs);
+        if (kind_ == Kind::Sdi && rgb && pf == NTV2_FBF_10BIT_DPX) {
+            // RGB 4:4:4 por SDI: dos flujos de datos que une el widget dual link.
+            ok &= card.Connect(::GetDLInInputXptFromChannel(fs, false), ::GetSDIInputOutputXptFromChannel(sp, false));
+            ok &= card.Connect(::GetDLInInputXptFromChannel(fs, true), ::GetSDIInputOutputXptFromChannel(sp, true));
+            ok &= card.Connect(fbIn, ::GetDLInOutputXptFromChannel(fs));
+            routedDL_ = true;
+        } else {
+            ok &= card.Connect(fbIn, ::GetInputSourceOutputXpt(Source(), false, rgb && pf == NTV2_FBF_10BIT_DPX));
+        }
+        if (!ok) { note = "No se pudo enrutar la entrada en la tarjeta AJA."; return false; }
+
+        NTV2FormatDescriptor fd(vf, pf);
+        w_new_ = (int)fd.GetRasterWidth();
+        h_new_ = (int)fd.GetRasterHeight();
+        rb_new_ = (int)fd.GetBytesPerRow();
+        fmt_new_ = pf == NTV2_FBF_10BIT_DPX ? 3 : pf == NTV2_FBF_10BIT_YCBCR ? 1 : 0;
+        host_.Allocate(fd.GetVideoWriteSize(), true);
+
+        card.AutoCirculateStop(fs);
+        if (!card.AutoCirculateInitForInput(fs, 3) || !card.AutoCirculateStart(fs)) {
+            note = "La tarjeta AJA no pudo empezar a capturar.";
+            return false;
+        }
+        running_ = true;
+
+        std::lock_guard<std::mutex> lk(mtx_);
+        status_.modeName = FormatName(detected);
+        status_.modeKey = KeyFromFormat(detected);
+        status_.fps = Fps(vf);
+        status_.interlaced = !::IsProgressivePicture(vf);
+        status_.sampling = rgb ? "RGB 4:4:4" : "YUV 4:2:2";
+        status_.signalBits = kind_ == Kind::Sdi ? 10 : 0;
+        return true;
+    }
+
+    void Run() {
+        CNTV2Card card;
+        if (!OpenCard(*dev_, card)) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            status_.note = "No se pudo abrir la tarjeta AJA.";
+            return;
+        }
+        const NTV2Channel fs = NTV2Channel(fs_);
+        if (kind_ == Kind::Sdi && dev_->bidir) {
+            card.SetSDITransmitEnable(NTV2Channel(spigot_), false);  // la toma SDI, como entrada
+            card.WaitForOutputVerticalInterrupt(NTV2_CHANNEL1, 4);    // que el receptor se enganche
+        }
+        NTV2VideoFormat current = NTV2_FORMAT_UNKNOWN;
+        AUTOCIRCULATE_TRANSFER xfer;
+        while (!quit_) {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                status_.callbacks++;
+            }
+            const NTV2VideoFormat detected = card.GetInputVideoFormat(Source(), false);
+            if (detected == NTV2_FORMAT_UNKNOWN) {
+                if (running_) Unroute(card);
+                current = NTV2_FORMAT_UNKNOWN;
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    status_.signal = false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                continue;
+            }
+            if (detected != current) {
+                std::string note;
+                bool ok = Configure(card, detected, note);
+                current = detected;
+                std::lock_guard<std::mutex> lk(mtx_);
+                status_.note = note;
+                if (!ok) status_.signal = false;
+            }
+            if (!running_) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                continue;
+            }
+            AUTOCIRCULATE_STATUS acs;
+            card.AutoCirculateGetStatus(fs, acs);
+            if (!(acs.IsRunning() && acs.HasAvailableInputFrame())) {
+                card.WaitForInputVerticalInterrupt(fs);
+                continue;
+            }
+            xfer.SetVideoBuffer((ULWord*)host_.GetHostPointer(), (ULWord)host_.GetByteCount());
+            if (!card.AutoCirculateTransfer(fs, xfer)) continue;
+            Publish();
+        }
+        if (running_) Unroute(card);
+        card.DisableChannel(fs);
+    }
+
+    void Publish() {
+        const uint8_t* p = (const uint8_t*)host_.GetHostPointer();
+        FrameLevels fl;
+        bool due;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            due = LevelTracker::Due(status_.frames);
+        }
+        if (due) fl = AnalyzeFrame(p, w_new_, h_new_, rb_new_, fmt_new_);
+        std::lock_guard<std::mutex> lk(mtx_);
+        levels_.Apply(fmt_new_, due ? &fl : nullptr, status_);
+        w_ = w_new_; h_ = h_new_; rb_ = rb_new_; fmt_ = fmt_new_;
+        interlaced_ = status_.interlaced;
+        buf_.assign(p, p + (size_t)rb_ * h_);
+        ++seq_;
+        status_.signal = true;
+        status_.frames++;
+    }
+
+    std::shared_ptr<AjaDevice> dev_;
+    Kind kind_;
+    int spigot_;
+    bool ten_;
+    std::atomic<int> ref_{1};
+    std::atomic<bool> quit_{false};
+    std::thread th_;
+    bool acquired_ = false;
+    int fs_ = -1;
+    bool running_ = false, routedDL_ = false;
+    NTV2Buffer host_;
+    int w_new_ = 0, h_new_ = 0, rb_new_ = 0, fmt_new_ = 1;
+
+    std::mutex mtx_;
+    std::vector<uint8_t> buf_;
+    int w_ = 0, h_ = 0, rb_ = 0, fmt_ = 1;
+    bool interlaced_ = false;
+    uint64_t seq_ = 0;
+    CaptureStatus status_;
+    LevelTracker levels_;
+};
+
+// ------------------------------------------------------------------ salida
+class AjaPlayout final : public IPlayout {
+public:
+    AjaPlayout(std::shared_ptr<AjaDevice> dev, int spigot) : dev_(std::move(dev)), spigot_(spigot) {}
+    ~AjaPlayout() override { Stop(); }
+
+    bool Start(const std::string& modeKey, int preroll, bool tenBit, RenderFn render, std::string& err) override {
+        render_ = std::move(render);
+        const NTV2VideoFormat vf = FormatFromKey(modeKey);
+        if (vf == NTV2_FORMAT_UNKNOWN) { err = "la salida AJA no admite ese formato"; return false; }
+        if (!dev_->Acquire(err)) return false;
+        acquired_ = true;
+        if (!OpenCard(*dev_, card_)) { err = "no se pudo abrir la tarjeta AJA"; return false; }
+        if (!card_.features().CanDoVideoFormat(vf)) { err = "la salida AJA no admite ese formato"; return false; }
+        fs_ = dev_->AllocFrameStore(spigot_);
+        if (fs_ < 0) { err = "no quedan canales libres en la tarjeta AJA"; return false; }
+        const NTV2Channel fs = NTV2Channel(fs_), sp = NTV2Channel(spigot_);
+        const NTV2PixelFormat pf = tenBit ? NTV2_FBF_10BIT_YCBCR : NTV2_FBF_8BIT_YCBCR;
+
+        if (dev_->bidir) card_.SetSDITransmitEnable(sp, true);  // la toma SDI, como salida
+        card_.EnableChannel(fs);
+        card_.SetMode(fs, NTV2_MODE_DISPLAY);
+        card_.SetVideoFormat(vf, false, false, fs);
+        card_.SetVANCMode(NTV2_VANCMODE_OFF, fs);
+        card_.SetFrameBufferFormat(fs, pf);
+        card_.SubscribeOutputVerticalEvent(fs);
+        if (!card_.Connect(::GetSDIOutputInputXpt(sp, false), ::GetFrameStoreOutputXptFromChannel(fs, false, false))) {
+            err = "no se pudo enrutar la salida en la tarjeta AJA";
+            return false;
+        }
+        card_.SetSDIOutputStandard(UWord(spigot_), ::GetNTV2StandardFromVideoFormat(vf));
+        // Referencia: la entrada de referencia si tiene señal (genlock), si no, reloj interno.
+        card_.SetReference(card_.GetReferenceVideoFormat() != NTV2_FORMAT_UNKNOWN ? NTV2_REFERENCE_EXTERNAL
+                                                                                  : NTV2_REFERENCE_FREERUN);
+
+        NTV2FormatDescriptor fd(vf, pf);
+        w_ = (int)fd.GetRasterWidth();
+        h_ = (int)fd.GetRasterHeight();
+        rb_ = (int)fd.GetBytesPerRow();
+        host_.Allocate(fd.GetVideoWriteSize(), true);
+        modeName_ = FormatName(vf);
+        preroll_ = std::max(1, preroll);
+
+        card_.AutoCirculateStop(fs);
+        if (!card_.AutoCirculateInitForOutput(fs, UWord(preroll_ + 1))) {
+            err = "la tarjeta AJA no pudo preparar la salida";
+            return false;
+        }
+        quit_ = false;
+        th_ = std::thread([this] { Run(); });
+        return true;
+    }
+
+    void Stop() override {
+        quit_ = true;
+        if (th_.joinable()) th_.join();
+        if (fs_ >= 0) {
+            const NTV2Channel fs = NTV2Channel(fs_);
+            card_.AutoCirculateStop(fs);
+            card_.Disconnect(::GetSDIOutputInputXpt(NTV2Channel(spigot_), false));
+            card_.DisableChannel(fs);
+            dev_->FreeFrameStore(fs_);
+            fs_ = -1;
+        }
+        if (acquired_) { dev_->Release(); acquired_ = false; }
+    }
+
+    int Width() const override { return w_; }
+    int Height() const override { return h_; }
+    std::string ModeName() const override { return modeName_; }
+    uint64_t Late() const override { return 0; }
+    uint64_t Dropped() const override { return dropped_; }
+    double LastRenderMs() const override { return lastRenderMs_; }
+    void Retain() override { ++ref_; }
+    void Drop() override {
+        if (--ref_ == 0) delete this;
+    }
+
+private:
+    // Cada vez que la tarjeta tiene un hueco, se compone un fotograma y se le pasa. Con
+    // 'preroll' fotogramas en cola, la latencia es la misma que en DeckLink.
+    void Run() {
+        const NTV2Channel fs = NTV2Channel(fs_);
+        AUTOCIRCULATE_TRANSFER xfer;
+        int sent = 0;
+        bool started = false;
+        while (!quit_) {
+            AUTOCIRCULATE_STATUS acs;
+            card_.AutoCirculateGetStatus(fs, acs);
+            dropped_ = acs.GetDroppedFrameCount();
+            if (!acs.CanAcceptMoreOutputFrames()) {
+                card_.WaitForOutputVerticalInterrupt(fs);
+                continue;
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            if (render_) render_((uint8_t*)host_.GetHostPointer(), rb_);
+            lastRenderMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            xfer.SetVideoBuffer((ULWord*)host_.GetHostPointer(), (ULWord)host_.GetByteCount());
+            if (card_.AutoCirculateTransfer(fs, xfer)) ++sent;
+            if (!started && sent >= preroll_) {
+                card_.AutoCirculateStart(fs);
+                started = true;
+            }
+        }
+    }
+
+    std::shared_ptr<AjaDevice> dev_;
+    int spigot_;
+    CNTV2Card card_;
+    RenderFn render_;
+    std::atomic<int> ref_{1};
+    std::atomic<bool> quit_{false};
+    std::thread th_;
+    bool acquired_ = false;
+    int fs_ = -1, preroll_ = 2;
+    NTV2Buffer host_;
+    int w_ = 0, h_ = 0, rb_ = 0;
+    std::string modeName_;
+    std::atomic<uint64_t> dropped_{0};
+    std::atomic<double> lastRenderMs_{0};
+};
+
+// ------------------------------------------------------------------ conector
+class AjaConnector final : public IConnector {
+public:
+    AjaConnector(std::shared_ptr<AjaDevice> dev, Kind kind, int spigot, bool in, bool out, std::string name,
+                 std::string idSuffix)
+        : dev_(std::move(dev)), kind_(kind), spigot_(spigot), in_(in), out_(out), name_(std::move(name)),
+          id_("aja:" + dev_->serial + ":" + idSuffix) {}
+
+    std::string Id() const override { return id_; }
+
+    DeviceInfo Query() override {
+        DeviceInfo d;
+        d.vendor = "AJA";
+        d.name = name_;
+        d.model = dev_->model;
+        d.hasInput = in_;
+        d.hasOutput = out_;
+        if (in_ && out_) d.duplex = "half duplex";  // SDI bidireccional: entrada o salida, no ambas
+        std::lock_guard<std::mutex> lk(dev_->mtx);
+        d.statusOk = dev_->card.IsOpen();
+        if (!d.statusOk) return d;
+        if (dev_->users == 0 && dev_->OwnedByOther()) d.busyCapture = d.busyPlayback = true;
+        if (in_) {
+            bool transmitting = false;
+            if (kind_ == Kind::Sdi && dev_->bidir) dev_->card.GetSDITransmitEnable(NTV2Channel(spigot_), transmitting);
+            if (!transmitting) {
+                const NTV2InputSource src = ::NTV2ChannelToInputSource(
+                    NTV2Channel(spigot_), kind_ == Kind::Hdmi ? NTV2_IOKINDS_HDMI : NTV2_IOKINDS_SDI);
+                const NTV2VideoFormat vf = dev_->card.GetInputVideoFormat(src, false);
+                d.signalKnown = true;
+                d.signalLocked = vf != NTV2_FORMAT_UNKNOWN;
+                if (d.signalLocked) d.detectedMode = FormatName(vf);
+            }
+        }
+        return d;
+    }
+
+    ICapture* CreateCapture(int, const std::string&, bool tenBit) override {
+        return in_ ? new AjaCapture(dev_, kind_, spigot_, tenBit) : nullptr;
+    }
+
+    IPlayout* CreatePlayout() override { return out_ ? new AjaPlayout(dev_, spigot_) : nullptr; }
+
+    bool OutputMode(const std::string& key, VideoMode& out) override {
+        if (!out_) return false;
+        const NTV2VideoFormat vf = FormatFromKey(key);
+        if (vf == NTV2_FORMAT_UNKNOWN) return false;
+        {
+            std::lock_guard<std::mutex> lk(dev_->mtx);
+            if (!dev_->card.IsOpen() || !dev_->card.features().CanDoVideoFormat(vf)) return false;
+        }
+        NTV2FormatDescriptor fd(vf, NTV2_FBF_10BIT_YCBCR);
+        out.key = key;
+        out.name = FormatName(vf);
+        out.w = (int)fd.GetRasterWidth();
+        out.h = (int)fd.GetRasterHeight();
+        out.fps = Fps(vf);
+        out.interlaced = !::IsProgressivePicture(vf);
+        return true;
+    }
+
+private:
+    std::shared_ptr<AjaDevice> dev_;
+    Kind kind_;
+    int spigot_;
+    bool in_, out_;
+    std::string name_, id_;
+};
+
+}  // namespace
+
+std::string EnumerateAja(ConnectorList& out) {
+    std::string version;
+    std::map<std::string, int> sameModel;
+    for (ULWord i = 0; i < 16; ++i) {
+        auto dev = std::make_shared<AjaDevice>();
+        if (!CNTV2DeviceScanner::GetDeviceAtIndex(i, dev->card)) break;
+        CNTV2Card& c = dev->card;
+        if (!c.IsDeviceReady()) continue;
+        dev->index = i;
+        dev->model = ::NTV2DeviceIDToString(c.GetDeviceID(), true);
+        if (!c.GetSerialNumberString(dev->serial) || dev->serial.empty()) dev->serial = "idx" + std::to_string(i);
+        int n = ++sameModel[dev->model];
+        dev->label = n > 1 ? dev->model + " (" + std::to_string(n) + ")" : dev->model;
+        auto& f = c.features();
+        dev->bidir = f.HasBiDirectionalSDI();
+        dev->multiFormat = f.CanDoMultiFormat();
+        dev->dualLink = f.CanDoDualLink();
+        dev->levelConv = f.CanDo3GLevelConversion();
+        dev->fsUsed.assign(f.GetNumFrameStores(), false);
+        if (version.empty()) {
+            UWord a = 0, b = 0, p = 0, bd = 0;
+            if (c.GetDriverVersionComponents(a, b, p, bd))
+                version = std::to_string(a) + "." + std::to_string(b) + "." + std::to_string(p);
+        }
+
+        // Tomas SDI: bidireccionales (entrada o salida) o separadas.
+        for (int s = 0; s < 8; ++s) {
+            const NTV2Channel ch = NTV2Channel(s);
+            const bool canIn = f.CanDoCapture() && f.CanDoInputSource(::NTV2ChannelToInputSource(ch, NTV2_IOKINDS_SDI));
+            const bool canOut = f.CanDoPlayback() && f.CanDoOutputDestination(::NTV2ChannelToOutputDestination(ch, NTV2_IOKINDS_SDI));
+            const std::string num = std::to_string(s + 1);
+            if (dev->bidir && canIn && canOut) {
+                out.push_back(std::make_unique<AjaConnector>(dev, Kind::Sdi, s, true, true, dev->label + " · SDI " + num, "sdi" + num));
+            } else {
+                if (canIn)
+                    out.push_back(std::make_unique<AjaConnector>(dev, Kind::Sdi, s, true, false, dev->label + " · SDI In " + num, "sdiin" + num));
+                if (canOut)
+                    out.push_back(std::make_unique<AjaConnector>(dev, Kind::Sdi, s, false, true, dev->label + " · SDI Out " + num, "sdiout" + num));
+            }
+        }
+        // Entradas HDMI (Io 4K Plus, Kona HDMI, Io X3...).
+        const int hdmiIn = f.CanDoCapture() ? f.GetNumHDMIVideoInputs() : 0;
+        for (int s = 0; s < hdmiIn; ++s) {
+            const std::string num = hdmiIn > 1 ? " " + std::to_string(s + 1) : "";
+            out.push_back(std::make_unique<AjaConnector>(dev, Kind::Hdmi, s, true, false, dev->label + " · HDMI In" + num,
+                                                         "hdmiin" + std::to_string(s + 1)));
+        }
+    }
+    return version;
+}
