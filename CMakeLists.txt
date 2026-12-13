@@ -51,6 +51,7 @@ add_executable(rotato WIN32
     resources/rotato.rc
     ${IMGUI_SOURCES})
 
+set_target_properties(rotato PROPERTIES OUTPUT_NAME "Rotato")  # Rotato.exe
 target_include_directories(rotato PRIVATE src "${DL_GEN}" "${DECKLINK_SDK_DIR}" ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
 target_compile_definitions(rotato PRIVATE NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(rotato PRIVATE d3d11 d3dcompiler dxgi ole32 oleaut32)

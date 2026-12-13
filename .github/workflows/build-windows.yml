@@ -26,7 +26,7 @@ jobs:
         shell: pwsh
         timeout-minutes: 4
         run: |
-          $p = Start-Process -FilePath build/Release/rotato.exe -ArgumentList '--selftest','selftest' -PassThru -Wait
+          $p = Start-Process -FilePath build/Release/Rotato.exe -ArgumentList '--selftest','selftest' -PassThru -Wait
           if (Test-Path selftest/resultado.txt) { Get-Content selftest/resultado.txt } else { Write-Host "sin resultado" }
           python -m pip install --quiet pillow
           python -c "
@@ -50,7 +50,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item build/Release/rotato.exe out/
+          Copy-Item build/Release/Rotato.exe out/
           Copy-Item README.md out/LEEME.md
 
       - uses: actions/upload-artifact@v4

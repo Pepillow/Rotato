@@ -630,6 +630,7 @@ static void PreviewBox(ID3D11ShaderResourceView* srv, int w, int h, const char* 
 
 // Estado corto de una entrada: texto y color.
 static std::string SlotStatus(int s, ImVec4& col) {
+    const int s_slot = s;
     col = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
     if (!SlotHasConnector(s)) return "Sin conector";
     int c = g.ui.inputs[s].device;
@@ -643,6 +644,14 @@ static std::string SlotStatus(int s, ImVec4& col) {
             col = kGreen;
             std::string s = src + st.modeName + (st.interlaced ? " (entrelazado)" : "");
             if (!st.sampling.empty()) s += "  ·  " + st.sampling;
+            bool full = g.ui.inputs.count(s_slot) && g.ui.inputs[s_slot].rgbFull;
+            if (st.sampling == "RGB 4:4:4") {
+                s += full ? " Full" : " Vídeo";
+                if ((st.rgbLooksFull && !full) || (st.rgbLooksLegal && full)) {
+                    col = kAmber;
+                    s += "  ·  revisa los niveles RGB";
+                }
+            }
             if (!k.cap->TenBit()) s += "  ·  capturando en 8 bits";
             else if (st.contentBits == 8) s += "  ·  10 bits (contenido de 8)";
             else if (st.contentBits == 10) s += "  ·  10 bits";
@@ -745,13 +754,15 @@ static void InputsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
                 if (stt.sampling == "RGB 4:4:4") {
                     Field("Niveles RGB");
                     int lv = ic.rgbFull ? 1 : 0;
-                    const char* lvs[] = {"Vídeo (64-940)", "Datos (0-1023)"};
+                    const char* lvs[] = {"Vídeo (64-940)", "Full (0-1023)"};
                     ImGui::SetNextItemWidth(-1);
                     if (ImGui::Combo("##niveles", &lv, lvs, 2)) { ic.rgbFull = lv == 1; MarkDirty(); }
                     Tip("Cómo codifica el equipo de origen la señal RGB. Lo normal en SDI es Vídeo. Si los negros se ven "
-                        "aplastados y los blancos quemados, prueba Datos; si se ve lavada, Vídeo.");
+                        "aplastados y los blancos quemados, prueba Full; si se ve lavada, Vídeo.");
                     if (stt.rgbLooksFull && !ic.rgbFull)
-                        Wrapped(kAmber, "La imagen tiene valores fuera de 64-940: probablemente llega en niveles de datos.");
+                        Wrapped(kAmber, "La imagen tiene valores fuera de 64-940: probablemente llega en Full.");
+                    if (stt.rgbLooksLegal && ic.rgbFull)
+                        Wrapped(kAmber, "Los negros están en 64 y los blancos no pasan de 940: probablemente llega en Vídeo.");
                 }
                 if (stt.signal && stt.contentBits == 8)
                     Hint("La señal SDI va en 10 bits, pero lo que llega solo usa 8: el equipo de origen está sacando 8 bits.");
@@ -2083,6 +2094,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     if (!LoadConfig(g.cfgPath, g.ui, err) || !st.dir.empty()) {
         g.ui = AppConfig();
         g.ui.layouts = DefaultLayouts();
+        if (!g.demo) {  // de inicio, una entrada lista para elegir su conector
+            g.ui.inputs[0] = InputConfig();
+            g.editing.insert(0);
+        }
         if (g.demo)
             for (int s = 0; s < 3; ++s) {
                 g.ui.inputs[s].device = s + 1;
