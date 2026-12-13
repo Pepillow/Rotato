@@ -2589,11 +2589,12 @@ static void RunRenderChecks(SelfTest& st) {
 
         // Exactitud: rampa de grises con un LUT de gamma de 65 puntos frente a la curva exacta.
         fill([&](int x, int, float* c) { c[0] = c[1] = c[2] = x / float(W - 1); });
+        const int hGam = handle(idGam);  // fuera del cerrojo: handle() lo toma
         {
             std::lock_guard<std::mutex> lk(g.gpu);
             g.comp.UploadInput(15, in.data(), W, H, RBR, false, 2);
             LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
-            d.lut = handle(idGam);
+            d.lut = hGam;
             RenderOptions o;
             g.comp.Render({d}, o, buf.data(), RB);
         }
