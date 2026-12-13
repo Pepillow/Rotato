@@ -23,7 +23,7 @@ endif()
 
 project(Rotato C CXX)
 if(APPLE)
-    enable_language(OBJCXX)
+    enable_language(OBJC OBJCXX)  # GLFW es Objective-C (.m); nuestras partes de Mac, Objective-C++ (.mm)
 endif()
 
 set(CMAKE_CXX_STANDARD 17)
