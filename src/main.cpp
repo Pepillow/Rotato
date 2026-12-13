@@ -36,6 +36,7 @@
 #include "Config.h"
 #include "VideoIO.h"
 #include "Levels.h"
+#include "LevelTracker.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -272,6 +273,11 @@ static int SlotOfConnector(int c) {
 }
 
 static bool Capturing(int c) { return g.conns[c].cap != nullptr || g.conns[c].demoPattern >= 0; }
+
+// La señal llega con fotogramas repetidos (no una imagen fija, que los repite todos).
+static bool SourceStutters(const CaptureStatus& st) {
+    return st.signal && st.repeatsPerSec >= 0.5 && st.repeatFraction < 0.9;
+}
 
 // Ocupado por OTRO programa (si lo estamos usando nosotros, no cuenta).
 static bool BusyByOther(int c) {
@@ -649,6 +655,10 @@ static std::string SlotStatus(int s, ImVec4& col) {
                 col = kAmber;
                 s += "  ·  revisa los niveles";
             }
+            if (SourceStutters(st)) {
+                col = kAmber;
+                s += "  ·  la fuente repite fotogramas";
+            }
             if (!k.cap->TenBit()) s += "  ·  capturando en 8 bits";
             else if (st.contentBits == 8) s += "  ·  10 bits (contenido de 8)";
             else if (st.contentBits == 10) s += "  ·  10 bits";
@@ -772,6 +782,10 @@ static void InputsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
                          "(barras, plano liso). Se mide en cuanto haya una imagen normal.");
                 if (stt.signal && g.out && g.outFps > 0 && std::fabs(stt.fps - g.outFps) > 0.01)
                     Wrapped(kAmber, "Cadencia distinta a la salida: se repiten o descartan fotogramas.");
+                if (SourceStutters(stt))
+                    Wrapped(kAmber, "Llegan %.0f fotogramas repetidos por segundo: el equipo de origen no da abasto y "
+                                    "repite imágenes. Los tirones vienen de la señal, no de Rotato.",
+                            stt.repeatsPerSec);
             }
             if (c >= 0 && !g.conns[c].capErr.empty()) Wrapped(kRed, "%s", g.conns[c].capErr.c_str());
             if (ImGui::SmallButton("Quitar entrada")) removeSlot = s;
@@ -2020,6 +2034,17 @@ static void RunRenderChecks(SelfTest& st) {
         }
         st.Check(IsColor(buf.data(), RB, 400, 500, 1, 0, 0) && IsColor(buf.data(), RB, 1500, 500, 0, 1, 0),
                  "entrada RGB en niveles de datos (0-1023) se lee correctamente");
+    }
+
+    // Huella de fotograma (detección de fotogramas repetidos en la fuente)
+    {
+        std::vector<uint8_t> f1((size_t)5120 * 1080), f2;
+        for (size_t i = 0; i < f1.size(); ++i) f1[i] = (uint8_t)(i * 2654435761u >> 13);
+        f2 = f1;
+        const bool same = FrameFingerprint(f1.data(), 5120, 1080) == FrameFingerprint(f2.data(), 5120, 1080);
+        for (int y = 0; y < 1080; y += 4) f2[(size_t)y * 5120 + 64] ^= 0x10;  // un ligero cambio
+        const bool differs = FrameFingerprint(f1.data(), 5120, 1080) != FrameFingerprint(f2.data(), 5120, 1080);
+        st.Check(same && differs, "huella de fotograma: igual si se repite, distinta si cambia");
     }
 
     // Buscar tarjetas sin drivers instalados (como en este equipo) no debe fallar.

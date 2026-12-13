@@ -306,6 +306,7 @@ HRESULT InputDevice::VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame, IDe
     if (frame->GetFlags() & bmdFrameHasNoInputSource) {
         std::lock_guard<std::mutex> lk(mtx_);
         status_.signal = false;
+        repeats_.Reset(status_);
         return S_OK;
     }
     std::string tcStr = "--:--:--:--";
@@ -333,8 +334,11 @@ HRESULT InputDevice::VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame, IDe
     const bool due = LevelTracker::Due(status_.frames);
     if (due) fl = AnalyzeFrame(acc.Bytes(), w, h, (int)rb, fmt);
 
+    const uint64_t fp = FrameFingerprint(acc.Bytes(), (int)rb, h);
+
     std::lock_guard<std::mutex> lk(mtx_);
     levels_.Apply(fmt, due ? &fl : nullptr, status_);
+    repeats_.Add(fp, status_);
     fmt_ = fmt;
     buf_.resize((size_t)rb * h);
     memcpy(buf_.data(), acc.Bytes(), buf_.size());

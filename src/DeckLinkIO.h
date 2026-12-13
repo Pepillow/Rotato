@@ -69,6 +69,7 @@ private:
     bool rgb_ = false;   // la señal llega en RGB 4:4:4: se captura en RGB 10 bits
     int fmt_ = 0;        // formato del fotograma guardado en buf_
     LevelTracker levels_;
+    RepeatTracker repeats_;
     BMDPixelFormat PixFmt() const { return rgb_ ? bmdFormat10BitRGB : ten_ ? bmdFormat10BitYUV : bmdFormat8BitYUV; }
 
     std::mutex mtx_;

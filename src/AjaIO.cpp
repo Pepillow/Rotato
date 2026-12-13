@@ -362,6 +362,7 @@ private:
                 {
                     std::lock_guard<std::mutex> lk(mtx_);
                     status_.signal = false;
+                    repeats_.Reset(status_);
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 continue;
@@ -401,8 +402,10 @@ private:
             due = LevelTracker::Due(status_.frames);
         }
         if (due) fl = AnalyzeFrame(p, w_new_, h_new_, rb_new_, fmt_new_);
+        const uint64_t fp = FrameFingerprint(p, rb_new_, h_new_);
         std::lock_guard<std::mutex> lk(mtx_);
         levels_.Apply(fmt_new_, due ? &fl : nullptr, status_);
+        repeats_.Add(fp, status_);
         w_ = w_new_; h_ = h_new_; rb_ = rb_new_; fmt_ = fmt_new_;
         interlaced_ = status_.interlaced;
         buf_.assign(p, p + (size_t)rb_ * h_);
@@ -431,6 +434,7 @@ private:
     uint64_t seq_ = 0;
     CaptureStatus status_;
     LevelTracker levels_;
+    RepeatTracker repeats_;
 };
 
 // ------------------------------------------------------------------ salida

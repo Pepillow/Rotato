@@ -54,6 +54,8 @@ struct CaptureStatus {
     int contentBits = 0;      // profundidad real del contenido medida en la imagen (8 o 10), 0 = sin medir
     bool looksFull = false;   // valores fuera de 64-940: probablemente llega en Full (ver Levels.h)
     bool looksLegal = false;  // nada fuera de 64-940 y recorte justo en 940 o 64: probablemente Vídeo
+    double repeatsPerSec = 0; // fotogramas que llegan repetidos por segundo (la fuente no da abasto)
+    double repeatFraction = 0;// fracción de fotogramas repetidos (1 = imagen fija)
 };
 
 // Formatos de fotograma que entregan las capturas:
