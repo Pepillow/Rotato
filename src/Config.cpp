@@ -71,6 +71,9 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             if (section == "layout") {
                 c.layouts.push_back({});
                 c.layouts.back().name = "Layout " + std::to_string(c.layouts.size());
+            } else if (section == "template") {
+                c.templates.push_back({});
+                c.templates.back().name = "Plantilla " + std::to_string(c.templates.size());
             } else if (section == "input") {
                 if (sectionId < 0) { err = "línea " + std::to_string(lineNo) + ": [input N] necesita número"; return false; }
                 c.inputs[sectionId];
@@ -110,14 +113,14 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
                 in.crop[0] = in.crop[1] = (1 - w) / 2;
                 in.crop[2] = in.crop[3] = w;
             }
-        } else if (section == "layout") {
-            LayoutConfig& L = c.layouts.back();
+        } else if (section == "layout" || section == "template") {
+            LayoutConfig& L = section == "layout" ? c.layouts.back() : c.templates.back();
             if (key == "name") L.name = val;
             else if (key == "preset") L.preset = atoi(val.c_str());
-            else if (key == "layer") {
+            else if (key == "layer" || key == "saved") {
                 LayerConfig l;
                 if (!ParseLayer(val, l, e)) { err = "línea " + std::to_string(lineNo) + ": " + e; return false; }
-                L.layers.push_back(l);
+                (key == "layer" ? L.layers : L.saved).push_back(l);
             }
         } else if (section == "general") {
             if (key == "start_layout") c.startLayout = std::max(0, atoi(val.c_str()) - 1);
@@ -217,17 +220,21 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (!in.name.empty()) fprintf(f, "name = %s\n", in.name.c_str());
         fprintf(f, "crop = %.5f %.5f %.5f %.5f\n\n", in.crop[0], in.crop[1], in.crop[2], in.crop[3]);
     }
-    for (auto& L : c.layouts) {
-        fprintf(f, "[layout]\nname = %s\npreset = %d\n", L.name.c_str(), L.preset);
-        for (auto& l : L.layers) {
-            fprintf(f, "layer = %d  %.5f %.5f %.5f %.5f  rot=%d %s id=%d", l.input, l.cell[0], l.cell[1], l.cell[2],
-                    l.cell[3], l.rotation, FitName(l.fit), l.id);
-            if (l.cropMode == 1) fprintf(f, " crop=%.5f,%.5f,%.5f,%.5f", l.crop[0], l.crop[1], l.crop[2], l.crop[3]);
-            if (l.cropMode == 2) fprintf(f, " croppx=%.1f,%.1f,%.1f,%.1f", l.crop[0], l.crop[1], l.crop[2], l.crop[3]);
-            fprintf(f, "\n");
-        }
+    auto writeLayer = [&](const char* key, const LayerConfig& l) {
+        fprintf(f, "%s = %d  %.5f %.5f %.5f %.5f  rot=%d %s id=%d", key, l.input, l.cell[0], l.cell[1], l.cell[2],
+                l.cell[3], l.rotation, FitName(l.fit), l.id);
+        if (l.cropMode == 1) fprintf(f, " crop=%.5f,%.5f,%.5f,%.5f", l.crop[0], l.crop[1], l.crop[2], l.crop[3]);
+        if (l.cropMode == 2) fprintf(f, " croppx=%.1f,%.1f,%.1f,%.1f", l.crop[0], l.crop[1], l.crop[2], l.crop[3]);
         fprintf(f, "\n");
-    }
+    };
+    auto writeLayout = [&](const char* section, const LayoutConfig& L) {
+        fprintf(f, "[%s]\nname = %s\npreset = %d\n", section, L.name.c_str(), L.preset);
+        for (auto& l : L.layers) writeLayer("layer", l);
+        for (auto& l : L.saved) writeLayer("saved", l);
+        fprintf(f, "\n");
+    };
+    for (auto& L : c.layouts) writeLayout("layout", L);
+    for (auto& L : c.templates) writeLayout("template", L);
     fclose(f);
     std::remove(path.c_str());
     return std::rename(tmp.c_str(), path.c_str()) == 0;
@@ -269,6 +276,20 @@ LayoutConfig PresetLayout(int k) {
     }
     for (size_t i = 0; i < v.layers.size(); ++i) v.layers[i].id = (int)i + 1;
     return v;
+}
+
+bool SameLayers(const std::vector<LayerConfig>& a, const std::vector<LayerConfig>& b) {
+    if (a.size() != b.size()) return false;
+    auto eq = [](float x, float y, float tol) { return std::fabs(x - y) <= tol; };
+    for (size_t i = 0; i < a.size(); ++i) {
+        const LayerConfig &p = a[i], &q = b[i];
+        if (p.input != q.input || p.rotation != q.rotation || p.fit != q.fit || p.cropMode != q.cropMode) return false;
+        for (int k = 0; k < 4; ++k) {
+            if (!eq(p.cell[k], q.cell[k], 1e-4f)) return false;
+            if (p.cropMode && !eq(p.crop[k], q.crop[k], p.cropMode == 2 ? 0.5f : 1e-4f)) return false;
+        }
+    }
+    return true;
 }
 
 int NextLayerId(const LayoutConfig& L) {

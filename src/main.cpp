@@ -127,6 +127,10 @@ struct App {
     std::set<int> editing;       // entradas desplegadas para elegir conector
     int forceTab = 0;            // pestaña de layout a seleccionar en el próximo fotograma
     int gridCols = 2, gridRows = 2;
+    int nextUid = 1;
+    int renameIdx = -1;          // layout que se está renombrando
+    int ctxLayout = -1;          // layout del menú contextual
+    char renameBuf[64] = {};
     bool gridVertical = false;
     bool demo = false;
     bool demoUploaded = false;
@@ -575,6 +579,15 @@ static void SelectLayout(int i) {
     g.forceTab = i;
     MarkDirty();
 }
+
+static void AddLayout(LayoutConfig L) {
+    L.uid = g.nextUid++;
+    g.ui.layouts.push_back(L);
+    SelectLayout((int)g.ui.layouts.size() - 1);
+}
+
+// ¿Difiere de su punto de restablecer? (los propios sin guardar cuentan como modificados)
+static bool CanReset(const LayoutConfig& L) { return !L.saved.empty() || L.preset >= 0; }
 
 static void SanitizeName(std::string& n) {
     n.erase(std::remove_if(n.begin(), n.end(), [](char c) { return c == ';' || c == '#'; }), n.end());
@@ -1033,18 +1046,27 @@ static void CropEditor(LayerConfig& l, std::vector<ID3D11ShaderResourceView*>& r
 
 // ============================================================ panel derecho
 static void ResetLayout(LayoutConfig& L) {
-    if (L.preset >= 0) {
+    if (!L.saved.empty()) {  // versión guardada por el usuario
+        L.layers = L.saved;
+        return;
+    }
+    if (L.preset >= 0) {  // plantilla: geometría original, conservando entradas, recortes e id
         std::vector<LayerConfig> layers = PresetLayout(L.preset).layers;
-        for (size_t i = 0; i < layers.size() && i < L.layers.size(); ++i) {  // conserva entrada, recorte e id
+        for (size_t i = 0; i < layers.size() && i < L.layers.size(); ++i) {
             layers[i].input = L.layers[i].input;
             layers[i].cropMode = L.layers[i].cropMode;
             layers[i].id = L.layers[i].id;
             memcpy(layers[i].crop, L.layers[i].crop, sizeof(layers[i].crop));
         }
         L.layers = layers;
-    } else {
-        GridGeometry(L.layers);
     }
+}
+
+static bool Modified(const LayoutConfig& L) {
+    if (!CanReset(L)) return true;
+    LayoutConfig r = L;
+    ResetLayout(r);
+    return !SameLayers(L.layers, r.layers);
 }
 
 // Divide una capa en varias, cada una con el recorte de una cámara del multiview.
@@ -1093,10 +1115,30 @@ static void NewLayoutPopup() {
     if (!ImGui::BeginPopup("nuevo")) return;
     ImGui::TextDisabled("Plantillas");
     for (int k = 0; k < PresetCount(); ++k)
-        if (ImGui::Selectable(PresetName(k))) {
-            g.ui.layouts.push_back(PresetLayout(k));
-            SelectLayout((int)g.ui.layouts.size() - 1);
+        if (ImGui::Selectable(PresetName(k))) AddLayout(PresetLayout(k));
+    if (!g.ui.templates.empty()) {
+        ImGui::Separator();
+        ImGui::TextDisabled("Mis plantillas");
+        int del = -1;
+        for (int t = 0; t < (int)g.ui.templates.size(); ++t) {
+            ImGui::PushID(t);
+            float xw = ImGui::GetFrameHeight();
+            if (ImGui::Selectable(g.ui.templates[t].name.c_str(), false, 0, ImVec2(ImGui::GetContentRegionAvail().x - xw - 6, 0))) {
+                LayoutConfig L = g.ui.templates[t];
+                L.preset = -1;
+                L.saved = L.layers;  // restablecer vuelve a la plantilla
+                AddLayout(L);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("x")) del = t;
+            ImGui::SetItemTooltip("Borrar esta plantilla");
+            ImGui::PopID();
         }
+        if (del >= 0) {
+            g.ui.templates.erase(g.ui.templates.begin() + del);
+            MarkDirty();
+        }
+    }
     ImGui::Separator();
     ImGui::TextDisabled("Rejilla");
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 9);
@@ -1122,14 +1164,16 @@ static void NewLayoutPopup() {
     if (ImGui::Button("Crear rejilla")) {
         std::vector<int> ins;
         for (auto& [s, ic] : g.ui.inputs) ins.push_back(s);
-        g.ui.layouts.push_back(GridLayout(g.gridCols, g.gridRows, g.gridVertical, ins));
-        SelectLayout((int)g.ui.layouts.size() - 1);
+        LayoutConfig L = GridLayout(g.gridCols, g.gridRows, g.gridVertical, ins);
+        L.saved = L.layers;
+        AddLayout(L);
         ImGui::CloseCurrentPopup();
     }
     ImGui::Separator();
     if (ImGui::Selectable("Vacío")) {
-        g.ui.layouts.push_back({"Layout " + std::to_string(g.ui.layouts.size() + 1), {}, -1});
-        SelectLayout((int)g.ui.layouts.size() - 1);
+        LayoutConfig L;
+        L.name = "Layout " + std::to_string(g.ui.layouts.size() + 1);
+        AddLayout(L);
     }
     ImGui::EndPopup();
 }
@@ -1153,30 +1197,51 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         SanitizeName(L->name);
         MarkDirty();
     }
-    if (ImGui::Button("Duplicar", ImVec2(b3, 0))) {
-        LayoutConfig c = *L;
-        c.name += " (copia)";
-        g.ui.layouts.push_back(c);
-        SelectLayout((int)g.ui.layouts.size() - 1);
-        L = CurrentLayout();
+    bool mod = Modified(*L);
+    ImGui::BeginDisabled(!mod);
+    if (ToggleButton("Guardar", mod, ImVec2(b3, 0))) {
+        L->saved = L->layers;
+        MarkDirty();
     }
+    ImGui::SetItemTooltip("Guarda el layout tal como está: será su punto de \"Restablecer\".");
+    ImGui::EndDisabled();
     ImGui::SameLine();
+    ImGui::BeginDisabled(!CanReset(*L) || !mod);
     if (ImGui::Button("Restablecer", ImVec2(b3, 0))) {
         ResetLayout(*L);
         g.selLayer = -1;
         MarkDirty();
     }
-    ImGui::SetItemTooltip(L->preset >= 0 ? "Devuelve posición, tamaño y rotación a los de la plantilla.\nNo cambia entradas, recortes ni salida."
-                                         : "Reparte las capas en una rejilla, sin giro.\nNo cambia entradas, recortes ni salida.");
-    ImGui::SameLine();
-    ImGui::BeginDisabled(g.ui.layouts.size() <= 1);
-    if (ImGui::Button("Borrar", ImVec2(b3, 0))) {
-        g.ui.layouts.erase(g.ui.layouts.begin() + g.uiLayout);
-        SelectLayout(std::max(0, g.uiLayout - 1));
-        ImGui::EndDisabled();
-        return;
-    }
+    ImGui::SetItemTooltip(!L->saved.empty() ? "Vuelve a la última versión guardada."
+                                            : "Vuelve a la plantilla original, conservando entradas y recortes.");
     ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Más...", ImVec2(b3, 0))) ImGui::OpenPopup("masLayout");
+    if (ImGui::BeginPopup("masLayout")) {
+        if (ImGui::Selectable("Renombrar")) { g.renameIdx = g.uiLayout; }
+        if (ImGui::Selectable("Duplicar")) {
+            LayoutConfig c = *L;
+            c.name += " (copia)";
+            AddLayout(c);
+        }
+        if (ImGui::Selectable("Guardar como plantilla")) {
+            LayoutConfig t = *L;
+            t.saved.clear();
+            g.ui.templates.push_back(t);
+            MarkDirty();
+        }
+        ImGui::BeginDisabled(g.ui.layouts.size() <= 1);
+        if (ImGui::Selectable("Borrar layout")) {
+            g.ui.layouts.erase(g.ui.layouts.begin() + g.uiLayout);
+            SelectLayout(std::max(0, g.uiLayout - 1));
+            ImGui::EndDisabled();
+            ImGui::EndPopup();
+            return;
+        }
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+    }
+    if (!CanReset(*L)) Hint("Layout propio sin guardar: pulsa Guardar para tener un punto de restablecer.");
 
     // ---- capas (la primera de la lista es la de delante)
     ImGui::Spacing();
@@ -1299,7 +1364,9 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         ImGui::TextDisabled("(?)");
         ImGui::SetItemTooltip("Lanczos-3: máxima calidad sin halos.\nPíxel exacto: sin interpolar, ideal para x2 (1080 -> 2160).");
         if (ImGui::SliderFloat("Anti-ringing", &g.ui.output.antiRing, 0, 1, "%.2f")) MarkDirty();
+        ImGui::SetItemTooltip("Solo actúa al AMPLIAR una imagen (p. ej. 1080 en una salida 4K o un recorte con zoom).\nEvita halos en los bordes. Al reducir no hace nada.");
         if (ImGui::SliderFloat("Pre-enfoque", &g.ui.output.sharpen, 0, 2, "%.2f")) MarkDirty();
+        ImGui::SetItemTooltip("Enfoca la imagen de salida para compensar el reescalado de un monitor 4K que recibe 1080.\nLa vista previa lo muestra tal como sale.");
         int pr = g.ui.output.preroll;
         if (ImGui::SliderInt("Preroll", &pr, 1, 4)) {
             g.ui.output.preroll = pr;
@@ -1322,10 +1389,21 @@ static void TopBar() {
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
     if (ImGui::BeginTabBar("layouts", ImGuiTabBarFlags_FittingPolicyScroll | ImGuiTabBarFlags_NoTooltip)) {
         int force = g.forceTab;
+        int dragFrom = -1, dragTo = -1, ctxIdx = -1;
         for (int i = 0; i < (int)g.ui.layouts.size(); ++i) {
-            char lab[96];
-            snprintf(lab, sizeof(lab), "%d  %s###L%d", i + 1, g.ui.layouts[i].name.c_str(), i);
-            if (ImGui::BeginTabItem(lab, nullptr, force == i ? ImGuiTabItemFlags_SetSelected : 0)) {
+            LayoutConfig& L = g.ui.layouts[i];
+            char lab[112];
+            snprintf(lab, sizeof(lab), "%d  %s%s###L%d", i + 1, L.name.c_str(), Modified(L) ? "  •" : "", L.uid);
+            bool open = ImGui::BeginTabItem(lab, nullptr, force == i ? ImGuiTabItemFlags_SetSelected : 0);
+            // Doble clic: renombrar. Arrastrar: reordenar. Clic derecho: menú.
+            if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) g.renameIdx = i;
+            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 6.0f)) {
+                float mx = ImGui::GetMousePos().x;
+                if (mx < ImGui::GetItemRectMin().x && i > 0) { dragFrom = i; dragTo = i - 1; }
+                if (mx > ImGui::GetItemRectMax().x && i + 1 < (int)g.ui.layouts.size()) { dragFrom = i; dragTo = i + 1; }
+            }
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) ctxIdx = i;
+            if (open) {
                 if (force < 0 && i != g.uiLayout) {
                     g.uiLayout = i;
                     g.selLayer = -1;
@@ -1335,13 +1413,77 @@ static void TopBar() {
             }
         }
         g.forceTab = -1;
+        if (dragFrom >= 0) {
+            std::swap(g.ui.layouts[dragFrom], g.ui.layouts[dragTo]);
+            if (g.uiLayout == dragFrom) g.uiLayout = dragTo;
+            else if (g.uiLayout == dragTo) g.uiLayout = dragFrom;
+            MarkDirty();
+        }
         if (ImGui::TabItemButton("+", ImGuiTabItemFlags_Trailing | ImGuiTabItemFlags_NoTooltip)) ImGui::OpenPopup("nuevo");
         NewLayoutPopup();
+        if (ctxIdx >= 0) {
+            g.ctxLayout = ctxIdx;
+            ImGui::OpenPopup("ctxLayout");
+        }
+        if (ImGui::BeginPopup("ctxLayout")) {
+            int i = g.ctxLayout;
+            if (i >= 0 && i < (int)g.ui.layouts.size()) {
+                ImGui::TextDisabled("%s", g.ui.layouts[i].name.c_str());
+                if (ImGui::Selectable("Renombrar")) g.renameIdx = i;
+                if (ImGui::Selectable("Duplicar")) {
+                    LayoutConfig c = g.ui.layouts[i];
+                    c.name += " (copia)";
+                    AddLayout(c);
+                }
+                if (ImGui::Selectable("Guardar como plantilla")) {
+                    LayoutConfig t = g.ui.layouts[i];
+                    t.saved.clear();
+                    g.ui.templates.push_back(t);
+                    MarkDirty();
+                }
+                ImGui::BeginDisabled(g.ui.layouts.size() <= 1);
+                if (ImGui::Selectable("Borrar")) {
+                    g.ui.layouts.erase(g.ui.layouts.begin() + i);
+                    SelectLayout(std::clamp(g.uiLayout >= i ? g.uiLayout - 1 : g.uiLayout, 0, (int)g.ui.layouts.size() - 1));
+                }
+                ImGui::EndDisabled();
+            }
+            ImGui::EndPopup();
+        }
         ImGui::EndTabBar();
     }
     ImGui::EndChild();
     ImGui::SameLine();
     if (ToggleButton("Capas", g.showRight, ImVec2(rbw, 0))) g.showRight = !g.showRight;
+
+    // Renombrar layout
+    static bool focus = false;
+    if (g.renameIdx >= 0 && !ImGui::IsPopupOpen("Renombrar layout")) {
+        snprintf(g.renameBuf, sizeof(g.renameBuf), "%s", g.ui.layouts[g.renameIdx].name.c_str());
+        ImGui::OpenPopup("Renombrar layout");
+        focus = true;
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Renombrar layout", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (focus) { ImGui::SetKeyboardFocusHere(); focus = false; }
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 18);
+        bool enter = ImGui::InputText("##nuevoNombre", g.renameBuf, sizeof(g.renameBuf), ImGuiInputTextFlags_EnterReturnsTrue);
+        if (enter || ImGui::Button("Aceptar")) {
+            if (g.renameIdx >= 0 && g.renameIdx < (int)g.ui.layouts.size() && g.renameBuf[0]) {
+                g.ui.layouts[g.renameIdx].name = g.renameBuf;
+                SanitizeName(g.ui.layouts[g.renameIdx].name);
+                MarkDirty();
+            }
+            g.renameIdx = -1;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancelar") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            g.renameIdx = -1;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
 }
 
 static void StatusBar() {
@@ -1506,7 +1648,8 @@ static void RunRenderChecks(SelfTest& st) {
     }
     g.ui.output.scaler = 0;
 
-    LayoutConfig lc{"prueba recorte", {}, -1};
+    LayoutConfig lc;
+    lc.name = "prueba recorte";
     LayerConfig l;
     l.input = 1;
     l.cropMode = 2;
@@ -1527,6 +1670,36 @@ static void RunRenderChecks(SelfTest& st) {
     UyvyToRgb(buf.data(), RB, 400, 700, c);
     st.Check(c[1] > c[0] && c[1] > c[2], "reasignar la Entrada 1 cambia la imagen en el layout");
     g.ui.inputs[0].device = prev;
+
+    // Pre-enfoque: tiene que cambiar la señal de salida.
+    {
+        g.ui.output.sharpen = 0;
+        renderLayout(4);
+        std::vector<uint8_t> a = buf;
+        g.ui.output.sharpen = 1;
+        renderLayout(4);
+        double diff = 0;
+        for (size_t i = 0; i < buf.size(); ++i) diff += std::fabs((double)buf[i] - a[i]);
+        diff /= buf.size();
+        g.ui.output.sharpen = 0;
+        char what[96];
+        snprintf(what, sizeof(what), "pre-enfoque cambia la salida (diferencia media %.3f códigos)", diff);
+        st.Check(diff > 0.05, what);
+    }
+
+    // Guardar y restablecer un layout propio
+    {
+        LayoutConfig L = GridLayout(2, 1, false, {0, 1});
+        L.saved = L.layers;
+        L.layers[0].cell[0] = 0.3f;
+        L.layers[1].rotation = 180;
+        bool modBefore = Modified(L);
+        ResetLayout(L);
+        st.Check(modBefore && !Modified(L) && std::fabs(L.layers[0].cell[0]) < 1e-4f && L.layers[1].rotation == 0,
+                 "layout propio: modificar, restablecer y volver a lo guardado");
+        LayoutConfig E;  // propio nunca guardado: no se puede restablecer
+        st.Check(!CanReset(E), "layout vacío sin guardar no ofrece restablecer");
+    }
 
     float cell[4] = {1.4f, -0.3f, 0.5f, 0.5f};
     ClampCell(cell);
@@ -1573,6 +1746,7 @@ static const Scene kScenes[] = {
     {1600, 900, 0, 1, true, 3, true, true, -1, "c_recorte.ppm"},
     {1600, 900, 3, -1, false, -1, false, false, -1, "d_sin_paneles.ppm"},
     {1000, 640, 1, 2, false, -1, true, true, -1, "e_ventana_minima.ppm"},
+    {1280, 720, 0, -1, false, -1, true, true, -2, "f_renombrar.ppm"},
 };
 static const int kSceneCount = (int)(sizeof(kScenes) / sizeof(kScenes[0]));
 
@@ -1626,6 +1800,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
                 g.ui.inputs[s].name = std::string("Cam ") + (char)('A' + s);
             }
     }
+    for (auto& L : g.ui.layouts) L.uid = g.nextUid++;
     g.uiLayout = std::clamp(g.ui.startLayout, 0, (int)g.ui.layouts.size() - 1);
     g.forceTab = g.uiLayout;
 
@@ -1733,6 +1908,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             g.showRight = sc.right;
             g.editing.clear();
             if (sc.edit >= 0) g.editing.insert(sc.edit);
+            if (sc.edit == -2) g.renameIdx = sc.layout;  // diálogo de renombrar
             if (sc.crop) {  // la capa de delante del side by side, recortando su mitad izquierda
                 LayerConfig& l = g.ui.layouts[sc.layout].layers[sc.sel];
                 l.cropMode = 2;

@@ -19,7 +19,7 @@ void Compositor::InputTex::Release() {
 Compositor::~Compositor() {
     for (auto& t : inputs_) t.Release();
     ReleaseOutput();
-    SafeRelease(vs_); SafeRelease(psDecode_); SafeRelease(psLayer_); SafeRelease(psEncode_);
+    SafeRelease(vs_); SafeRelease(psDecode_); SafeRelease(psLayer_); SafeRelease(psEncode_); SafeRelease(psPreview_);
     SafeRelease(cbDecode_); SafeRelease(cbLayer_); SafeRelease(cbEncode_);
     SafeRelease(rsScissor_); SafeRelease(rsNoScissor_);
     SafeRelease(ctx_); SafeRelease(dev_);
@@ -59,12 +59,15 @@ bool Compositor::Init(std::string& err) {
                                nullptr, &ctx_);
     if (FAILED(hr)) { err = "no se pudo crear el dispositivo Direct3D 11"; return false; }
 
-    ID3DBlob *bvs = nullptr, *bd = nullptr, *bl = nullptr, *be = nullptr;
+    ID3DBlob *bvs = nullptr, *bd = nullptr, *bl = nullptr, *be = nullptr, *bp = nullptr;
     if (!Compile("VSMain", "vs_5_0", &bvs, err) || !Compile("PSDecode", "ps_5_0", &bd, err) ||
-        !Compile("PSLayer", "ps_5_0", &bl, err) || !Compile("PSEncode", "ps_5_0", &be, err)) {
-        SafeRelease(bvs); SafeRelease(bd); SafeRelease(bl); SafeRelease(be);
+        !Compile("PSLayer", "ps_5_0", &bl, err) || !Compile("PSEncode", "ps_5_0", &be, err) ||
+        !Compile("PSPreview", "ps_5_0", &bp, err)) {
+        SafeRelease(bvs); SafeRelease(bd); SafeRelease(bl); SafeRelease(be); SafeRelease(bp);
         return false;
     }
+    dev_->CreatePixelShader(bp->GetBufferPointer(), bp->GetBufferSize(), nullptr, &psPreview_);
+    SafeRelease(bp);
     dev_->CreateVertexShader(bvs->GetBufferPointer(), bvs->GetBufferSize(), nullptr, &vs_);
     dev_->CreatePixelShader(bd->GetBufferPointer(), bd->GetBufferSize(), nullptr, &psDecode_);
     dev_->CreatePixelShader(bl->GetBufferPointer(), bl->GetBufferSize(), nullptr, &psLayer_);
@@ -83,7 +86,7 @@ bool Compositor::Init(std::string& err) {
     rd.ScissorEnable = TRUE;
     dev_->CreateRasterizerState(&rd, &rsScissor_);
 
-    if (!vs_ || !psDecode_ || !psLayer_ || !psEncode_ || !cbDecode_ || !cbLayer_ || !cbEncode_ ||
+    if (!vs_ || !psDecode_ || !psLayer_ || !psEncode_ || !psPreview_ || !cbDecode_ || !cbLayer_ || !cbEncode_ ||
         !rsScissor_ || !rsNoScissor_) {
         err = "fallo creando recursos de GPU";
         return false;
@@ -113,6 +116,7 @@ static ID3D11Texture2D* MakeTex(ID3D11Device* dev, int w, int h, DXGI_FORMAT fmt
 void Compositor::ReleaseOutput() {
     SafeRelease(comp_); SafeRelease(compRTV_); SafeRelease(compSRV_);
     SafeRelease(enc_); SafeRelease(encRTV_); SafeRelease(staging_);
+    SafeRelease(preview_); SafeRelease(previewRTV_); SafeRelease(previewSRV_);
     outW_ = outH_ = 0;
 }
 
@@ -125,7 +129,11 @@ bool Compositor::SetOutputSize(int w, int h, std::string& err) {
                    D3D11_BIND_RENDER_TARGET, 0);
     staging_ = MakeTex(dev_, w / 2, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_STAGING, 0,
                        D3D11_CPU_ACCESS_READ);
-    if (!comp_ || !enc_ || !staging_) { err = "no se pudieron crear las texturas de salida"; return false; }
+    preview_ = MakeTex(dev_, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT,
+                       D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
+    if (!comp_ || !enc_ || !staging_ || !preview_) { err = "no se pudieron crear las texturas de salida"; return false; }
+    dev_->CreateRenderTargetView(preview_, nullptr, &previewRTV_);
+    dev_->CreateShaderResourceView(preview_, nullptr, &previewSRV_);
     dev_->CreateRenderTargetView(comp_, nullptr, &compRTV_);
     dev_->CreateShaderResourceView(comp_, nullptr, &compSRV_);
     dev_->CreateRenderTargetView(enc_, nullptr, &encRTV_);
@@ -248,11 +256,19 @@ bool Compositor::Render(const std::vector<LayerDraw>& layers, const RenderOption
     ctx_->PSSetShaderResources(0, 1, &compSRV_);
     ctx_->Draw(3, 0);
     ctx_->PSSetShaderResources(0, 1, &nullSRV);
+
+    // 3) vista previa para la interfaz (mismo pre-enfoque que la salida)
+    ctx_->OMSetRenderTargets(1, &previewRTV_, nullptr);
+    SetViewport(ctx_, outW_, outH_);
+    ctx_->PSSetShader(psPreview_, nullptr, 0);
+    ctx_->PSSetShaderResources(0, 1, &compSRV_);
+    ctx_->Draw(3, 0);
+    ctx_->PSSetShaderResources(0, 1, &nullSRV);
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
 
     if (!dst) return true;
 
-    // 3) lectura a memoria de la tarjeta
+    // 4) lectura a memoria de la tarjeta
     ctx_->CopyResource(staging_, enc_);
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(ctx_->Map(staging_, 0, D3D11_MAP_READ, 0, &m))) return false;

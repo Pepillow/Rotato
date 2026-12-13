@@ -174,4 +174,9 @@ float4 PSEncode(float4 pos : SV_Position) : SV_Target {
     float V  = clamp(128.0 + 224.0 * cr, 1.0, 254.0) / 255.0;
     return float4(U, Y0, V, Y1);
 }
+
+// Vista previa para la interfaz: exactamente lo que sale (con el pre-enfoque), en RGB.
+float4 PSPreview(float4 pos : SV_Position) : SV_Target {
+    return float4(saturate(Sharpened(int2(pos.xy))), 1);
+}
 )HLSL";

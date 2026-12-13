@@ -29,6 +29,8 @@ struct LayoutConfig {
     std::string name;
     std::vector<LayerConfig> layers;
     int preset = -1;               // plantilla de origen (para "Restablecer"), -1 = propio
+    std::vector<LayerConfig> saved;// versión guardada: punto de "Restablecer" (vacío = no guardado)
+    int uid = 0;                   // identificador interno (no se guarda), para la interfaz
 };
 
 static const int kMaxInputs = 8;   // entradas globales: Entrada 1..8
@@ -46,6 +48,7 @@ struct AppConfig {
     OutputConfig output;
     std::map<int, InputConfig> inputs;
     std::vector<LayoutConfig> layouts;
+    std::vector<LayoutConfig> templates;  // plantillas del usuario
     int startLayout = 0;
     bool autoPreview = true;       // capturar los conectores libres para ver su imagen
     std::vector<int> released;     // conectores que el usuario ha liberado
@@ -60,6 +63,8 @@ void GridGeometry(std::vector<LayerConfig>& layers);
 // Mantiene la celda dentro de la salida y con un tamaño mínimo.
 void ClampCell(float* c);
 int NextLayerId(const LayoutConfig& L);
+// Iguales en lo que se ve (entrada, celda, giro, encaje, recorte)
+bool SameLayers(const std::vector<LayerConfig>& a, const std::vector<LayerConfig>& b);
 // Rejilla de cols x rows. 'vertical' = monitor girado 90° a la izquierda: la rejilla se
 // reparte sobre la pantalla en vertical y cada capa va girada 90°.
 LayoutConfig GridLayout(int cols, int rows, bool vertical, const std::vector<int>& inputs);

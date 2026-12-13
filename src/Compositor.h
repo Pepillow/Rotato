@@ -37,7 +37,7 @@ public:
 
     ID3D11Device* Device() const { return dev_; }
     ID3D11DeviceContext* Context() const { return ctx_; }
-    ID3D11ShaderResourceView* OutputSRV() const { return compSRV_; }
+    ID3D11ShaderResourceView* OutputSRV() const { return previewSRV_; }  // con pre-enfoque, como sale
     ID3D11ShaderResourceView* InputSRV(int slot) const { return HasInput(slot) ? inputs_[slot].rgbSRV : nullptr; }
     int OutputWidth() const { return outW_; }
     int OutputHeight() const { return outH_; }
@@ -63,6 +63,7 @@ private:
     ID3D11PixelShader* psDecode_ = nullptr;
     ID3D11PixelShader* psLayer_ = nullptr;
     ID3D11PixelShader* psEncode_ = nullptr;
+    ID3D11PixelShader* psPreview_ = nullptr;
     ID3D11Buffer* cbDecode_ = nullptr;
     ID3D11Buffer* cbLayer_ = nullptr;
     ID3D11Buffer* cbEncode_ = nullptr;
@@ -78,4 +79,7 @@ private:
     ID3D11Texture2D* enc_ = nullptr;                // RGBA8 (UYVY) outW/2 x outH
     ID3D11RenderTargetView* encRTV_ = nullptr;
     ID3D11Texture2D* staging_ = nullptr;
+    ID3D11Texture2D* preview_ = nullptr;             // RGBA8 para la interfaz
+    ID3D11RenderTargetView* previewRTV_ = nullptr;
+    ID3D11ShaderResourceView* previewSRV_ = nullptr;
 };
