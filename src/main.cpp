@@ -473,7 +473,7 @@ static ImU32 LayerColor(const LayerConfig& l) { return kLayerCol[(l.id + 7) % 8]
 static ImU32 Alpha(ImU32 c, int a) { return (c & 0x00FFFFFF) | ((ImU32)a << 24); }
 
 // Tamaño general de la interfaz (texto y controles, proporcional). 1,0 = 16 px a 100 %.
-static const float kUiScale = 1.275f;
+static const float kUiScale = 1.225f;
 
 static void ApplyStyle(float dpi) {
     ImGuiStyle& s = ImGui::GetStyle();
