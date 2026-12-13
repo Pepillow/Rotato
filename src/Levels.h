@@ -81,8 +81,8 @@ inline YuvHist HistUYVY(const uint8_t* p, int w, int h, int rb, int stepY = 16) 
 // ¿Hay algo apilado justo en el borde legal? Densidad por código en el borde frente a la de al lado.
 inline bool PileAt(const LevelHist& H, int a, int b, int na, int nb, double factor = 6.0, double minFrac = 0.003) {
     const double t = (double)H.total;
-    const double pile = H.Count(a, b), near = H.Count(na, nb) / double(nb - na + 1);
-    return pile / t >= minFrac && pile / double(b - a + 1) >= factor * near + 1;
+    const double pile = H.Count(a, b), side = H.Count(na, nb) / double(nb - na + 1);
+    return pile / t >= minFrac && pile / double(b - a + 1) >= factor * side + 1;
 }
 
 // +1 si parece Full, -1 si parece Vídeo, 0 si no se puede saber.
