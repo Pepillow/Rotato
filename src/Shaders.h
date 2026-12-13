@@ -252,6 +252,89 @@ float4 PSLayer(float4 pos : SV_Position) : SV_Target {
     return float4(c, 1);
 }
 
+// ---------------------------------------------------------------- escalado en dos pasadas
+// El mismo filtro que PSLayer (Lanczos con nitidez integrada, separable), pero en dos pasadas:
+// primero a lo largo del eje s de la fuente (filas del recorte -> textura intermedia con el ancho
+// de destino) y después a lo largo de t, ya en la salida. Mismo resultado con O(2n) lecturas por
+// píxel en vez de O(n^2). El anti-ringing se aplica en cada eje con sus dos vecinos.
+Texture2D<float4> gScaleSrc : register(t0);
+cbuffer ScaleCB : register(b0) {
+    float4 gSDest;    // x y w h en píxeles de salida
+    float4 gSCrop;    // recorte normalizado
+    float2 gSSize;    // tamaño de la fuente
+    float2 gSK;       // ensanchamiento del núcleo en s y t
+    int    gSRot;
+    int    gSScaler;  // 0 = Lanczos-3, 2 = Lanczos-4
+    float  gSAnti;
+    float  gSSharp;
+    int2   gSLim0;    // píxeles del recorte en la fuente
+    int2   gSLim1;
+    float2 gSDestST;  // tamaño de destino a lo largo de s y t
+    int    gSRows;    // filas de la textura intermedia
+    int    gSPad;
+};
+
+float2 DestToST(float2 pos) {
+    float2 uv = (pos - gSDest.xy) / gSDest.zw;
+    if (gSRot == 90)  return float2(uv.y, 1.0 - uv.x);
+    if (gSRot == 180) return 1.0 - uv;
+    if (gSRot == 270) return float2(1.0 - uv.y, uv.x);
+    return uv;
+}
+
+float4 PSScaleH(float4 pos : SV_Position) : SV_Target {
+    const int i = int(pos.x), y = gSLim0.y + int(pos.y);
+    const float sp = (gSCrop.x + (i + 0.5) / gSDestST.x * gSCrop.z) * gSSize.x;
+    const float A = gSScaler == 2 ? 4.0 : 3.0;
+    const float rad = (A + (gSSharp > 0.0 ? 2.0 : 0.0)) * gSK.x;
+    const int lo = int(floor(sp - rad));
+    const int hi = min(int(ceil(sp + rad)), lo + 127);
+    float3 acc = 0;
+    float ws = 0;
+    [loop] for (int x = lo; x <= hi; ++x) {
+        float w = Kernel((x + 0.5 - sp) / gSK.x, A, gSSharp);
+        if (w == 0.0) continue;
+        acc += w * gScaleSrc.Load(int3(clamp(x, gSLim0.x, gSLim1.x), y, 0)).rgb;
+        ws += w;
+    }
+    float3 c = acc / max(ws, 1e-5);
+    if (gSAnti > 0.0 && gSK.x <= 1.0) {
+        int b = int(floor(sp - 0.5));
+        float3 n0 = gScaleSrc.Load(int3(clamp(b, gSLim0.x, gSLim1.x), y, 0)).rgb;
+        float3 n1 = gScaleSrc.Load(int3(clamp(b + 1, gSLim0.x, gSLim1.x), y, 0)).rgb;
+        float3 mn = min(n0, n1), mx = max(n0, n1), e = 0.5 * gSSharp * (mx - mn);
+        c = lerp(c, clamp(c, mn - e, mx + e), gSAnti);
+    }
+    return float4(c, 1);
+}
+
+float4 PSScaleV(float4 pos : SV_Position) : SV_Target {
+    const float2 st = DestToST(pos.xy);
+    const int col = clamp(int(st.x * gSDestST.x), 0, int(gSDestST.x) - 1);
+    const float sp = (gSCrop.y + st.y * gSCrop.w) * gSSize.y;
+    const float A = gSScaler == 2 ? 4.0 : 3.0;
+    const float rad = (A + (gSSharp > 0.0 ? 2.0 : 0.0)) * gSK.y;
+    const int lo = int(floor(sp - rad));
+    const int hi = min(int(ceil(sp + rad)), lo + 127);
+    float3 acc = 0;
+    float ws = 0;
+    [loop] for (int y = lo; y <= hi; ++y) {
+        float w = Kernel((y + 0.5 - sp) / gSK.y, A, gSSharp);
+        if (w == 0.0) continue;
+        acc += w * gScaleSrc.Load(int3(col, clamp(y, gSLim0.y, gSLim1.y) - gSLim0.y, 0)).rgb;
+        ws += w;
+    }
+    float3 c = acc / max(ws, 1e-5);
+    if (gSAnti > 0.0 && gSK.y <= 1.0) {
+        int b = int(floor(sp - 0.5));
+        float3 n0 = gScaleSrc.Load(int3(col, clamp(b, gSLim0.y, gSLim1.y) - gSLim0.y, 0)).rgb;
+        float3 n1 = gScaleSrc.Load(int3(col, clamp(b + 1, gSLim0.y, gSLim1.y) - gSLim0.y, 0)).rgb;
+        float3 mn = min(n0, n1), mx = max(n0, n1), e = 0.5 * gSSharp * (mx - mn);
+        c = lerp(c, clamp(c, mn - e, mx + e), gSAnti);
+    }
+    return float4(c, 1);
+}
+
 // ---------------------------------------------------------------- codificar
 // Composición RGB -> UYVY 8 bits Rec.709 rango legal (gSharpen: realce global, hoy sin uso: 0).
 Texture2D<float4> gComp : register(t0);

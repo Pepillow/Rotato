@@ -111,6 +111,15 @@ private:
     int nextLut_ = 0;
     std::map<std::pair<int, int>, Graded> graded_;  // (entrada, LUT) -> imagen con el LUT
     ID3D11PixelShader* psLut_ = nullptr;
+    // Escalado en dos pasadas: textura intermedia (ancho de destino x filas del recorte), se reutiliza.
+    ID3D11PixelShader* psScaleH_ = nullptr;
+    ID3D11PixelShader* psScaleV_ = nullptr;
+    ID3D11Buffer* cbScale_ = nullptr;
+    ID3D11Texture2D* mid_ = nullptr;
+    ID3D11RenderTargetView* midRTV_ = nullptr;
+    ID3D11ShaderResourceView* midSRV_ = nullptr;
+    int midW_ = 0, midH_ = 0;
+    bool EnsureMid(int w, int h);
     ID3D11Buffer* cbLut_ = nullptr;
     ID3D11ShaderResourceView* GradedInput(int slot, int lut);
 

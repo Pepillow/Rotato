@@ -4,6 +4,7 @@
 
 #include <d3dcompiler.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
@@ -12,6 +13,12 @@ struct DecodeCB { int32_t size[2]; int32_t interlaced; int32_t words; int32_t fu
 struct LayerCB { float dest[4]; float crop[4]; float size[2]; float kscale[2]; int32_t rotation; int32_t scaler; float antiRing; float sharpen; };
 struct EncodeCB { int32_t size[2]; float sharpen; float pad; };
 struct LutCB { float dmin[3]; int32_t size; float dmax[3]; float pad; };
+struct ScaleCB {
+    float dest[4]; float crop[4]; float size[2]; float k[2];
+    int32_t rot; int32_t scaler; float anti; float sharp;
+    int32_t lim0[2]; int32_t lim1[2];
+    float destST[2]; int32_t rows; int32_t pad;
+};
 
 void Compositor::InputTex::Release() {
     SafeRelease(upload); SafeRelease(uploadSRV);
@@ -29,6 +36,8 @@ Compositor::~Compositor() {
     for (auto& [k, gr] : graded_) gr.Release();
     for (auto& [k, l] : luts_) { SafeRelease(l.tex); SafeRelease(l.srv); }
     SafeRelease(psLut_); SafeRelease(cbLut_);
+    SafeRelease(psScaleH_); SafeRelease(psScaleV_); SafeRelease(cbScale_);
+    SafeRelease(mid_); SafeRelease(midRTV_); SafeRelease(midSRV_);
     ReleaseOutput();
     SafeRelease(vs_); SafeRelease(psDecode_); SafeRelease(psLayer_); SafeRelease(psEncode_); SafeRelease(psPreview_); SafeRelease(psDecodeV210_); SafeRelease(psDecodeR210_); SafeRelease(psEncodeV210_);
     SafeRelease(cbDecode_); SafeRelease(cbLayer_); SafeRelease(cbEncode_);
@@ -105,6 +114,12 @@ bool Compositor::Init(std::string& err) {
         if (!Compile("PSLut", "ps_5_0", &bl3, err)) return false;
         dev_->CreatePixelShader(bl3->GetBufferPointer(), bl3->GetBufferSize(), nullptr, &psLut_);
         SafeRelease(bl3);
+        ID3DBlob *bh = nullptr, *bv = nullptr;
+        if (!Compile("PSScaleH", "ps_5_0", &bh, err) || !Compile("PSScaleV", "ps_5_0", &bv, err)) return false;
+        dev_->CreatePixelShader(bh->GetBufferPointer(), bh->GetBufferSize(), nullptr, &psScaleH_);
+        dev_->CreatePixelShader(bv->GetBufferPointer(), bv->GetBufferSize(), nullptr, &psScaleV_);
+        SafeRelease(bh); SafeRelease(bv);
+        cbScale_ = MakeCB(dev_, sizeof(ScaleCB));
     }
 
     D3D11_RASTERIZER_DESC rd = {};
@@ -116,7 +131,7 @@ bool Compositor::Init(std::string& err) {
     dev_->CreateRasterizerState(&rd, &rsScissor_);
 
     if (!vs_ || !psDecode_ || !psLayer_ || !psEncode_ || !psPreview_ || !psDecodeV210_ || !psEncodeV210_ || !psDecodeR210_ || !cbDecode_ || !cbLayer_ || !cbEncode_ ||
-        !rsScissor_ || !rsNoScissor_ || !psLut_ || !cbLut_) {
+        !rsScissor_ || !rsNoScissor_ || !psLut_ || !cbLut_ || !psScaleH_ || !psScaleV_ || !cbScale_) {
         err = "fallo creando recursos de GPU";
         return false;
     }
@@ -242,6 +257,19 @@ bool Compositor::UploadInput(int slot, const uint8_t* data, int w, int h, int ro
     return true;
 }
 
+bool Compositor::EnsureMid(int w, int h) {
+    if (mid_ && w <= midW_ && h <= midH_) return true;
+    SafeRelease(mid_); SafeRelease(midRTV_); SafeRelease(midSRV_);
+    midW_ = std::max(w, midW_);
+    midH_ = std::max(h, midH_);
+    mid_ = MakeTex(dev_, midW_, midH_, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
+                   D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
+    if (!mid_) { midW_ = midH_ = 0; return false; }
+    dev_->CreateRenderTargetView(mid_, nullptr, &midRTV_);
+    dev_->CreateShaderResourceView(mid_, nullptr, &midSRV_);
+    return true;
+}
+
 int Compositor::CreateLut(const Lut3D& lut, std::string& err) {
     const int n = lut.size;
     if (n < 2 || lut.rgb.size() != (size_t)n * n * n * 3) { err = "LUT vacío"; return -1; }
@@ -340,6 +368,56 @@ bool Compositor::Render(const std::vector<LayerDraw>& layers, const RenderOption
     for (const LayerDraw& l : layers) {
         if (!HasInput(l.slot)) continue;
         const InputTex& t = inputs_[l.slot];
+        ID3D11ShaderResourceView* src = t.rgbSRV;
+        if (l.lut >= 0) {
+            auto gs = gradedSrv.find({l.slot, l.lut});
+            if (gs != gradedSrv.end() && gs->second) src = gs->second;
+        }
+        D3D11_RECT r = {(LONG)l.dest[0], (LONG)l.dest[1], (LONG)(l.dest[0] + l.dest[2]),
+                        (LONG)(l.dest[1] + l.dest[3])};
+        const bool swap = l.rotation == 90 || l.rotation == 270;
+        const int destS = (int)(swap ? l.dest[3] : l.dest[2]), destT = (int)(swap ? l.dest[2] : l.dest[3]);
+        const int lim0x = (int)std::floor(l.crop[0] * t.w), lim0y = (int)std::floor(l.crop[1] * t.h);
+        const int lim1x = (int)std::ceil((l.crop[0] + l.crop[2]) * t.w) - 1, lim1y = (int)std::ceil((l.crop[1] + l.crop[3]) * t.h) - 1;
+        const int rows = lim1y - lim0y + 1;
+
+        if (l.scaler != 1 && destS > 0 && destT > 0 && rows > 0 && EnsureMid(destS, rows)) {
+            // Lanczos en dos pasadas: s (fuente -> intermedia) y t (intermedia -> salida)
+            ScaleCB sc = {};
+            memcpy(sc.dest, l.dest, sizeof(sc.dest));
+            memcpy(sc.crop, l.crop, sizeof(sc.crop));
+            sc.size[0] = (float)t.w; sc.size[1] = (float)t.h;
+            sc.k[0] = l.kscale[0]; sc.k[1] = l.kscale[1];
+            sc.rot = l.rotation;
+            sc.scaler = l.scaler;
+            sc.anti = l.antiRing;
+            sc.sharp = l.sharpen;
+            sc.lim0[0] = lim0x; sc.lim0[1] = lim0y; sc.lim1[0] = lim1x; sc.lim1[1] = lim1y;
+            sc.destST[0] = (float)destS; sc.destST[1] = (float)destT;
+            sc.rows = rows;
+            UpdateCB(cbScale_, sc);
+            ctx_->PSSetConstantBuffers(0, 1, &cbScale_);
+
+            ctx_->RSSetState(rsNoScissor_);
+            ctx_->OMSetRenderTargets(1, &midRTV_, nullptr);
+            SetViewport(ctx_, destS, rows);
+            ctx_->PSSetShader(psScaleH_, nullptr, 0);
+            ctx_->PSSetShaderResources(0, 1, &src);
+            ctx_->Draw(3, 0);
+            ctx_->PSSetShaderResources(0, 1, &nullSRV);
+
+            ctx_->OMSetRenderTargets(1, &compRTV_, nullptr);
+            SetViewport(ctx_, outW_, outH_);
+            ctx_->RSSetState(rsScissor_);
+            ctx_->RSSetScissorRects(1, &r);
+            ctx_->PSSetShader(psScaleV_, nullptr, 0);
+            ctx_->PSSetShaderResources(0, 1, &midSRV_);
+            ctx_->Draw(3, 0);
+            ctx_->PSSetShaderResources(0, 1, &nullSRV);
+            continue;
+        }
+
+        // Píxel exacto (o caso límite): una pasada, sin interpolar.
         LayerCB cb = {};
         memcpy(cb.dest, l.dest, sizeof(cb.dest));
         memcpy(cb.crop, l.crop, sizeof(cb.crop));
@@ -350,14 +428,12 @@ bool Compositor::Render(const std::vector<LayerDraw>& layers, const RenderOption
         cb.antiRing = l.antiRing;
         cb.sharpen = l.scaler == 1 ? 0.0f : l.sharpen;
         UpdateCB(cbLayer_, cb);
-        D3D11_RECT r = {(LONG)l.dest[0], (LONG)l.dest[1], (LONG)(l.dest[0] + l.dest[2]),
-                        (LONG)(l.dest[1] + l.dest[3])};
+        ctx_->OMSetRenderTargets(1, &compRTV_, nullptr);
+        SetViewport(ctx_, outW_, outH_);
+        ctx_->RSSetState(rsScissor_);
         ctx_->RSSetScissorRects(1, &r);
-        ID3D11ShaderResourceView* src = t.rgbSRV;
-        if (l.lut >= 0) {
-            auto gs = gradedSrv.find({l.slot, l.lut});
-            if (gs != gradedSrv.end() && gs->second) src = gs->second;
-        }
+        ctx_->PSSetShader(psLayer_, nullptr, 0);
+        ctx_->PSSetConstantBuffers(0, 1, &cbLayer_);
         ctx_->PSSetShaderResources(0, 1, &src);
         ctx_->Draw(3, 0);
     }
