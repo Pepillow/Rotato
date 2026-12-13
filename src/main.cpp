@@ -2615,16 +2615,24 @@ static void RunRenderChecks(SelfTest& st) {
         std::vector<uint8_t> plain = buf;
         for (auto& l : g.ui.layouts.back().layers) l.lut = idId;
         renderLayout((int)g.ui.layouts.size() - 1);
-        double dId = 0;
-        for (size_t i = 0; i < buf.size(); ++i) dId = std::max(dId, std::fabs((double)buf[i] - plain[i]));
+        // Con identidad solo cambian (unos códigos) los colores que la conversión YUV->RGB deja algo
+        // fuera de 0-1: el LUT, como cualquier LUT, los recorta a su dominio.
+        double dId = 0, dIdMean = 0;
+        for (size_t i = 0; i < buf.size(); ++i) {
+            const double d = std::fabs((double)buf[i] - plain[i]);
+            dId = std::max(dId, d);
+            dIdMean += d;
+        }
+        dIdMean /= buf.size();
         for (auto& l : g.ui.layouts.back().layers) l.lut = idInv;
         renderLayout((int)g.ui.layouts.size() - 1);
         double dInv = 0;
         for (size_t i = 0; i < buf.size(); i += 2) dInv += std::fabs((double)buf[i + 1] - plain[i + 1]);
         dInv /= buf.size() / 2;
         g.ui.layouts.pop_back();
-        snprintf(what, sizeof(what), "LUT en el layout: identidad no cambia nada (máx. %.0f códigos); invertir sí (media %.0f)", dId, dInv);
-        st.Check(dId <= 2 && dInv > 30, what);
+        snprintf(what, sizeof(what), "LUT en el layout: identidad no cambia la imagen (media %.3f, máx. %.0f códigos); invertir sí (media %.0f)",
+                 dIdMean, dId, dInv);
+        st.Check(dIdMean < 0.1 && dId <= 4 && dInv > 30, what);
 
         // Quitar un LUT de la biblioteca deja sin LUT a las capas que lo usaban.
         g.ui.layouts[0].layers[0].lut = idRed;
