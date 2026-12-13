@@ -849,7 +849,13 @@ static void OutputSection() {
     // Calidad: afecta a toda la salida, no a una capa
     ImGui::Spacing();
     if (g.openQuality >= 0) { ImGui::SetNextItemOpen(g.openQuality == 1); g.openQuality = -1; }
-    if (ImGui::CollapsingHeader("Calidad de la salida")) {
+    // El encabezado plegable de ImGui sobresale media sangría a cada lado: se recorta al ancho
+    // de los demás controles para que todo quede alineado.
+    const ImVec2 hdrMin = ImGui::GetCursorScreenPos();
+    ImGui::PushClipRect(hdrMin, ImVec2(hdrMin.x + ImGui::GetContentRegionAvail().x, hdrMin.y + ImGui::GetFrameHeight() + 2), true);
+    const bool qualityOpen = ImGui::CollapsingHeader("Calidad de la salida");
+    ImGui::PopClipRect();
+    if (qualityOpen) {
         ImGui::PushItemWidth(-1);
         Field("Escalado");
         const char* names[] = {"Lanczos-3 (6 taps)", "Lanczos-4 (8 taps, más nítido)", "Píxel exacto"};
@@ -900,6 +906,15 @@ static void OutputSection() {
         if (!g.ajaVer.empty()) drivers += (drivers.empty() ? "" : "  ·  ") + std::string("AJA ") + g.ajaVer;
         Hint(drivers.c_str());
     }
+}
+
+// Paneles laterales: el hueco de la barra de desplazamiento está siempre reservado, así el
+// contenido no cambia de ancho al desplegar o plegar entradas; la barra solo se ve si hace falta.
+static void PushPanelScrollbar(bool scrolls) {
+    const float a = scrolls ? 1.0f : 0.0f;
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(1, 1, 1, .14f * a));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(1, 1, 1, .24f * a));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(1, 1, 1, .32f * a));
 }
 
 static void LeftPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
@@ -2199,6 +2214,7 @@ static const Scene kScenes[] = {
     {1600, 900, 3, -1, false, -1, false, false, -1, "d_sin_paneles.ppm"},
     {1000, 640, 1, 2, false, -1, true, true, -1, "e_ventana_minima.ppm"},
     {1280, 720, 3, 0, false, 3, true, true, -3, "f_calidad_salida.ppm"},
+    {1280, 720, 0, 1, false, -1, true, true, -4, "h_tres_entradas_abiertas.ppm"},
     {1280, 720, 0, -1, false, -1, true, true, -2, "g_renombrar.ppm"},
 };
 static const int kSceneCount = (int)(sizeof(kScenes) / sizeof(kScenes[0]));
@@ -2376,6 +2392,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             g.showRight = sc.right;
             g.editing.clear();
             if (sc.edit >= 0) g.editing.insert(sc.edit);
+            if (sc.edit == -4)  // todas las entradas desplegadas: el panel tiene que desplazarse
+                for (auto& [s, ic] : g.ui.inputs) g.editing.insert(s);
             if (sc.edit == -2) g.renameIdx = sc.layout;  // diálogo de renombrar
             g.openQuality = sc.edit == -3 ? 1 : 0;       // apartado de calidad de salida
             if (sc.crop) {  // la capa de delante del side by side, recortando su mitad izquierda
@@ -2434,8 +2452,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         float rightW = std::clamp(fullW * 0.25f, 300 * g.dpi, 400 * g.dpi);
         float bodyH = ImGui::GetContentRegionAvail().y - ImGui::GetTextLineHeightWithSpacing() - style.ItemSpacing.y;
         if (g.showLeft) {
-            ImGui::BeginChild("izq", ImVec2(leftW, bodyH), ImGuiChildFlags_AlwaysUseWindowPadding);
+            static bool leftScrolls = false;
+            PushPanelScrollbar(leftScrolls);
+            ImGui::BeginChild("izq", ImVec2(leftW, bodyH), ImGuiChildFlags_AlwaysUseWindowPadding,
+                              ImGuiWindowFlags_AlwaysVerticalScrollbar);
+            ImGui::PopStyleColor(3);
             LeftPanel(refs);
+            leftScrolls = ImGui::GetScrollMaxY() > 0.5f;
             ImGui::EndChild();
             ImGui::SameLine();
         }
@@ -2447,8 +2470,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         ImGui::PopStyleColor();
         if (g.showRight) {
             ImGui::SameLine();
-            ImGui::BeginChild("dcha", ImVec2(0, bodyH), ImGuiChildFlags_AlwaysUseWindowPadding);
+            static bool rightScrolls = false;
+            PushPanelScrollbar(rightScrolls);
+            ImGui::BeginChild("dcha", ImVec2(0, bodyH), ImGuiChildFlags_AlwaysUseWindowPadding,
+                              ImGuiWindowFlags_AlwaysVerticalScrollbar);
+            ImGui::PopStyleColor(3);
             RightPanel(refs);
+            rightScrolls = ImGui::GetScrollMaxY() > 0.5f;
             ImGui::EndChild();
         }
         StatusBar();
