@@ -3,6 +3,8 @@
 // creación del iterador).
 #pragma once
 #include <windows.h>
+#include <objbase.h>  // "interface", COM (por si WIN32_LEAN_AND_MEAN está definido, p. ej. por el SDK de AJA)
+#include <oleauto.h>
 #include "DeckLinkAPI_h.h"
 #include "VideoIO.h"
 #include "LevelTracker.h"

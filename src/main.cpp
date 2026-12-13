@@ -9,6 +9,7 @@
 //    de todos los layouts hacen referencia a entradas, no a conectores.
 //  - Salida: un conector libre.
 #include <windows.h>
+#include <objbase.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
 

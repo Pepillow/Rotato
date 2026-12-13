@@ -97,7 +97,7 @@ inline YuvHist HistUYVY(const uint8_t* p, int w, int h, int rb, int stepY = 16) 
 // ¿Hay algo apilado justo en el borde legal? Densidad por código en el borde frente a la de al lado.
 inline bool PileAt(const LevelHist& H, int a, int b, int na, int nb, double factor = 6.0, double minFrac = 0.003) {
     const double t = (double)H.total;
-    const double pile = H.Count(a, b), side = H.Count(na, nb) / double(nb - na + 1);
+    const double pile = (double)H.Count(a, b), side = (double)H.Count(na, nb) / double(nb - na + 1);
     return pile / t >= minFrac && pile / double(b - a + 1) >= factor * side + 1;
 }
 
@@ -110,8 +110,8 @@ inline bool PileAt(const LevelHist& H, int a, int b, int na, int nb, double fact
 inline int ClassifyRgb(const LevelHist& H) {
     if (!H.total) return 0;
     const double t = (double)H.total;
-    const double outside = H.Count(0, 47) + H.Count(957, 1023);
-    const double fullClip = H.Count(0, 7) + H.Count(1016, 1023);
+    const double outside = (double)(H.Count(0, 47) + H.Count(957, 1023));
+    const double fullClip = (double)(H.Count(0, 7) + H.Count(1016, 1023));
     if (outside / t >= 0.02 || (outside / t >= 0.002 && fullClip / t >= 0.001)) return +1;
     if (H.Count(945, 1023) / t > 0.0005 || H.Count(0, 59) / t > 0.0005) return 0;  // no es legal limpio
     return PileAt(H, 937, 940, 880, 930) || PileAt(H, 64, 67, 70, 120) ? -1 : 0;
