@@ -14,17 +14,17 @@ Ejecuta `rotato.exe --demo` (desde una ventana de comandos, o creando un acceso 
 
 ## Uso
 
-- **Barra superior:** los layouts son pestañas (teclas 1-9). Con **+** creas uno nuevo desde una plantilla, desde una rejilla de columnas × filas (horizontal, o vertical para un monitor girado) o vacío. Los botones **Entradas** y **Capas** muestran u ocultan los paneles laterales.
+- **Barra superior:** los layouts son pestañas (teclas 1-9). Doble clic para renombrar, clic derecho para renombrar, duplicar, guardar como plantilla o borrar, y arrastrar para cambiar el orden (y con él la tecla). Con **+** creas uno nuevo desde una plantilla, desde una rejilla de columnas × filas (horizontal, o vertical para un monitor girado) o vacío. Los botones **Entradas** y **Capas** muestran u ocultan los paneles laterales.
 - **Panel izquierdo, Entradas:** con "+ Añadir entrada" creas una por cámara o señal y eliges su conector. Mientras eliges, ves un preview de la señal; al pulsar **Listo** queda en una línea con el conector y el formato. Las entradas son globales: la Entrada 1 es la misma en todos los layouts.
 - **Panel izquierdo, Salida:** conector de salida (solo los libres) y formato.
 - **Centro:** la salida en directo y el editor. Haz clic en una capa para seleccionarla, arrástrala o tira de sus bordes. **Supr** o **Retroceso** la borra.
-- **Panel derecho, Layout:** nombre, duplicar, restablecer y borrar.
+- **Panel derecho, Layout:** cuando modificas un layout, la pestaña muestra un punto (•). **Guardar** fija esa versión como su punto de **Restablecer**, también en los layouts creados desde cero. En **Más...** están Renombrar, Duplicar, Guardar como plantilla (aparece en **+ → Mis plantillas**, donde se puede borrar) y Borrar.
 - **Panel derecho, Capas:** cada capa tiene número y color propios ("Capa 2 · Cam B"). La primera de la lista es la que queda delante; ↑ y ↓ cambian el orden.
 - **Panel derecho, Capa seleccionada:**
   - Entrada, rotación, encaje y posición.
   - **Dividir:** si la entrada trae varias cámaras juntas (multiview de Livegrade: 2 lado a lado, con o sin bandas negras, 2 arriba y abajo, o quad), crea una capa por cámara con su recorte. Las cámaras que no quieras se borran sin más: solo se dibuja lo que recorta cada capa.
   - **Recortar:** recuadro sobre la imagen de la entrada.
-- **Calidad de la salida:** escalado, anti-ringing, pre-enfoque y preroll.
+- **Calidad de la salida:** escalado, anti-ringing, pre-enfoque y preroll. La vista previa muestra la salida tal como sale, con el pre-enfoque, pero reducida. Para ver el detalle fino activa **Lupa** bajo el lienzo (200 % junto al ratón). El anti-ringing solo actúa al ampliar.
 
 Todo se guarda solo en `rotato.ini`, junto al programa.
 

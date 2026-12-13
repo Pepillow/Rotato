@@ -123,6 +123,7 @@ struct App {
 
     int selLayer = -1;
     bool snap = true;
+    bool loupe = false;
     bool showLeft = true, showRight = true;
     std::set<int> editing;       // entradas desplegadas para elegir conector
     int forceTab = 0;            // pestaña de layout a seleccionar en el próximo fotograma
@@ -469,6 +470,8 @@ static void ApplyStyle(float dpi) {
     c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1, 1, 1, .18f);
     c[ImGuiCol_ScrollbarGrabActive] = ImVec4(1, 1, 1, .25f);
     c[ImGuiCol_PopupBg] = ImVec4(.12f, .125f, .14f, 1);
+    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, .55f);
+    c[ImGuiCol_TitleBg] = c[ImGuiCol_TitleBgActive] = c[ImGuiCol_TitleBgCollapsed] = ImVec4(.14f, .145f, .16f, 1);
     s.ScaleAllSizes(dpi);
 }
 
@@ -940,9 +943,31 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     }
     dl->PopClipRect();
 
+    // Lupa: la salida al 200 % alrededor del ratón, para juzgar foco, escalado y pre-enfoque
+    // (la vista del lienzo está reducida y esos detalles no se ven).
+    if (g.loupe && hovered) {
+        ImVec2 m = ImGui::GetMousePos();
+        float u = (m.x - p0.x) / size.x, v = (m.y - p0.y) / size.y;
+        const float box = 300 * g.dpi, zoom = 2.0f;
+        float hu = box / (zoom * ow) / 2, hv = box / (zoom * oh) / 2;  // medio lado en uv
+        u = std::clamp(u, hu, 1 - hu);
+        v = std::clamp(v, hv, 1 - hv);
+        ImVec2 a(m.x + 20, m.y + 20);
+        ImVec2 vmax = ImGui::GetMainViewport()->Size;
+        if (a.x + box > vmax.x) a.x = m.x - 20 - box;
+        if (a.y + box > vmax.y) a.y = m.y - 20 - box;
+        ImDrawList* fg = ImGui::GetForegroundDrawList();
+        fg->AddImage(Tex(srv), a, ImVec2(a.x + box, a.y + box), ImVec2(u - hu, v - hv), ImVec2(u + hu, v + hv));
+        fg->AddRect(a, ImVec2(a.x + box, a.y + box), IM_COL32(255, 255, 255, 200), 4, 0, 1.5f);
+        fg->AddText(ImVec2(a.x + 8, a.y + 6), IM_COL32(255, 255, 255, 220), "200%");
+    }
+
     // Barra bajo el lienzo
     ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + size.y + ImGui::GetStyle().ItemSpacing.y));
     ImGui::Checkbox("Imantar a rejilla", &g.snap);
+    ImGui::SameLine();
+    ImGui::Checkbox("Lupa", &g.loupe);
+    ImGui::SetItemTooltip("Muestra la salida al 200 %% junto al ratón para ver el detalle fino (foco, escalado, pre-enfoque).");
     HelpMarker("Clic en una capa para seleccionarla. Arrástrala para moverla; tira de bordes y esquinas para "
                "cambiar su tamaño. Supr o Retroceso borra la capa seleccionada. Las teclas 1-9 cambian de layout.");
     std::string info = std::to_string(ow) + "×" + std::to_string(oh);
@@ -1678,13 +1703,17 @@ static void RunRenderChecks(SelfTest& st) {
         std::vector<uint8_t> a = buf;
         g.ui.output.sharpen = 1;
         renderLayout(4);
-        double diff = 0;
-        for (size_t i = 0; i < buf.size(); ++i) diff += std::fabs((double)buf[i] - a[i]);
-        diff /= buf.size();
+        double maxd = 0;
+        size_t changed = 0;
+        for (size_t i = 0; i < buf.size(); ++i) {
+            double d = std::fabs((double)buf[i] - a[i]);
+            maxd = std::max(maxd, d);
+            changed += d >= 2;
+        }
         g.ui.output.sharpen = 0;
-        char what[96];
-        snprintf(what, sizeof(what), "pre-enfoque cambia la salida (diferencia media %.3f códigos)", diff);
-        st.Check(diff > 0.05, what);
+        char what[128];
+        snprintf(what, sizeof(what), "pre-enfoque cambia la salida en los bordes (máx. %.0f códigos, %zu muestras)", maxd, changed);
+        st.Check(maxd >= 8 && changed > 1000, what);
     }
 
     // Guardar y restablecer un layout propio
