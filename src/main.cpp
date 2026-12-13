@@ -33,6 +33,7 @@
 #include "Compositor.h"
 #include "Config.h"
 #include "DeckLinkIO.h"
+#include "RgbLevels.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -762,7 +763,7 @@ static void InputsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
                     if (stt.rgbLooksFull && !ic.rgbFull)
                         Wrapped(kAmber, "La imagen tiene valores fuera de 64-940: probablemente llega en Full.");
                     if (stt.rgbLooksLegal && ic.rgbFull)
-                        Wrapped(kAmber, "Los negros están en 64 y los blancos no pasan de 940: probablemente llega en Vídeo.");
+                        Wrapped(kAmber, "Nada pasa de 64-940 y las luces se recortan justo en 940: probablemente llega en Vídeo.");
                 }
                 if (stt.signal && stt.contentBits == 8)
                     Hint("La señal SDI va en 10 bits, pero lo que llega solo usa 8: el equipo de origen está sacando 8 bits.");
@@ -1980,6 +1981,38 @@ static void RunRenderChecks(SelfTest& st) {
         }
         st.Check(IsColor(buf.data(), RB, 400, 500, 1, 0, 0) && IsColor(buf.data(), RB, 1500, 500, 0, 1, 0),
                  "entrada RGB en niveles de datos (0-1023) se lee correctamente");
+    }
+
+    // Deducción de niveles RGB con un plano nocturno sintético: negros levantados (nunca llegan a
+    // 64 en Vídeo) y un fuego recortado. En Vídeo el recorte queda en 940; en Full, en 1023.
+    {
+        const int RBR = ((W + 63) / 64) * 256;
+        std::vector<uint8_t> in((size_t)RBR * H, 0);
+        auto make = [&](bool video, double gain, bool fire) {
+            for (int y = 0; y < H; ++y) {
+                uint8_t* row = &in[(size_t)y * RBR];
+                for (int x = 0; x < W; ++x) {
+                    double u = (double)x / W, v = (double)y / H;
+                    double base = 0.035 + 0.25 * u * u + 0.08 * std::sin(v * 9 + u * 4) * 0.5 + 0.04;
+                    if (fire && u > 0.7) base = 0.6 + (u - 0.7) * 3.0;  // sube y se recorta
+                    uint32_t c[3];
+                    const double k[3] = {1.0, 0.7, 0.45};
+                    for (int s = 0; s < 3; ++s) {
+                        double val = std::min(1.0, std::max(0.0, base * gain * (fire && u > 0.7 ? 1.0 : k[s])));
+                        c[s] = (uint32_t)std::lround(video ? 64 + val * 876 : val * 1023);
+                    }
+                    uint32_t px = c[0] << 20 | c[1] << 10 | c[2];
+                    row[x * 4 + 0] = px >> 24; row[x * 4 + 1] = px >> 16; row[x * 4 + 2] = px >> 8; row[x * 4 + 3] = px;
+                }
+            }
+            return GuessRgbLevels(in.data(), W, H, RBR);
+        };
+        int gv = make(true, 1.0, true), gf = make(false, 1.0, true);
+        int dv = make(true, 1.0, false), df = make(false, 1.0, false);
+        char what[200];
+        snprintf(what, sizeof(what), "niveles RGB: plano nocturno con fuego en Vídeo=%d (esperado -1), en Full=%d (+1); "
+                 "sin fuego Vídeo=%d (0), Full=%d (nunca -1)", gv, gf, dv, df);
+        st.Check(gv == -1 && gf == 1 && dv == 0 && df != -1, what);
     }
 
     // Configuración: guardar y volver a leer sin perder nada (capas con número, plantillas, recortes...)

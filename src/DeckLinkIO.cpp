@@ -1,4 +1,5 @@
 #include "DeckLinkIO.h"
+#include "RgbLevels.h"
 
 #include <algorithm>
 #include <chrono>
@@ -319,37 +320,18 @@ HRESULT InputDevice::VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame, IDe
         if (total) measured = (lsb * 1000 / total) >= 5 ? 10 : 8;  // >0,5 % de muestras con bits bajos
     }
 
-    // RGB: ¿niveles full o de vídeo? Muestras fuera de 64-940 delatan full; una imagen con negros
-    // pegados a 64 y blancos que no pasan de 940 delata vídeo (legal).
-    int looksFull = -1, looksLegal = -1;
-    if (fmt == 2 && (status_.frames % 25) == 0) {
-        const uint8_t* p = acc.Bytes();
-        size_t out = 0, total = 0;
-        uint32_t mn = 1023, mx = 0;
-        for (int y = 0; y < h; y += 16) {
-            const uint8_t* row = p + (size_t)y * rb;
-            for (int x = 0; x < w; x += 4) {
-                const uint8_t* q = row + x * 4;
-                uint32_t v = (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3];
-                for (int s = 0; s < 3; ++s) {
-                    uint32_t c = (v >> (s * 10)) & 1023;
-                    out += c < 48 || c > 956;
-                    mn = std::min(mn, c);
-                    mx = std::max(mx, c);
-                    ++total;
-                }
-            }
-        }
-        if (total) {
-            looksFull = out * 1000 / total >= 20;                                   // >2 % fuera de 64-940
-            looksLegal = out * 10000 / total < 10 && mn >= 56 && mn <= 72 && mx >= 860 && mx <= 948;
-        }
-    }
+    // RGB: ¿niveles Full o de Vídeo? (ver RgbLevels.h). Se mide de vez en cuando.
+    int guess = 2;  // 2 = no medido en este cuadro
+    if (fmt == 2 && (status_.frames % 25) == 0) guess = GuessRgbLevels(acc.Bytes(), w, h, (int)rb);
 
     std::lock_guard<std::mutex> lk(mtx_);
-    if (looksFull >= 0) status_.rgbLooksFull = looksFull == 1;
-    if (looksLegal >= 0) status_.rgbLooksLegal = looksLegal == 1;
-    if (fmt != 2) status_.rgbLooksFull = status_.rgbLooksLegal = false;
+    // Un veredicto se mantiene unas 12 mediciones (≈12 s a 25p) aunque el plano deje de delatarlo
+    // (un plano oscuro tras uno con el fuego recortado); un veredicto contrario lo sustituye.
+    if (fmt != 2) { levelGuess_ = 0; levelAge_ = 0; }
+    else if (guess == 1 || guess == -1) { levelGuess_ = guess; levelAge_ = 0; }
+    else if (guess == 0 && levelGuess_ != 0 && ++levelAge_ > 12) levelGuess_ = 0;
+    status_.rgbLooksFull = levelGuess_ == 1;
+    status_.rgbLooksLegal = levelGuess_ == -1;
     if (measured) status_.contentBits = measured;
     if (fmt == 0) status_.contentBits = 0;
     fmt_ = fmt;
