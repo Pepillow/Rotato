@@ -3203,6 +3203,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         float fullW = ImGui::GetContentRegionAvail().x;
         float leftW = std::clamp(fullW * 0.2f, 240 * g.dpi * kUiScale, 330 * g.dpi * kUiScale);
         float rightW = std::clamp(fullW * 0.25f, 300 * g.dpi * kUiScale, 400 * g.dpi * kUiScale);
+        {   // ventana estrecha para la escala: los paneles ceden sitio y el lienzo conserva al menos un 30 %
+            const float sides = (g.showLeft ? leftW : 0) + (g.showRight ? rightW : 0);
+            if (sides > fullW * 0.7f && sides > 0) {
+                const float k = fullW * 0.7f / sides;
+                leftW *= k;
+                rightW *= k;
+            }
+        }
         float bodyH = ImGui::GetContentRegionAvail().y - ImGui::GetTextLineHeightWithSpacing() - style.ItemSpacing.y;
         if (g.showLeft) {
             static bool leftScrolls = false;
