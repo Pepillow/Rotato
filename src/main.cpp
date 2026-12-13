@@ -3005,10 +3005,14 @@ static int RunGuardian(DWORD pid) {
     return 0;
 }
 
-static void StartGuardian() {
+// El vigilante no puede ser hijo directo de Rotato: "Finalizar tarea" del Administrador de tareas
+// cierra la aplicación con sus hijos, y el vigilante moriría con ella. Se lanza a través de un
+// intermediario que termina enseguida: así queda suelto y sobrevive.
+static void StartGuardian(DWORD pid = 0, bool direct = false) {
     wchar_t exe[MAX_PATH];
     if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
-    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --vigilante " + std::to_wstring(GetCurrentProcessId());
+    if (!pid) pid = GetCurrentProcessId();
+    std::wstring cmd = L"\"" + std::wstring(exe) + (direct ? L"\" --vigilante " : L"\" --lanzar-vigilante ") + std::to_wstring(pid);
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
@@ -3019,8 +3023,13 @@ static void StartGuardian() {
 }
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
-    for (int i = 1; i + 1 < __argc; ++i)
+    for (int i = 1; i + 1 < __argc; ++i) {
         if (std::string(__argv[i]) == "--vigilante") return RunGuardian((DWORD)strtoul(__argv[i + 1], nullptr, 10));
+        if (std::string(__argv[i]) == "--lanzar-vigilante") {
+            StartGuardian((DWORD)strtoul(__argv[i + 1], nullptr, 10), true);
+            return 0;
+        }
+    }
     SetUnhandledExceptionFilter(CrashHandler);
     ImGui_ImplWin32_EnableDpiAwareness();
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 1;
