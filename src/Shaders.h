@@ -143,7 +143,7 @@ cbuffer LayerCB : register(b0) {
     int    gRotation; // 0 / 90 / 180 / 270 (horario)
     int    gScaler;   // 0 = Lanczos-3, 1 = píxel exacto, 2 = Lanczos-4
     float  gAntiRing; // 0..1
-    float  gSharpen;  // 0..1, nitidez de la capa (s1)
+    float  gLayerSharpen;  // 0..1, nitidez de la capa (s1)
 };
 
 // Sinc con ventana de Lanczos de orden a (a = 3: 6 taps por eje; a = 4: 8 taps).
@@ -182,18 +182,18 @@ float4 PSLayer(float4 pos : SV_Position) : SV_Target {
     }
 
     float A = gScaler == 2 ? 4.0 : 3.0;
-    float2 r = (A + (gSharpen > 0.0 ? 2.0 : 0.0)) * gKScale;
+    float2 r = (A + (gLayerSharpen > 0.0 ? 2.0 : 0.0)) * gKScale;
     int2 lo = int2(floor(sp - r));
     int2 hi = min(int2(ceil(sp + r)), lo + 63);          // tope de seguridad
 
     float3 acc = 0;
     float wsum = 0;
     [loop] for (int y = lo.y; y <= hi.y; ++y) {
-        float wy = Kernel((y + 0.5 - sp.y) / gKScale.y, A, gSharpen);
+        float wy = Kernel((y + 0.5 - sp.y) / gKScale.y, A, gLayerSharpen);
         if (wy == 0.0) continue;
         int yy = clamp(y, lim0.y, lim1.y);
         [loop] for (int x = lo.x; x <= hi.x; ++x) {
-            float w = wy * Kernel((x + 0.5 - sp.x) / gKScale.x, A, gSharpen);
+            float w = wy * Kernel((x + 0.5 - sp.x) / gKScale.x, A, gLayerSharpen);
             int xx = clamp(x, lim0.x, lim1.x);
             acc += w * gSrc.Load(int3(xx, yy, 0)).rgb;
             wsum += w;
@@ -212,7 +212,7 @@ float4 PSLayer(float4 pos : SV_Position) : SV_Target {
         float3 n3 = gSrc.Load(int3(clamp(b + int2(1, 1), lim0, lim1), 0)).rgb;
         float3 mn = min(min(n0, n1), min(n2, n3));
         float3 mx = max(max(n0, n1), max(n2, n3));
-        float3 e = 0.5 * gSharpen * (mx - mn);
+        float3 e = 0.5 * gLayerSharpen * (mx - mn);
         c = lerp(c, clamp(c, mn - e, mx + e), gAntiRing);
     }
     return float4(c, 1);
