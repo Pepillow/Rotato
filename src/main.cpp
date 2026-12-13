@@ -2171,9 +2171,17 @@ static bool CreateSwapChain() {
     return true;
 }
 
+static float gNewDpi = 0;  // escala nueva pendiente de aplicar (otra pantalla o cambio de escala en Windows)
+
 static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) return true;
     switch (msg) {
+        case WM_DPICHANGED: {  // la ventana pasa a una pantalla con otra escala, o cambia la escala de Windows
+            gNewDpi = HIWORD(wParam) / 96.0f;
+            const RECT* r = (const RECT*)lParam;  // tamaño que propone Windows para la nueva escala
+            SetWindowPos(hWnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
         case WM_SIZE:
             if (wParam != SIZE_MINIMIZED) { gResizeW = LOWORD(lParam); gResizeH = HIWORD(lParam); }
             return 0;
@@ -2191,6 +2199,44 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             return 0;
     }
     return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static void BuildFonts(float dpi) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.Fonts->Clear();
+    gFontBold = gFontHeader = nullptr;
+    gIcons = false;
+    io.FontGlobalScale = 1.0f;
+    ImFontConfig fc;
+    static const ImWchar ranges[] = {0x0020, 0x00FF, 0x2010, 0x2027, 0x2190, 0x2193, 0};  // latín, guiones, flechas
+    if (GetFileAttributesA("C:\\Windows\\Fonts\\segoeui.ttf") != INVALID_FILE_ATTRIBUTES) {
+        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 16.0f * kUiScale * dpi, &fc, ranges);
+        const char* bold = GetFileAttributesA("C:\\Windows\\Fonts\\seguisb.ttf") != INVALID_FILE_ATTRIBUTES
+                               ? "C:\\Windows\\Fonts\\seguisb.ttf" : "C:\\Windows\\Fonts\\segoeuib.ttf";
+        // Iconos de Windows, fundidos con la fuente normal (Segoe Fluent Icons en Windows 11, MDL2 en 10)
+        const char* iconFont = GetFileAttributesA("C:\\Windows\\Fonts\\SegoeIcons.ttf") != INVALID_FILE_ATTRIBUTES
+                                   ? "C:\\Windows\\Fonts\\SegoeIcons.ttf" : "C:\\Windows\\Fonts\\segmdl2.ttf";
+        if (GetFileAttributesA(iconFont) != INVALID_FILE_ATTRIBUTES) {
+            static const ImWchar iconRanges[] = {0xE700, 0xE900, 0};
+            ImFontConfig ic;
+            ic.MergeMode = true;
+            ic.GlyphOffset = ImVec2(0, 2.0f * kUiScale * dpi);
+            gIcons = io.Fonts->AddFontFromFileTTF(iconFont, 15.0f * kUiScale * dpi, &ic, iconRanges) != nullptr;
+        }
+        if (GetFileAttributesA(bold) != INVALID_FILE_ATTRIBUTES) {
+            gFontBold = io.Fonts->AddFontFromFileTTF(bold, 16.0f * kUiScale * dpi, &fc, ranges);
+            gFontHeader = io.Fonts->AddFontFromFileTTF(bold, 19.0f * kUiScale * dpi, &fc, ranges);
+        }
+    } else {
+        io.FontGlobalScale = dpi * kUiScale;
+    }
+}
+
+// Escala de la interfaz (texto, controles, iconos): se rehace al cambiar de pantalla o de escala.
+static void ApplyUiScale(float dpi) {
+    ImGui::GetStyle() = ImGuiStyle();
+    ApplyStyle(dpi);
+    BuildFonts(dpi);
 }
 
 static bool gNoDialogs = false;  // en la autoprueba no puede haber ventanas modales
@@ -2910,6 +2956,7 @@ static const Scene kScenes[] = {
     {1280, 720, 3, 0, false, 3, true, true, -3, "f_calidad_salida.ppm"},
     {1280, 720, 0, 1, false, -1, true, true, -4, "h_tres_entradas_abiertas.ppm"},
     {1280, 900, 0, 1, true, -1, true, true, -5, "i_escalado_capa.ppm"},
+    {1280, 720, 0, 0, false, -1, true, true, -6, "j_escala_125.ppm"},
     {1280, 720, 0, -1, false, -1, true, true, -2, "g_renombrar.ppm"},
 };
 static const int kSceneCount = (int)(sizeof(kScenes) / sizeof(kScenes[0]));
@@ -3008,29 +3055,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     ImGuiStyle& style = ImGui::GetStyle();
     g.dpi = ImGui_ImplWin32_GetDpiScaleForHwnd(gHwnd);
     ApplyStyle(g.dpi);
-    ImFontConfig fc;
-    static const ImWchar ranges[] = {0x0020, 0x00FF, 0x2010, 0x2027, 0x2190, 0x2193, 0};  // latín, guiones, flechas
-    if (GetFileAttributesA("C:\\Windows\\Fonts\\segoeui.ttf") != INVALID_FILE_ATTRIBUTES) {
-        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 16.0f * kUiScale * g.dpi, &fc, ranges);
-        const char* bold = GetFileAttributesA("C:\\Windows\\Fonts\\seguisb.ttf") != INVALID_FILE_ATTRIBUTES
-                               ? "C:\\Windows\\Fonts\\seguisb.ttf" : "C:\\Windows\\Fonts\\segoeuib.ttf";
-        // Iconos de Windows, fundidos con la fuente normal (Segoe Fluent Icons en Windows 11, MDL2 en 10)
-        const char* iconFont = GetFileAttributesA("C:\\Windows\\Fonts\\SegoeIcons.ttf") != INVALID_FILE_ATTRIBUTES
-                                   ? "C:\\Windows\\Fonts\\SegoeIcons.ttf" : "C:\\Windows\\Fonts\\segmdl2.ttf";
-        if (GetFileAttributesA(iconFont) != INVALID_FILE_ATTRIBUTES) {
-            static const ImWchar iconRanges[] = {0xE700, 0xE900, 0};
-            ImFontConfig ic;
-            ic.MergeMode = true;
-            ic.GlyphOffset = ImVec2(0, 2.0f * kUiScale * g.dpi);
-            gIcons = io.Fonts->AddFontFromFileTTF(iconFont, 15.0f * kUiScale * g.dpi, &ic, iconRanges) != nullptr;
-        }
-        if (GetFileAttributesA(bold) != INVALID_FILE_ATTRIBUTES) {
-            gFontBold = io.Fonts->AddFontFromFileTTF(bold, 16.0f * kUiScale * g.dpi, &fc, ranges);
-            gFontHeader = io.Fonts->AddFontFromFileTTF(bold, 19.0f * kUiScale * g.dpi, &fc, ranges);
-        }
-    } else {
-        io.FontGlobalScale = g.dpi * kUiScale;
-    }
+    BuildFonts(g.dpi);
     ImGui_ImplWin32_Init(gHwnd);
     ImGui_ImplDX11_Init(g.comp.Device(), g.comp.Context());
 
@@ -3108,6 +3133,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             g.openQuality = sc.edit == -3 ? 1 : 0;       // apartado de calidad de salida
             g.scaleEditOpen = sc.edit == -5;              // ajustes de escalado de la capa
             g.scrollRightEnd = sc.edit == -5;
+            static float dpiBefore = 0;
+            if (sc.edit == -6) { dpiBefore = g.dpi; gNewDpi = 1.25f; }      // como si la pantalla pasara a 125 %
+            else if (dpiBefore > 0) { gNewDpi = dpiBefore; dpiBefore = 0; } // y vuelta
             if (sc.crop) {  // la capa de delante del side by side, recortando su mitad izquierda
                 LayerConfig& l = g.ui.layouts[sc.layout].layers[sc.sel];
                 l.cropMode = 2;
@@ -3136,6 +3164,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         }
         if (g.dirty && !st.log && t - g.dirtyTime > 1.0) Save();
 
+        if (gNewDpi > 0) {
+            if (std::fabs(gNewDpi - g.dpi) > 0.01f) {
+                g.dpi = gNewDpi;
+                ApplyUiScale(g.dpi);
+                ImGui_ImplDX11_InvalidateDeviceObjects();  // la textura de las fuentes se rehace en NewFrame
+            }
+            gNewDpi = 0;
+        }
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
@@ -3214,9 +3250,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
                 gSwap->GetBuffer(0, IID_PPV_ARGS(&bb));
                 SaveBackbuffer(st.dir + "/" + kScenes[scene].file, bb);
                 bb->Release();
-                char what[96];
+                char what[160];
                 snprintf(what, sizeof(what), "captura %s", kScenes[scene].file);
                 st.Check(true, what);
+                if (kScenes[scene].edit == -6) {
+                    const float want = 16.0f * kUiScale * 1.25f;
+                    snprintf(what, sizeof(what), "cambio de escala en directo (125 %%): texto a %.1f px (esperado %.1f)",
+                             ImGui::GetFontSize(), want);
+                    st.Check(std::fabs(ImGui::GetFontSize() - want) < 0.6f, what);
+                }
                 if (++scene == kSceneCount) done = true;
             }
             gSwap->Present(1, 0);
