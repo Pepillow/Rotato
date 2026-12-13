@@ -56,8 +56,8 @@ public:
         std::string sampling;     // "YUV 4:2:2" o "RGB 4:4:4", si la tarjeta lo ha detectado
         int signalBits = 0;       // profundidad que declara la señal (8/10/12), 0 = no informada
         int contentBits = 0;      // profundidad real del contenido medida en la imagen (8 o 10), 0 = sin medir
-        bool rgbLooksFull = false;// RGB con muchos valores fuera de 64-940: probablemente niveles full
-        bool rgbLooksLegal = false;// RGB sin nada fuera de 64-940 y recortado en 940 o 64: probablemente Vídeo
+        bool looksFull = false; // valores fuera de 64-940: probablemente llega en Full (ver Levels.h)
+        bool looksLegal = false;// nada fuera de 64-940 y recorte justo en 940 o 64: probablemente Vídeo
     };
     Status GetStatus();
 
@@ -93,7 +93,7 @@ private:
     bool ten_ = true;
     bool rgb_ = false;   // la señal llega en RGB 4:4:4: se captura en RGB 10 bits
     int fmt_ = 0;        // formato del fotograma guardado en buf_
-    int levelGuess_ = 0; // +1 Full, -1 Vídeo, 0 sin saber (con memoria; ver RgbLevels.h)
+    int levelGuess_ = 0; // +1 Full, -1 Vídeo, 0 sin saber (con memoria; ver Levels.h)
     int levelAge_ = 0;   // mediciones sin veredicto desde el último
     BMDPixelFormat PixFmt() const { return rgb_ ? bmdFormat10BitRGB : ten_ ? bmdFormat10BitYUV : bmdFormat8BitYUV; }
 

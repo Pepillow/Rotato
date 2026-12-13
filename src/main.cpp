@@ -33,7 +33,7 @@
 #include "Compositor.h"
 #include "Config.h"
 #include "DeckLinkIO.h"
-#include "RgbLevels.h"
+#include "Levels.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -206,9 +206,9 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
             g.demoUploaded = true;
         }
         for (auto& [c, in] : caps) {
-            bool full = false;  // niveles RGB de la entrada que usa este conector
+            bool full = false;  // niveles (Full/Vídeo) de la entrada que usa este conector
             for (auto& [s, ic] : slots)
-                if (ic.device == c) full = ic.rgbFull;
+                if (ic.device == c) full = ic.fullLevels;
             g.seqs[c] = in->WithLatestFrame(g.seqs[c], [&](const uint8_t* p, int w, int h, int rb, bool il, int fmt) {
                 g.comp.UploadInput(c, p, w, h, rb, il, fmt, full);
             });
@@ -645,13 +645,11 @@ static std::string SlotStatus(int s, ImVec4& col) {
             col = kGreen;
             std::string s = src + st.modeName + (st.interlaced ? " (entrelazado)" : "");
             if (!st.sampling.empty()) s += "  ·  " + st.sampling;
-            bool full = g.ui.inputs.count(s_slot) && g.ui.inputs[s_slot].rgbFull;
-            if (st.sampling == "RGB 4:4:4") {
-                s += full ? " Full" : " Vídeo";
-                if ((st.rgbLooksFull && !full) || (st.rgbLooksLegal && full)) {
-                    col = kAmber;
-                    s += "  ·  revisa los niveles RGB";
-                }
+            bool full = g.ui.inputs.count(s_slot) && g.ui.inputs[s_slot].fullLevels;
+            s += full ? " Full" : " Vídeo";
+            if ((st.looksFull && !full) || (st.looksLegal && full)) {
+                col = kAmber;
+                s += "  ·  revisa los niveles";
             }
             if (!k.cap->TenBit()) s += "  ·  capturando en 8 bits";
             else if (st.contentBits == 8) s += "  ·  10 bits (contenido de 8)";
@@ -752,18 +750,20 @@ static void InputsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
             if (c >= 0 && g.conns[c].cap) {
                 auto stt = g.conns[c].cap->GetStatus();
                 if (!stt.note.empty()) Wrapped(kAmber, "%s", stt.note.c_str());
-                if (stt.sampling == "RGB 4:4:4") {
-                    Field("Niveles RGB");
-                    int lv = ic.rgbFull ? 1 : 0;
+                if (stt.signal) {
+                    Field("Niveles");
+                    int lv = ic.fullLevels ? 1 : 0;
                     const char* lvs[] = {"Vídeo (64-940)", "Full (0-1023)"};
                     ImGui::SetNextItemWidth(-1);
-                    if (ImGui::Combo("##niveles", &lv, lvs, 2)) { ic.rgbFull = lv == 1; MarkDirty(); }
-                    Tip("Cómo codifica el equipo de origen la señal RGB. Lo normal en SDI es Vídeo. Si los negros se ven "
-                        "aplastados y los blancos quemados, prueba Full; si se ve lavada, Vídeo.");
-                    if (stt.rgbLooksFull && !ic.rgbFull)
-                        Wrapped(kAmber, "La imagen tiene valores fuera de 64-940: probablemente llega en Full.");
-                    if (stt.rgbLooksLegal && ic.rgbFull)
-                        Wrapped(kAmber, "Nada pasa de 64-940 y las luces se recortan justo en 940: probablemente llega en Vídeo.");
+                    if (ImGui::Combo("##niveles", &lv, lvs, 2)) { ic.fullLevels = lv == 1; MarkDirty(); }
+                    Tip("Cómo codifica el equipo de origen la señal. Lo normal en SDI es Vídeo, sobre todo en YUV. "
+                        "Si los negros se ven aplastados y los blancos quemados, prueba Full; si se ve lavada, Vídeo.");
+                    if (stt.looksFull && !ic.fullLevels)
+                        Wrapped(kAmber, stt.sampling == "RGB 4:4:4"
+                                            ? "La imagen tiene valores fuera de 64-940: probablemente llega en Full."
+                                            : "Los negros bajan bastante de 64: probablemente llega en Full.");
+                    if (stt.looksLegal && ic.fullLevels)
+                        Wrapped(kAmber, "Nada pasa de 64-940 y la imagen se recorta justo en 940 o 64: probablemente llega en Vídeo.");
                 }
                 if (stt.signal && stt.contentBits == 8)
                     Hint("La señal SDI va en 10 bits, pero lo que llega solo usa 8: el equipo de origen está sacando 8 bits.");
@@ -2013,6 +2013,60 @@ static void RunRenderChecks(SelfTest& st) {
         snprintf(what, sizeof(what), "niveles RGB: plano nocturno con fuego en Vídeo=%d (esperado -1), en Full=%d (+1); "
                  "sin fuego Vídeo=%d (0), Full=%d (nunca -1)", gv, gf, dv, df);
         st.Check(gv == -1 && gf == 1 && dv == 0 && df != -1, what);
+    }
+
+    // YUV: mismo plano nocturno en v210 (solo luma). En Vídeo, recorte en 940 -> Vídeo; en Full con
+    // negros profundos -> Full; una cámara en Vídeo con superblancos hasta 1019 no debe dar Full.
+    // Y la decodificación: blanco Full (1023) con Full puesto debe salir igual que blanco Vídeo (940).
+    {
+        const int RB10 = Compositor::V210RowBytes(W);
+        std::vector<uint8_t> in((size_t)RB10 * H, 0);
+        auto fill = [&](auto lumaAt) {
+            for (int y = 0; y < H; ++y) {
+                uint32_t* row = (uint32_t*)&in[(size_t)y * RB10];
+                for (int gx = 0; gx < (W + 5) / 6; ++gx) {
+                    uint32_t Yv[6];
+                    for (int k = 0; k < 6; ++k) Yv[k] = (uint32_t)lumaAt(std::min(W - 1, gx * 6 + k), y);
+                    const uint32_t C = 512;
+                    row[gx * 4 + 0] = C | Yv[0] << 10 | C << 20;
+                    row[gx * 4 + 1] = Yv[1] | C << 10 | Yv[2] << 20;
+                    row[gx * 4 + 2] = C | Yv[3] << 10 | C << 20;
+                    row[gx * 4 + 3] = Yv[4] | C << 10 | Yv[5] << 20;
+                }
+            }
+        };
+        auto night = [&](bool video, double top, double black) {
+            fill([&](int x, int y) {
+                double u = (double)x / W, v = (double)y / H;
+                double val = black + 0.25 * u * u + 0.04 * std::sin(v * 9 + u * 4) + 0.04;
+                if (u > 0.7) val = 0.6 + (u - 0.7) * 3.0;
+                val = std::max(0.0, val);
+                if (video) return (int)std::min(top, std::lround(64 + val * 876) * 1.0);
+                return (int)std::lround(std::min(1.0, val) * 1023);
+            });
+            return GuessLevels(in.data(), W, H, RB10, 1);
+        };
+        int v = night(true, 940, 0.035), f = night(false, 1023, 0.0), cam = night(true, 1019, 0.035);
+        int fl = night(false, 1023, 0.035);  // Full con negros levantados: no se puede saber, pero nunca Vídeo
+        char what[220];
+        snprintf(what, sizeof(what), "niveles YUV: Vídeo con recorte=%d (-1), Full con negros=%d (+1), "
+                 "cámara con superblancos=%d (nunca +1), Full con negros levantados=%d (nunca -1)", v, f, cam, fl);
+        st.Check(v == -1 && f == 1 && cam != 1 && fl != -1, what);
+
+        g.comp.SetOutputSize(W, H, false, e);
+        auto white = [&](int code, bool full) {
+            fill([&](int, int) { return code; });
+            std::lock_guard<std::mutex> lk(g.gpu);
+            g.comp.UploadInput(15, in.data(), W, H, RB10, false, 1, full);
+            LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
+            RenderOptions o;
+            g.comp.Render({d}, o, buf.data(), RB);
+            return (int)buf[(size_t)540 * RB + 960 * 2 + 1];  // luma de salida en 8 bits (blanco = 235)
+        };
+        int yV = white(940, false), yF = white(1023, true), yVasF = white(940, true), yFasV = white(1023, false);
+        snprintf(what, sizeof(what), "YUV 10 bits Full/Vídeo: blanco Vídeo=%d, blanco Full=%d (235); "
+                 "Vídeo leído como Full=%d (oscurece), Full leído como Vídeo=%d (quema)", yV, yF, yVasF, yFasV);
+        st.Check(std::abs(yV - 235) <= 1 && std::abs(yF - 235) <= 1 && yVasF < 225 && yFasV > 245, what);
     }
 
     // Configuración: guardar y volver a leer sin perder nada (capas con número, plantillas, recortes...)

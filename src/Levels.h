@@ -1,0 +1,124 @@
+// Rotato: deducción de los niveles de una señal (Vídeo 64-940 o Full 0-1023) mirando la imagen.
+// Sin dependencias, para poder probarla aparte con imágenes reales.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+// Histograma de códigos de 10 bits de unas cuantas muestras del cuadro.
+struct LevelHist {
+    std::vector<uint32_t> h = std::vector<uint32_t>(1024, 0);
+    size_t total = 0;
+    void Add(uint32_t c) { ++h[c & 1023]; ++total; }
+    size_t Count(int a, int b) const {
+        size_t n = 0;
+        for (int i = a; i <= b; ++i) n += h[i];
+        return n;
+    }
+};
+
+// RGB 10 bits (r210, big-endian): los tres canales.
+inline LevelHist HistR210(const uint8_t* p, int w, int h, int rb, int stepY = 16, int stepX = 4) {
+    LevelHist H;
+    for (int y = 0; y < h; y += stepY) {
+        const uint8_t* row = p + (size_t)y * rb;
+        for (int x = 0; x < w; x += stepX) {
+            const uint8_t* q = row + (size_t)x * 4;
+            uint32_t v = (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3];
+            H.Add(v);
+            H.Add(v >> 10);
+            H.Add(v >> 20);
+        }
+    }
+    return H;
+}
+
+// YUV: además de la luma se reconstruye el RGB (Rec.709, leyendo los códigos como Vídeo). Si el
+// origen recortó en RGB legal (un fuego con el rojo quemado), el canal recortado se apila en 940
+// aunque la luma no llegue: el azul del fuego no está recortado y la luma se queda en 936.
+struct YuvHist {
+    LevelHist luma, rgb;
+    void AddPair(uint32_t y0, uint32_t y1, uint32_t cb, uint32_t cr) {
+        y0 &= 1023; y1 &= 1023; cb &= 1023; cr &= 1023;
+        luma.Add(y0);
+        luma.Add(y1);
+        const double Cb = ((double)cb - 512.0) / 896.0 * 876.0, Cr = ((double)cr - 512.0) / 896.0 * 876.0;
+        const double dr = 1.5748 * Cr, dg = -0.1873 * Cb - 0.4681 * Cr, db = 1.8556 * Cb;
+        for (uint32_t y : {y0, y1})
+            for (double d : {dr, dg, db}) {
+                double v = (double)y + d;
+                rgb.Add((uint32_t)(v < 0 ? 0 : v > 1023 ? 1023 : (int)(v + 0.5)));
+            }
+    }
+};
+
+// YUV 10 bits (v210). Grupo de 6 píxeles en 4 palabras: Cb0 Y0 Cr0 | Y1 Cb1 Y2 | Cr1 Y3 Cb2 | Y4 Cr2 Y5
+inline YuvHist HistV210(const uint8_t* p, int w, int h, int rb, int stepY = 16) {
+    YuvHist H;
+    for (int y = 0; y < h; y += stepY) {
+        const uint32_t* row = (const uint32_t*)(p + (size_t)y * rb);
+        for (int g = 0; g * 6 + 5 < w; ++g) {
+            const uint32_t* q = row + g * 4;
+            H.AddPair(q[0] >> 10, q[1], q[0], q[0] >> 20);
+            H.AddPair(q[1] >> 20, q[2] >> 10, q[1] >> 10, q[2]);
+            H.AddPair(q[3], q[3] >> 20, q[2] >> 20, q[3] >> 10);
+        }
+    }
+    return H;
+}
+
+// YUV 8 bits (UYVY), pasado a escala de 10 bits (16 -> 64, 235 -> 940).
+inline YuvHist HistUYVY(const uint8_t* p, int w, int h, int rb, int stepY = 16) {
+    YuvHist H;
+    for (int y = 0; y < h; y += stepY) {
+        const uint8_t* q = p + (size_t)y * rb;
+        for (int x = 0; x + 1 < w; x += 2, q += 4)
+            H.AddPair((uint32_t)q[1] << 2, (uint32_t)q[3] << 2, (uint32_t)q[0] << 2, (uint32_t)q[2] << 2);
+    }
+    return H;
+}
+
+// ¿Hay algo apilado justo en el borde legal? Densidad por código en el borde frente a la de al lado.
+inline bool PileAt(const LevelHist& H, int a, int b, int na, int nb, double factor = 6.0, double minFrac = 0.003) {
+    const double t = (double)H.total;
+    const double pile = H.Count(a, b), near = H.Count(na, nb) / double(nb - na + 1);
+    return pile / t >= minFrac && pile / double(b - a + 1) >= factor * near + 1;
+}
+
+// +1 si parece Full, -1 si parece Vídeo, 0 si no se puede saber.
+//
+// Full se delata por muestras claramente fuera de 64-940.
+// Vídeo se delata porque no hay nada fuera de 64-940 y además algo está recortado justo en el
+// borde legal: luces apiladas en 940 o negros apilados en 64. En Full ese recorte estaría en
+// 1023 (1019 en SDI) o en 0. Un plano sin nada recortado no permite saberlo.
+inline int ClassifyRgb(const LevelHist& H) {
+    if (!H.total) return 0;
+    const double t = (double)H.total;
+    const double outside = H.Count(0, 47) + H.Count(957, 1023);
+    const double fullClip = H.Count(0, 7) + H.Count(1016, 1023);
+    if (outside / t >= 0.02 || (outside / t >= 0.002 && fullClip / t >= 0.001)) return +1;
+    if (H.Count(945, 1023) / t > 0.0005 || H.Count(0, 59) / t > 0.0005) return 0;  // no es legal limpio
+    return PileAt(H, 937, 940, 880, 930) || PileAt(H, 64, 67, 70, 120) ? -1 : 0;
+}
+
+// En YUV, Full solo se deduce por negros por debajo de 64: muchas cámaras sacan superblancos
+// (hasta 1019) en señales de Vídeo, así que unas luces por encima de 940 no prueban nada.
+// Vídeo: luma sin nada fuera de 64-940 y recorte en 940 en el RGB reconstruido (con margen,
+// porque el croma compartido entre dos píxeles y el redondeo lo emborronan un poco) o en la luma.
+inline int ClassifyYuv(const YuvHist& H) {
+    const LevelHist& L = H.luma;
+    if (!L.total) return 0;
+    const double t = (double)L.total, tr = (double)H.rgb.total;
+    if (L.Count(0, 39) / t >= 0.005) return +1;  // negros profundos: >0,5 % por debajo de 40
+    if (L.Count(945, 1023) / t > 0.0005 || L.Count(0, 59) / t > 0.0005) return 0;
+    if (H.rgb.Count(952, 1023) / tr > 0.003) return 0;
+    return PileAt(H.rgb, 934, 944, 870, 925, 2.5, 0.0015) || PileAt(L, 937, 940, 880, 930) || PileAt(L, 64, 67, 70, 120) ? -1 : 0;
+}
+
+// fmt: 0 UYVY 8 bits, 1 v210, 2 r210.
+inline int GuessLevels(const uint8_t* p, int w, int h, int rb, int fmt) {
+    if (fmt == 2) return ClassifyRgb(HistR210(p, w, h, rb));
+    if (fmt == 1) return ClassifyYuv(HistV210(p, w, h, rb));
+    return ClassifyYuv(HistUYVY(p, w, h, rb));
+}
+inline int GuessRgbLevels(const uint8_t* p, int w, int h, int rb) { return GuessLevels(p, w, h, rb, 2); }

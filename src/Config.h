@@ -9,7 +9,7 @@ struct InputConfig {
     int device = -1;               // índice del dispositivo DeckLink
     std::string name;              // etiqueta (solo informativa por ahora)
     float crop[4] = {0, 0, 1, 1};  // x y w h normalizados: zoom para quitar menús de cámara
-    bool rgbFull = false;          // entrada RGB en niveles de datos (0-1023) en vez de vídeo (64-940)
+    bool fullLevels = false;       // entrada en niveles Full (0-1023) en vez de Vídeo (64-940); RGB o YUV
 };
 
 enum class FitMode { Fit, Fill, Stretch };

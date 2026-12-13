@@ -198,7 +198,7 @@ static void SetViewport(ID3D11DeviceContext* ctx, int w, int h) {
     ctx->RSSetViewports(1, &vp);
 }
 
-bool Compositor::UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, int fmt, bool rgbFull) {
+bool Compositor::UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, int fmt, bool fullLevels) {
     if (w <= 0 || h <= 0 || (w & 1)) return false;
     if (!EnsureInput(slot, w, h, fmt, rowBytes)) return false;
     InputTex& t = inputs_[slot];
@@ -210,7 +210,7 @@ bool Compositor::UploadInput(int slot, const uint8_t* data, int w, int h, int ro
         memcpy((uint8_t*)m.pData + (size_t)y * m.RowPitch, data + (size_t)y * rowBytes, lineBytes);
     ctx_->Unmap(t.upload, 0);
 
-    DecodeCB cb = {{w, h}, interlaced ? 1 : 0, t.words, rgbFull ? 1 : 0, {0, 0, 0}};
+    DecodeCB cb = {{w, h}, interlaced ? 1 : 0, t.words, fullLevels ? 1 : 0, {0, 0, 0}};
     UpdateCB(cbDecode_, cb);
     ResetState();
     ctx_->RSSetState(rsNoScissor_);

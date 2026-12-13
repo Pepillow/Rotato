@@ -1,5 +1,5 @@
 #include "DeckLinkIO.h"
-#include "RgbLevels.h"
+#include "Levels.h"
 
 #include <algorithm>
 #include <chrono>
@@ -320,18 +320,18 @@ HRESULT InputDevice::VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame, IDe
         if (total) measured = (lsb * 1000 / total) >= 5 ? 10 : 8;  // >0,5 % de muestras con bits bajos
     }
 
-    // RGB: ¿niveles Full o de Vídeo? (ver RgbLevels.h). Se mide de vez en cuando.
+    // ¿Niveles Full o de Vídeo? (ver Levels.h). Se mide de vez en cuando.
     int guess = 2;  // 2 = no medido en este cuadro
-    if (fmt == 2 && (status_.frames % 25) == 0) guess = GuessRgbLevels(acc.Bytes(), w, h, (int)rb);
+    if ((status_.frames % 25) == 0) guess = GuessLevels(acc.Bytes(), w, h, (int)rb, fmt);
 
     std::lock_guard<std::mutex> lk(mtx_);
     // Un veredicto se mantiene unas 12 mediciones (≈12 s a 25p) aunque el plano deje de delatarlo
     // (un plano oscuro tras uno con el fuego recortado); un veredicto contrario lo sustituye.
-    if (fmt != 2) { levelGuess_ = 0; levelAge_ = 0; }
-    else if (guess == 1 || guess == -1) { levelGuess_ = guess; levelAge_ = 0; }
+    if (fmt != fmt_) { levelGuess_ = 0; levelAge_ = 0; }  // cambio de formato: empezar de cero
+    if (guess == 1 || guess == -1) { levelGuess_ = guess; levelAge_ = 0; }
     else if (guess == 0 && levelGuess_ != 0 && ++levelAge_ > 12) levelGuess_ = 0;
-    status_.rgbLooksFull = levelGuess_ == 1;
-    status_.rgbLooksLegal = levelGuess_ == -1;
+    status_.looksFull = levelGuess_ == 1;
+    status_.looksLegal = levelGuess_ == -1;
     if (measured) status_.contentBits = measured;
     if (fmt == 0) status_.contentBits = 0;
     fmt_ = fmt;

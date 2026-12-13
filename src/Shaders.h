@@ -18,14 +18,14 @@ cbuffer DecodeCB : register(b0) {
     int2 gSrcSize;
     int  gInterlaced;
     int  gWords;      // v210: palabras de 32 bits por línea
-    int  gFull;       // r210: 1 = niveles de datos (0-1023), 0 = vídeo (64-940)
+    int  gFull;       // 1 = niveles Full (0-1023 / 0-255), 0 = Vídeo (64-940 / 16-235)
     int3 gPad0;
 };
 
 float3 YuvToRgb(float y, float u, float v) {
-    float Y  = (y * 255.0 - 16.0) / 219.0;
-    float Cb = (u * 255.0 - 128.0) / 224.0;
-    float Cr = (v * 255.0 - 128.0) / 224.0;
+    float Y  = gFull != 0 ? y : (y * 255.0 - 16.0) / 219.0;
+    float Cb = (u * 255.0 - 128.0) / (gFull != 0 ? 255.0 : 224.0);
+    float Cr = (v * 255.0 - 128.0) / (gFull != 0 ? 255.0 : 224.0);
     return float3(Y + 1.5748 * Cr,
                   Y - 0.1873 * Cb - 0.4681 * Cr,
                   Y + 1.8556 * Cb);
@@ -62,10 +62,10 @@ float4 PSDecode(float4 pos : SV_Position) : SV_Target {
 //   palabra 0: Cb0 Y0 Cr0 | 1: Y1 Cb1 Y2 | 2: Cr1 Y3 Cb2 | 3: Y4 Cr2 Y5
 Texture2D<float4> gV210 : register(t0);
 
-float3 YuvToRgb10(float y, float u, float v) {  // códigos 0..1023, rango legal
-    float Y  = (y - 64.0) / 876.0;
-    float Cb = (u - 512.0) / 896.0;
-    float Cr = (v - 512.0) / 896.0;
+float3 YuvToRgb10(float y, float u, float v) {  // códigos 0..1023, rango legal o Full
+    float Y  = gFull != 0 ? y / 1023.0 : (y - 64.0) / 876.0;
+    float Cb = (u - 512.0) / (gFull != 0 ? 1023.0 : 896.0);
+    float Cr = (v - 512.0) / (gFull != 0 ? 1023.0 : 896.0);
     return float3(Y + 1.5748 * Cr, Y - 0.1873 * Cb - 0.4681 * Cr, Y + 1.8556 * Cb);
 }
 
