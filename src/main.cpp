@@ -972,8 +972,14 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
                     ImVec2 ts = ImGui::CalcTextSize(t);
                     dl->AddText(ImVec2((a.x + b.x - ts.x) / 2, (a.y + b.y - ts.y) / 2), Alpha(col, 170), t);
                 }
-                if (sel) dl->AddRectFilled(a, b, Alpha(col, 28));
-                dl->AddRect(a, b, sel ? col : Alpha(col, 150), 0, 0, sel ? 2.5f : 1.0f);
+                // La seleccionada se marca solo con el borde (con un filo oscuro para que se vea sobre
+                // cualquier imagen) y los tiradores: nada encima de la imagen que cambie su contraste.
+                if (sel) {
+                    dl->AddRect(ImVec2(a.x - 1, a.y - 1), ImVec2(b.x + 1, b.y + 1), IM_COL32(0, 0, 0, 200), 0, 0, 5.0f);
+                    dl->AddRect(a, b, col, 0, 0, 2.5f);
+                } else {
+                    dl->AddRect(a, b, Alpha(col, 150), 0, 0, 1.0f);
+                }
                 std::string lab = LayerLabel(l);
                 if (l.rotation) lab += "  " + std::to_string(l.rotation) + "°";
                 ImVec2 ts = ImGui::CalcTextSize(lab.c_str());
