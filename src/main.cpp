@@ -8,11 +8,14 @@
 //    de todos los layouts hacen referencia a entradas, no a conectores.
 //  - Salida: un conector DeckLink libre.
 #include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -643,6 +646,38 @@ static void PreviewBox(ID3D11ShaderResourceView* srv, int w, int h, const char* 
     ImGui::Dummy(ImVec2(tw, 0));
 }
 
+// Guarda en el Escritorio el último fotograma de un conector tal cual llega (v210, r210 o UYVY),
+// con formato, tamaño y bytes por línea en el nombre, para analizar la señal fuera de Rotato.
+static void SaveDiagnosticFrame(int c, const std::string& name) {
+    Connector& k = g.conns[c];
+    if (!k.cap) return;
+    char desk[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathA(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, desk))) return;
+    std::string safe;
+    for (char ch : name) safe += (isalnum((unsigned char)ch) || ch == '-') ? ch : '_';
+    if (safe.empty()) safe = "entrada";
+    std::vector<uint8_t> data;  // se copia y se escribe fuera del cerrojo de la captura
+    int w = 0, h = 0, rb = 0, fmt = 0;
+    k.cap->WithLatestFrame(0, [&](const uint8_t* p, int fw, int fh, int frb, bool, int ffmt) {
+        data.assign(p, p + (size_t)frb * fh);
+        w = fw; h = fh; rb = frb; fmt = ffmt;
+    });
+    if (data.empty()) return;
+    const char* f = fmt == 2 ? "r210" : fmt == 1 ? "v210" : "uyvy";
+    char fn[256];
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    snprintf(fn, sizeof(fn), "\\Rotato_%s_%dx%d_%s_rb%d_%02d%02d%02d.raw", safe.c_str(), w, h, f, rb, t.wHour, t.wMinute, t.wSecond);
+    std::string path = std::string(desk) + fn;
+    if (FILE* fp = fopen(path.c_str(), "wb")) {
+        fwrite(data.data(), 1, data.size(), fp);
+        fclose(fp);
+    } else {
+        path.clear();
+    }
+    if (!path.empty()) ShellExecuteA(nullptr, "open", "explorer.exe", ("/select,\"" + path + "\"").c_str(), nullptr, SW_SHOWNORMAL);
+}
+
 // Estado corto de una entrada: texto y color.
 static std::string SlotStatus(int s, ImVec4& col) {
     const int s_slot = s;
@@ -668,7 +703,7 @@ static std::string SlotStatus(int s, ImVec4& col) {
             if (!k.cap->TenBit()) s += "  ·  capturando en 8 bits";
             else if (st.contentBits == 8) s += "  ·  10 bits (contenido de 8)";
             else if (st.contentBits == 10) s += "  ·  10 bits";
-            else if (st.signalBits) s += "  ·  " + std::to_string(st.signalBits) + " bits";
+            else if (st.signalBits) s += "  ·  " + std::to_string(st.signalBits) + " bits (sin medir)";
             return s;
         }
         col = kAmber;
@@ -781,6 +816,12 @@ static void InputsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
                 }
                 if (stt.signal && stt.contentBits == 8)
                     Hint("La señal SDI va en 10 bits, pero lo que llega solo usa 8: el equipo de origen está sacando 8 bits.");
+                if (stt.signal && stt.contentBits == 0 && g.conns[c].cap->TenBit())
+                    Hint("Profundidad del contenido sin medir: la imagen tiene muy pocos valores distintos "
+                         "(barras, plano liso). Se mide en cuanto haya una imagen normal.");
+                if (stt.signal && ImGui::SmallButton("Guardar fotograma de diagnóstico")) SaveDiagnosticFrame(c, ic.name);
+                Tip("Guarda en el Escritorio el fotograma tal y como llega de la tarjeta, sin procesar, para "
+                    "analizar la señal (niveles, profundidad...). No afecta a la salida.");
                 if (stt.signal && g.out && g.outFps > 0 && std::fabs(stt.fps - g.outFps) > 0.01)
                     Wrapped(kAmber, "Cadencia distinta a la salida: se repiten o descartan fotogramas.");
             }
