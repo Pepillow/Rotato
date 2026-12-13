@@ -205,8 +205,11 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
             g.demoUploaded = true;
         }
         for (auto& [c, in] : caps) {
+            bool full = false;  // niveles RGB de la entrada que usa este conector
+            for (auto& [s, ic] : slots)
+                if (ic.device == c) full = ic.rgbFull;
             g.seqs[c] = in->WithLatestFrame(g.seqs[c], [&](const uint8_t* p, int w, int h, int rb, bool il, int fmt) {
-                g.comp.UploadInput(c, p, w, h, rb, il, fmt);
+                g.comp.UploadInput(c, p, w, h, rb, il, fmt, full);
             });
         }
         std::vector<LayerDraw> draws;
@@ -523,6 +526,12 @@ static void Tip(const char* text) {
     }
 }
 
+// Nombre de un ajuste encima de su control, con aire respecto al anterior.
+static void Field(const char* label) {
+    ImGui::Dummy(ImVec2(0, 4 * g.dpi));
+    ImGui::TextDisabled("%s", label);
+}
+
 static void Section(const char* title) {
     ImGui::Spacing();
     if (gFontBold) ImGui::PushFont(gFontBold);
@@ -688,13 +697,15 @@ static void InputsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         } else {
             char buf[64];
             snprintf(buf, sizeof(buf), "%s", ic.name.c_str());
+            Field("Nombre");
             ImGui::SetNextItemWidth(-1);
-            if (ImGui::InputTextWithHint("##nombre", "Nombre, p. ej. Cam A", buf, sizeof(buf))) {
+            if (ImGui::InputTextWithHint("##nombre", "p. ej. Cam A", buf, sizeof(buf))) {
                 ic.name = buf;
                 SanitizeName(ic.name);
                 MarkDirty();
             }
             int c = (ic.device >= 0 && ic.device < (int)g.conns.size()) ? ic.device : -1;
+            Field("Conector");
             ImGui::SetNextItemWidth(-1);
             if (ImGui::BeginCombo("##conector", c >= 0 ? g.conns[c].info.name.c_str() : "Elegir conector...")) {
                 if (ImGui::Selectable("Ninguno", c < 0)) { ic.device = -1; MarkDirty(); }
@@ -731,6 +742,17 @@ static void InputsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
             if (c >= 0 && g.conns[c].cap) {
                 auto stt = g.conns[c].cap->GetStatus();
                 if (!stt.note.empty()) Wrapped(kAmber, "%s", stt.note.c_str());
+                if (stt.sampling == "RGB 4:4:4") {
+                    Field("Niveles RGB");
+                    int lv = ic.rgbFull ? 1 : 0;
+                    const char* lvs[] = {"Vídeo (64-940)", "Datos (0-1023)"};
+                    ImGui::SetNextItemWidth(-1);
+                    if (ImGui::Combo("##niveles", &lv, lvs, 2)) { ic.rgbFull = lv == 1; MarkDirty(); }
+                    Tip("Cómo codifica el equipo de origen la señal RGB. Lo normal en SDI es Vídeo. Si los negros se ven "
+                        "aplastados y los blancos quemados, prueba Datos; si se ve lavada, Vídeo.");
+                    if (stt.rgbLooksFull && !ic.rgbFull)
+                        Wrapped(kAmber, "La imagen tiene valores fuera de 64-940: probablemente llega en niveles de datos.");
+                }
                 if (stt.signal && stt.contentBits == 8)
                     Hint("La señal SDI va en 10 bits, pero lo que llega solo usa 8: el equipo de origen está sacando 8 bits.");
                 if (stt.signal && g.out && g.outFps > 0 && std::fabs(stt.fps - g.outFps) > 0.01)
@@ -763,6 +785,7 @@ static void OutputSection() {
     ImGui::Spacing();
     Section("Salida");
     int c = (g.ui.output.device >= 0 && g.ui.output.device < (int)g.conns.size()) ? g.ui.output.device : -1;
+    Field("Conector");
     ImGui::SetNextItemWidth(-1);
     if (ImGui::BeginCombo("##salida", c >= 0 ? g.conns[c].info.name.c_str() : "Elegir conector de salida...")) {
         if (ImGui::Selectable("Ninguno", c < 0)) {
@@ -789,8 +812,9 @@ static void OutputSection() {
         ImGui::EndCombo();
     }
     const char* cur = g.ui.output.mode == "auto" ? "Automático" : g.ui.output.mode.c_str();
+    Field("Formato");
     ImGui::SetNextItemWidth(-1);
-    if (ImGui::BeginCombo("##formato", (std::string("Formato: ") + cur).c_str())) {
+    if (ImGui::BeginCombo("##formato", cur)) {
         if (ImGui::Selectable("Automático (como la primera entrada con señal)", g.ui.output.mode == "auto")) {
             g.ui.output.mode = "auto";
             MarkDirty();
@@ -812,28 +836,27 @@ static void OutputSection() {
     if (g.openQuality >= 0) { ImGui::SetNextItemOpen(g.openQuality == 1); g.openQuality = -1; }
     if (ImGui::CollapsingHeader("Calidad de la salida")) {
         ImGui::PushItemWidth(-1);
-        const char* names[] = {"Escalado: Lanczos-3 (6 taps)", "Escalado: Lanczos-4 (8 taps, más nítido)", "Escalado: Píxel exacto"};
+        Field("Escalado");
+        const char* names[] = {"Lanczos-3 (6 taps)", "Lanczos-4 (8 taps, más nítido)", "Píxel exacto"};
         const int map[] = {0, 2, 1};  // orden en la lista -> valor guardado
         int curIdx = g.ui.output.scaler == 2 ? 1 : g.ui.output.scaler == 1 ? 2 : 0;
         if (ImGui::Combo("##escalado", &curIdx, names, 3)) { g.ui.output.scaler = map[curIdx]; MarkDirty(); }
         Tip(g.ui.output.scaler == 1
                  ? "Sin interpolar: cada píxel se repite. Ideal para ampliar x2 exacto (1080 a 2160) y juzgar el foco."
                  : "Filtro sinc multi-tap: al reducir conserva el detalle sin aliasing; al ampliar, transiciones limpias.");
-        ImGui::Spacing();
-        ImGui::TextUnformatted("Anti-ringing");
+        Field("Anti-ringing");
         ImGui::BeginDisabled(g.ui.output.scaler == 1);
         if (ImGui::SliderFloat("##antiring", &g.ui.output.antiRing, 0, 1, "%.2f")) MarkDirty();
         ImGui::EndDisabled();
         Tip(g.ui.output.scaler == 1 ? "No aplica con píxel exacto (no hay interpolación ni halos)."
                                      : "Solo actúa al AMPLIAR (1080 en salida 4K, recortes con zoom): quita el halo fino que el filtro "
                                        "deja junto a los bordes de mucho contraste. Se aprecia con la Lupa.");
-        ImGui::Spacing();
-        ImGui::TextUnformatted("Pre-enfoque");
+        Field("Pre-enfoque");
         if (ImGui::SliderFloat("##preenfoque", &g.ui.output.sharpen, 0, 2, "%.2f")) MarkDirty();
         Tip("Enfoca la salida para compensar el reescalado de un monitor 4K que recibe 1080. Se ve con la Lupa.");
-        ImGui::Spacing();
+        Field("Profundidad");
         int bits = g.ui.output.tenBit ? 0 : 1;
-        const char* bitNames[] = {"Profundidad: 10 bits", "Profundidad: 8 bits"};
+        const char* bitNames[] = {"10 bits", "8 bits"};
         if (ImGui::Combo("##bits", &bits, bitNames, 2)) {
             g.ui.output.tenBit = bits == 0;
             MarkDirty();
@@ -845,8 +868,7 @@ static void OutputSection() {
             });
         }
         Tip("10 bits en entrada y salida: sin bandas en degradados. Mismo retardo; solo un 33 % más de datos por fotograma.");
-        ImGui::Spacing();
-        ImGui::TextUnformatted("Preroll (latencia)");
+        Field("Preroll (latencia)");
         int pr = g.ui.output.preroll;
         if (ImGui::SliderInt("##preroll", &pr, 1, 4)) {
             g.ui.output.preroll = pr;
@@ -1432,15 +1454,16 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LayerColor(l)));
         Section(("Capa " + std::to_string(l.id)).c_str());
         ImGui::PopStyleColor();
+        ImGui::PushItemWidth(-1);
+        Field("Entrada");
         std::string curIn = g.ui.inputs.count(l.input) ? SlotName(l.input) : SlotName(l.input) + " (no creada)";
-        if (ImGui::BeginCombo("Entrada", curIn.c_str())) {
+        if (ImGui::BeginCombo("##entradaCapa", curIn.c_str())) {
             for (auto& [s, ic] : g.ui.inputs)
                 if (ImGui::Selectable(SlotName(s).c_str(), s == l.input)) { l.input = s; MarkDirty(); }
             if (g.ui.inputs.empty()) ImGui::TextDisabled("Crea entradas en el panel izquierdo.");
             ImGui::EndCombo();
         }
-        ImGui::TextUnformatted("Rotación");
-        ImGui::SameLine(ImGui::GetFontSize() * 5.5f);
+        Field("Rotación");
         float rb = (ImGui::GetContentRegionAvail().x - st.ItemSpacing.x * 3) / 4;
         for (int r : {0, 90, 180, 270}) {
             char lab[16];
@@ -1448,16 +1471,22 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
             if (ToggleButton(lab, l.rotation == r, ImVec2(rb, 0))) { l.rotation = r; MarkDirty(); }
             if (r != 270) ImGui::SameLine();
         }
+        Field("Encaje");
         int fit = (int)l.fit;
         const char* fits[] = {"Encajar entera", "Llenar (recorta)", "Estirar"};
-        if (ImGui::Combo("Encaje", &fit, fits, 3)) { l.fit = (FitMode)fit; MarkDirty(); }
+        if (ImGui::Combo("##encaje", &fit, fits, 3)) { l.fit = (FitMode)fit; MarkDirty(); }
+        Tip("Encajar: la imagen entera, sin deformar (con bandas si hace falta). Llenar: ocupa toda la celda recortando lo "
+            "que sobra. Estirar: ocupa la celda deformando.");
+        Field("Posición y tamaño  (X, Y, ancho, alto en %)");
         float pct[4] = {l.cell[0] * 100, l.cell[1] * 100, l.cell[2] * 100, l.cell[3] * 100};
-        if (ImGui::DragFloat4("X Y An Al %", pct, 0.1f, 0, 100, "%.1f")) {
+        if (ImGui::DragFloat4("##posicion", pct, 0.1f, 0, 100, "%.1f")) {
             for (int k = 0; k < 4; ++k) l.cell[k] = pct[k] / 100;
             ClampCell(l.cell);
             MarkDirty();
         }
+        ImGui::PopItemWidth();
 
+        Field("Zona de la entrada");
         if (ImGui::Button("Dividir...", ImVec2(b3, 0))) ImGui::OpenPopup("dividir");
         Tip("Separa en capas las cámaras que vienen juntas en esta entrada (p. ej. un multiview de Livegrade), "
             "cada una con su recorte.");
@@ -1921,6 +1950,25 @@ static void RunRenderChecks(SelfTest& st) {
         }
         st.Check(IsColor(buf.data(), RB, 400, 500, 1, 0, 0) && IsColor(buf.data(), RB, 1500, 500, 0, 1, 0),
                  "entrada RGB 4:4:4 10 bits se lee correctamente");
+        // Niveles de datos: 0-1023 debe dar el mismo resultado que 64-940 en niveles de vídeo; un gris medio
+        // en datos (512) interpretado como vídeo saldría distinto.
+        for (int y = 0; y < H; ++y) {
+            uint8_t* row = &in[(size_t)y * RBR];
+            for (int x = 0; x < W; ++x) {
+                uint32_t R = x < W / 2 ? 1023 : 0, G = x < W / 2 ? 0 : 1023, B = 0;
+                uint32_t v = R << 20 | G << 10 | B;
+                row[x * 4 + 0] = v >> 24; row[x * 4 + 1] = v >> 16; row[x * 4 + 2] = v >> 8; row[x * 4 + 3] = v;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g.gpu);
+            g.comp.UploadInput(15, in.data(), W, H, RBR, false, 2, true);
+            LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
+            RenderOptions o;
+            g.comp.Render({d}, o, buf.data(), RB);
+        }
+        st.Check(IsColor(buf.data(), RB, 400, 500, 1, 0, 0) && IsColor(buf.data(), RB, 1500, 500, 0, 1, 0),
+                 "entrada RGB en niveles de datos (0-1023) se lee correctamente");
     }
 
     // Configuración: guardar y volver a leer sin perder nada (capas con número, plantillas, recortes...)

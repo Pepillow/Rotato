@@ -318,7 +318,29 @@ HRESULT InputDevice::VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame, IDe
         if (total) measured = (lsb * 1000 / total) >= 5 ? 10 : 8;  // >0,5 % de muestras con bits bajos
     }
 
+    // RGB: ¿niveles de datos? Muchas muestras fuera de 64-940 lo delatan.
+    int looksFull = -1;
+    if (fmt == 2 && (status_.frames % 25) == 0) {
+        const uint8_t* p = acc.Bytes();
+        size_t out = 0, total = 0;
+        for (int y = 0; y < h; y += 16) {
+            const uint8_t* row = p + (size_t)y * rb;
+            for (int x = 0; x < w; x += 4) {
+                const uint8_t* q = row + x * 4;
+                uint32_t v = (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3];
+                for (int s = 0; s < 3; ++s) {
+                    uint32_t c = (v >> (s * 10)) & 1023;
+                    out += c < 48 || c > 956;
+                    ++total;
+                }
+            }
+        }
+        if (total) looksFull = out * 1000 / total >= 20;  // >2 % de muestras
+    }
+
     std::lock_guard<std::mutex> lk(mtx_);
+    if (looksFull >= 0) status_.rgbLooksFull = looksFull == 1;
+    if (fmt != 2) status_.rgbLooksFull = false;
     if (measured) status_.contentBits = measured;
     if (fmt == 0) status_.contentBits = 0;
     fmt_ = fmt;

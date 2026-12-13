@@ -31,7 +31,8 @@ public:
 
     // Sube un fotograma de la entrada 'slot' y lo convierte a RGB en GPU.
     // fmt: 0 = UYVY 8 bits, 1 = v210 (YUV 4:2:2 10 bits), 2 = r210 (RGB 4:4:4 10 bits).
-    bool UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, int fmt = 0);
+    bool UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, int fmt = 0,
+                     bool rgbFull = false);
     bool HasInput(int slot) const;
     void InputSize(int slot, int& w, int& h) const;
 

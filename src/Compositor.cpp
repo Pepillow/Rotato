@@ -7,7 +7,7 @@
 
 template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
-struct DecodeCB { int32_t size[2]; int32_t interlaced; int32_t words; };
+struct DecodeCB { int32_t size[2]; int32_t interlaced; int32_t words; int32_t full; int32_t pad[3]; };
 struct LayerCB { float dest[4]; float crop[4]; float size[2]; float kscale[2]; int32_t rotation; int32_t scaler; float antiRing; float pad; };
 struct EncodeCB { int32_t size[2]; float sharpen; float pad; };
 
@@ -198,7 +198,7 @@ static void SetViewport(ID3D11DeviceContext* ctx, int w, int h) {
     ctx->RSSetViewports(1, &vp);
 }
 
-bool Compositor::UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, int fmt) {
+bool Compositor::UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, int fmt, bool rgbFull) {
     if (w <= 0 || h <= 0 || (w & 1)) return false;
     if (!EnsureInput(slot, w, h, fmt, rowBytes)) return false;
     InputTex& t = inputs_[slot];
@@ -210,7 +210,7 @@ bool Compositor::UploadInput(int slot, const uint8_t* data, int w, int h, int ro
         memcpy((uint8_t*)m.pData + (size_t)y * m.RowPitch, data + (size_t)y * rowBytes, lineBytes);
     ctx_->Unmap(t.upload, 0);
 
-    DecodeCB cb = {{w, h}, interlaced ? 1 : 0, t.words};
+    DecodeCB cb = {{w, h}, interlaced ? 1 : 0, t.words, rgbFull ? 1 : 0, {0, 0, 0}};
     UpdateCB(cbDecode_, cb);
     ResetState();
     ctx_->RSSetState(rsNoScissor_);

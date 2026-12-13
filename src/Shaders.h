@@ -18,6 +18,8 @@ cbuffer DecodeCB : register(b0) {
     int2 gSrcSize;
     int  gInterlaced;
     int  gWords;      // v210: palabras de 32 bits por línea
+    int  gFull;       // r210: 1 = niveles de datos (0-1023), 0 = vídeo (64-940)
+    int3 gPad0;
 };
 
 float3 YuvToRgb(float y, float u, float v) {
@@ -109,7 +111,7 @@ float3 FetchR210(int2 p) {
     uint v = gR210.Load(int3(p, 0));
     v = (v >> 24) | ((v >> 8) & 0xff00) | ((v << 8) & 0xff0000) | (v << 24);  // big-endian -> little-endian
     float3 c = float3((v >> 20) & 1023, (v >> 10) & 1023, v & 1023);
-    return (c - 64.0) / 876.0;
+    return gFull != 0 ? c / 1023.0 : (c - 64.0) / 876.0;
 }
 
 float4 PSDecodeR210(float4 pos : SV_Position) : SV_Target {

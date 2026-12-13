@@ -109,6 +109,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             InputConfig& in = c.inputs[sectionId];
             if (key == "device") in.device = atoi(val.c_str());
             else if (key == "name") in.name = val;
+            else if (key == "levels") in.rgbFull = Lower(val) == "full";
             else if (key == "crop") {
                 std::istringstream ss(val);
                 if (!(ss >> in.crop[0] >> in.crop[1] >> in.crop[2] >> in.crop[3])) {
@@ -228,7 +229,8 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     for (auto& [id, in] : c.inputs) {
         fprintf(f, "[input %d]\ndevice = %d\n", id, in.device);
         if (!in.name.empty()) fprintf(f, "name = %s\n", in.name.c_str());
-        fprintf(f, "crop = %.5f %.5f %.5f %.5f\n\n", in.crop[0], in.crop[1], in.crop[2], in.crop[3]);
+        fprintf(f, "crop = %.5f %.5f %.5f %.5f\nlevels = %s\n\n", in.crop[0], in.crop[1], in.crop[2], in.crop[3],
+                in.rgbFull ? "full" : "video");
     }
     auto writeLayer = [&](const char* key, const LayerConfig& l) {
         fprintf(f, "%s = %d  %.5f %.5f %.5f %.5f  rot=%d %s id=%d", key, l.input, l.cell[0], l.cell[1], l.cell[2],

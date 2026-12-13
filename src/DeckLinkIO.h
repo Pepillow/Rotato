@@ -56,6 +56,7 @@ public:
         std::string sampling;     // "YUV 4:2:2" o "RGB 4:4:4", si la tarjeta lo ha detectado
         int signalBits = 0;       // profundidad que declara la señal (8/10/12), 0 = no informada
         int contentBits = 0;      // profundidad real del contenido medida en la imagen (8 o 10), 0 = sin medir
+        bool rgbLooksFull = false;// RGB con muchos valores fuera de 64-940: probablemente niveles de datos
     };
     Status GetStatus();
 
