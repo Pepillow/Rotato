@@ -29,8 +29,9 @@ public:
     bool OutputTenBit() const { return outTen_; }
     static int V210RowBytes(int w) { return ((w + 47) / 48) * 128; }
 
-    // Sube un fotograma (UYVY 8 bits o v210 10 bits) de la entrada 'slot' y lo convierte a RGB en GPU.
-    bool UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, bool ten = false);
+    // Sube un fotograma de la entrada 'slot' y lo convierte a RGB en GPU.
+    // fmt: 0 = UYVY 8 bits, 1 = v210 (YUV 4:2:2 10 bits), 2 = r210 (RGB 4:4:4 10 bits).
+    bool UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, int fmt = 0);
     bool HasInput(int slot) const;
     void InputSize(int slot, int& w, int& h) const;
 
@@ -48,7 +49,7 @@ public:
 private:
     struct InputTex {
         int w = 0, h = 0, words = 0;
-        bool ten = false;
+        int fmt = 0;
         ID3D11Texture2D* upload = nullptr;          // UYVY (RGBA8, w/2 x h), dinámica
         ID3D11ShaderResourceView* uploadSRV = nullptr;
         ID3D11Texture2D* rgb = nullptr;             // RGBA16F, w x h
@@ -56,7 +57,7 @@ private:
         ID3D11ShaderResourceView* rgbSRV = nullptr;
         void Release();
     };
-    bool EnsureInput(int slot, int w, int h, bool ten, int rowBytes);
+    bool EnsureInput(int slot, int w, int h, int fmt, int rowBytes);
     void ResetState();
     template <class T> void UpdateCB(ID3D11Buffer* cb, const T& data);
     void ReleaseOutput();
@@ -69,6 +70,7 @@ private:
     ID3D11PixelShader* psEncode_ = nullptr;
     ID3D11PixelShader* psPreview_ = nullptr;
     ID3D11PixelShader* psDecodeV210_ = nullptr;
+    ID3D11PixelShader* psDecodeR210_ = nullptr;
     ID3D11PixelShader* psEncodeV210_ = nullptr;
     bool outTen_ = false;
     ID3D11Buffer* cbDecode_ = nullptr;

@@ -256,10 +256,8 @@ HRESULT InputDevice::VideoInputFormatChanged(BMDVideoInputFormatChangedEvents ev
         status_.signalBits = (flags & bmdDetectedVideoInput12BitDepth) ? 12
                              : (flags & bmdDetectedVideoInput10BitDepth) ? 10
                              : (flags & bmdDetectedVideoInput8BitDepth) ? 8 : status_.signalBits;
-        status_.note = (flags & bmdDetectedVideoInputRGB444)
-                           ? "La señal llega en RGB 4:4:4. Rotato espera YUV 4:2:2: cámbialo en el equipo de origen "
-                             "(en DaVinci, desactiva \"Use 4:4:4 SDI\")."
-                           : "";
+        status_.note.clear();
+        rgb_ = (flags & bmdDetectedVideoInputRGB444) != 0;  // RGB 4:4:4: se captura en RGB, no hay que tocar el origen
     }
     if (events & (bmdVideoInputDisplayModeChanged | bmdVideoInputFieldDominanceChanged |
                   bmdVideoInputColorspaceChanged)) {
@@ -298,13 +296,15 @@ HRESULT InputDevice::VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame, IDe
 
     const int w = (int)frame->GetWidth(), h = (int)frame->GetHeight();
     const int rb = (int)frame->GetRowBytes();
+    const BMDPixelFormat pf = frame->GetPixelFormat();
+    const int fmt = pf == bmdFormat10BitRGB ? 2 : pf == bmdFormat10BitYUV ? 1 : 0;
     FrameAccess acc(frame, false);
     if (!acc.Bytes()) return S_OK;
 
     // Profundidad real del contenido: un origen de 8 bits llega por SDI con los dos bits
     // bajos de cada muestra a cero. Se mide de vez en cuando sobre unas cuantas líneas.
     int measured = 0;
-    if (ten_ && (status_.frames % 25) == 0) {
+    if (fmt == 1 && (status_.frames % 25) == 0) {
         const uint8_t* p = acc.Bytes();
         size_t lsb = 0, total = 0;
         for (int y = 0; y < h; y += 32) {
@@ -320,7 +320,8 @@ HRESULT InputDevice::VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame, IDe
 
     std::lock_guard<std::mutex> lk(mtx_);
     if (measured) status_.contentBits = measured;
-    if (!ten_) status_.contentBits = 0;
+    if (fmt == 0) status_.contentBits = 0;
+    fmt_ = fmt;
     buf_.resize((size_t)rb * h);
     memcpy(buf_.data(), acc.Bytes(), buf_.size());
     w_ = w; h_ = h; rowBytes_ = rb;
@@ -337,9 +338,9 @@ InputDevice::Status InputDevice::GetStatus() {
 }
 
 uint64_t InputDevice::WithLatestFrame(uint64_t lastSeq,
-                                      const std::function<void(const uint8_t*, int, int, int, bool, bool)>& f) {
+                                      const std::function<void(const uint8_t*, int, int, int, bool, int)>& f) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (seq_ != lastSeq && !buf_.empty()) f(buf_.data(), w_, h_, rowBytes_, interlaced_, ten_);
+    if (seq_ != lastSeq && !buf_.empty()) f(buf_.data(), w_, h_, rowBytes_, interlaced_, fmt_);
     return seq_;
 }
 

@@ -59,10 +59,11 @@ public:
     };
     Status GetStatus();
 
-    // Llama a f(datos, ancho, alto, rowBytes, entrelazado, 10 bits) si hay un fotograma
-    // más nuevo que 'lastSeq'. Devuelve el número de secuencia actual.
+    // Llama a f(datos, ancho, alto, rowBytes, entrelazado, formato) si hay un fotograma
+    // más nuevo que 'lastSeq'. formato: 0 = UYVY 8 bits, 1 = v210 (YUV 10 bits), 2 = r210 (RGB 10 bits).
+    // Devuelve el número de secuencia actual.
     uint64_t WithLatestFrame(uint64_t lastSeq,
-                             const std::function<void(const uint8_t*, int, int, int, bool, bool)>& f);
+                             const std::function<void(const uint8_t*, int, int, int, bool, int)>& f);
     bool TenBit() const { return ten_; }
 
     int Slot() const { return slot_; }
@@ -88,7 +89,9 @@ private:
     IDeckLink* dl_ = nullptr;
     IDeckLinkInput* in_ = nullptr;
     bool ten_ = true;
-    BMDPixelFormat PixFmt() const { return ten_ ? bmdFormat10BitYUV : bmdFormat8BitYUV; }
+    bool rgb_ = false;   // la señal llega en RGB 4:4:4: se captura en RGB 10 bits
+    int fmt_ = 0;        // formato del fotograma guardado en buf_
+    BMDPixelFormat PixFmt() const { return rgb_ ? bmdFormat10BitRGB : ten_ ? bmdFormat10BitYUV : bmdFormat8BitYUV; }
 
     std::mutex mtx_;
     std::vector<uint8_t> buf_;

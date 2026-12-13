@@ -24,6 +24,7 @@ struct LayerConfig {
     float crop[4] = {0, 0, 1, 1};
     int id = 0;                    // número fijo de la capa dentro del layout ("Capa 3"), da su color
     bool cropLock = true;          // el recorte mantiene la proporción de la imagen (zoom sin deformar)
+    bool cropOn = true;            // recorte activo (al desactivarlo se recuerda para volver a activarlo)
 };
 
 struct LayoutConfig {

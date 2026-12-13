@@ -28,6 +28,7 @@
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
+#include "imgui_internal.h"  // orden visual de las pestañas reordenables
 
 #include "Compositor.h"
 #include "Config.h"
@@ -204,8 +205,8 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
             g.demoUploaded = true;
         }
         for (auto& [c, in] : caps) {
-            g.seqs[c] = in->WithLatestFrame(g.seqs[c], [&](const uint8_t* p, int w, int h, int rb, bool il, bool ten) {
-                g.comp.UploadInput(c, p, w, h, rb, il, ten);
+            g.seqs[c] = in->WithLatestFrame(g.seqs[c], [&](const uint8_t* p, int w, int h, int rb, bool il, int fmt) {
+                g.comp.UploadInput(c, p, w, h, rb, il, fmt);
             });
         }
         std::vector<LayerDraw> draws;
@@ -432,7 +433,7 @@ static void ApplyStyle(float dpi) {
     ImGuiStyle& s = ImGui::GetStyle();
     s.WindowRounding = 0; s.ChildRounding = 10; s.FrameRounding = 6; s.PopupRounding = 8;
     s.GrabRounding = 6; s.TabRounding = 6; s.ScrollbarRounding = 6;
-    s.WindowPadding = ImVec2(14, 12); s.FramePadding = ImVec2(10, 6); s.ItemSpacing = ImVec2(8, 8);
+    s.WindowPadding = ImVec2(14, 12); s.FramePadding = ImVec2(8, 4); s.ItemSpacing = ImVec2(8, 6);
     s.ItemInnerSpacing = ImVec2(6, 4); s.CellPadding = ImVec2(6, 4);
     s.ChildBorderSize = 0; s.FrameBorderSize = 0; s.WindowBorderSize = 0; s.PopupBorderSize = 1;
     s.ScrollbarSize = 10; s.GrabMinSize = 10; s.TabBorderSize = 0;
@@ -509,6 +510,17 @@ static void Hint(const char* text) {
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     ImGui::TextWrapped("%s", text);
     ImGui::PopStyleColor();
+}
+
+// Explicación en un recuadro al pasar el ratón por el control anterior (igual en toda la interfaz).
+static void Tip(const char* text) {
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::BeginTooltip();
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 22);
+        ImGui::TextUnformatted(text);
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
 }
 
 static void Section(const char* title) {
@@ -804,7 +816,7 @@ static void OutputSection() {
         const int map[] = {0, 2, 1};  // orden en la lista -> valor guardado
         int curIdx = g.ui.output.scaler == 2 ? 1 : g.ui.output.scaler == 1 ? 2 : 0;
         if (ImGui::Combo("##escalado", &curIdx, names, 3)) { g.ui.output.scaler = map[curIdx]; MarkDirty(); }
-        Hint(g.ui.output.scaler == 1
+        Tip(g.ui.output.scaler == 1
                  ? "Sin interpolar: cada píxel se repite. Ideal para ampliar x2 exacto (1080 a 2160) y juzgar el foco."
                  : "Filtro sinc multi-tap: al reducir conserva el detalle sin aliasing; al ampliar, transiciones limpias.");
         ImGui::Spacing();
@@ -812,13 +824,13 @@ static void OutputSection() {
         ImGui::BeginDisabled(g.ui.output.scaler == 1);
         if (ImGui::SliderFloat("##antiring", &g.ui.output.antiRing, 0, 1, "%.2f")) MarkDirty();
         ImGui::EndDisabled();
-        Hint(g.ui.output.scaler == 1 ? "No aplica con píxel exacto (no hay interpolación ni halos)."
+        Tip(g.ui.output.scaler == 1 ? "No aplica con píxel exacto (no hay interpolación ni halos)."
                                      : "Solo actúa al AMPLIAR (1080 en salida 4K, recortes con zoom): quita el halo fino que el filtro "
                                        "deja junto a los bordes de mucho contraste. Se aprecia con la Lupa.");
         ImGui::Spacing();
         ImGui::TextUnformatted("Pre-enfoque");
         if (ImGui::SliderFloat("##preenfoque", &g.ui.output.sharpen, 0, 2, "%.2f")) MarkDirty();
-        Hint("Enfoca la salida para compensar el reescalado de un monitor 4K que recibe 1080. Se ve con la Lupa.");
+        Tip("Enfoca la salida para compensar el reescalado de un monitor 4K que recibe 1080. Se ve con la Lupa.");
         ImGui::Spacing();
         int bits = g.ui.output.tenBit ? 0 : 1;
         const char* bitNames[] = {"Profundidad: 10 bits", "Profundidad: 8 bits"};
@@ -832,7 +844,7 @@ static void OutputSection() {
                 if (!g.out) { std::lock_guard<std::mutex> lk(g.gpu); std::string e; g.comp.SetOutputSize(g.comp.OutputWidth(), g.comp.OutputHeight(), g.ui.output.tenBit, e); }
             });
         }
-        Hint("10 bits en entrada y salida: sin bandas en degradados. Mismo retardo; solo un 33 % más de datos por fotograma.");
+        Tip("10 bits en entrada y salida: sin bandas en degradados. Mismo retardo; solo un 33 % más de datos por fotograma.");
         ImGui::Spacing();
         ImGui::TextUnformatted("Preroll (latencia)");
         int pr = g.ui.output.preroll;
@@ -841,7 +853,7 @@ static void OutputSection() {
             MarkDirty();
             g.pending.push_back([] { StartOutput(); });
         }
-        Hint("Fotogramas en cola en la tarjeta. 2 = baja latencia; súbelo a 3 si aparecen fotogramas tardíos.");
+        Tip("Fotogramas en cola en la tarjeta. 2 = baja latencia; súbelo a 3 si aparecen fotogramas tardíos.");
         ImGui::PopItemWidth();
     }
     if (!g.driverVer.empty()) {
@@ -858,7 +870,7 @@ static void LeftPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
 // ============================================================ editor (centro)
 static std::string LayerLabel(const LayerConfig& l) {
     std::string s = "Capa " + std::to_string(l.id) + " · " + SlotShort(l.input);
-    if (l.cropMode) s += " (recorte)";
+    if (l.cropMode && l.cropOn) s += " (recorte)";
     return s;
 }
 
@@ -1015,8 +1027,11 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     // Barra bajo el lienzo
     ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + size.y + ImGui::GetStyle().ItemSpacing.y));
     ImGui::Checkbox("Imantar a rejilla", &g.snap);
+    Tip("Al mover o redimensionar, las capas se ajustan a mitades, tercios, cuartos y sextos.");
     ImGui::SameLine();
     ImGui::Checkbox("Lupa 200 %", &g.loupe);
+    Tip("Muestra la salida al 200 % junto al ratón para ver el detalle fino (foco, escalado, pre-enfoque). "
+        "Solo se ve en esta pantalla, nunca en la salida SDI.");
     std::string info = std::to_string(ow) + "×" + std::to_string(oh);
     float iw = ImGui::CalcTextSize(info.c_str()).x;
     {  // atajos, solo si caben sin pisar la resolución
@@ -1145,9 +1160,8 @@ static void CropEditor(LayerConfig& l, std::vector<ID3D11ShaderResourceView*>& r
         }
         MarkDirty();
     }
-    Hint(l.cropLock ? "El recuadro conserva la forma de la imagen: funciona como un zoom sin deformar. Arrastra el recuadro o "
-                      "sus bordes; clic fuera de él para dibujar uno nuevo."
-                    : "Recuadro libre. Arrastra el recuadro o sus bordes; clic fuera de él para dibujar uno nuevo.");
+    Tip("Activado: el recuadro conserva la forma de la imagen y funciona como un zoom sin deformar. "
+        "Arrastra el recuadro o sus bordes sobre la imagen; clic fuera de él para dibujar uno nuevo.");
     if (ImGui::DragFloat4("Recorte px", l.crop, 1.0f, 0, 8192, "%.0f")) MarkDirty();
     if (ImGui::SmallButton("Imagen completa")) {
         l.crop[0] = l.crop[1] = 0; l.crop[2] = (float)w; l.crop[3] = (float)h;
@@ -1168,6 +1182,8 @@ static void ResetLayout(LayoutConfig& L) {
                 if (cur.id == p.id) {
                     p.input = cur.input;
                     p.cropMode = cur.cropMode;
+                    p.cropOn = cur.cropOn;
+                    p.cropLock = cur.cropLock;
                     memcpy(p.crop, cur.crop, sizeof(p.crop));
                 }
         L.layers = layers;
@@ -1214,6 +1230,7 @@ static void SplitLayer(LayoutConfig& L, int idx, int mode) {
     for (size_t k = 0; k < src.size(); ++k) {
         LayerConfig l = base;
         l.cropMode = 2;
+        l.cropOn = true;
         l.crop[0] = src[k].x; l.crop[1] = src[k].y; l.crop[2] = src[k].w; l.crop[3] = src[k].h;
         l.cell[0] = cells[k].x; l.cell[1] = cells[k].y; l.cell[2] = cells[k].w; l.cell[3] = cells[k].h;
         l.id = k == 0 ? base.id : nextId++;
@@ -1243,7 +1260,7 @@ static void NewLayoutPopup() {
             }
             ImGui::SameLine();
             if (ImGui::SmallButton("x")) del = t;
-            ImGui::SetItemTooltip("Borrar esta plantilla");
+            Tip("Borrar esta plantilla");
             ImGui::PopID();
         }
         if (del >= 0) {
@@ -1315,7 +1332,7 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         L->saved = L->layers;
         MarkDirty();
     }
-    ImGui::SetItemTooltip("Guarda el layout tal como está: será su punto de \"Restablecer\".");
+    Tip("Guarda el layout tal como está: será su punto de \"Restablecer\".");
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(!CanReset(*L) || !mod);
@@ -1324,7 +1341,7 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         g.selLayer = -1;
         MarkDirty();
     }
-    ImGui::SetItemTooltip(!L->saved.empty() ? "Vuelve a la última versión guardada."
+    Tip(!L->saved.empty() ? "Vuelve a la última versión guardada."
                                             : "Vuelve a la plantilla original, conservando entradas y recortes.");
     ImGui::EndDisabled();
     ImGui::SameLine();
@@ -1379,7 +1396,7 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         g.selLayer = (int)L->layers.size() - 1;
         MarkDirty();
     }
-    ImGui::SetItemTooltip("Añadir una capa delante de las demás");
+    Tip("Añadir una capa delante de las demás");
     ImGui::SameLine();
     ImGui::BeginDisabled(g.selLayer < 0 || g.selLayer + 1 >= n);
     if (ImGui::Button("↑", ImVec2(b4, 0))) {
@@ -1387,7 +1404,7 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         ++g.selLayer;
         MarkDirty();
     }
-    ImGui::SetItemTooltip("Subir (más delante)");
+    Tip("Subir (más delante)");
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(g.selLayer <= 0);
@@ -1396,7 +1413,7 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         --g.selLayer;
         MarkDirty();
     }
-    ImGui::SetItemTooltip("Bajar (más detrás)");
+    Tip("Bajar (más detrás)");
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(g.selLayer < 0);
@@ -1405,7 +1422,7 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         g.selLayer = -1;
         MarkDirty();
     }
-    ImGui::SetItemTooltip("Borrar la capa (Supr)");
+    Tip("Borrar la capa (Supr)");
     ImGui::EndDisabled();
 
     // ---- capa seleccionada
@@ -1442,6 +1459,8 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         }
 
         if (ImGui::Button("Dividir...", ImVec2(b3, 0))) ImGui::OpenPopup("dividir");
+        Tip("Separa en capas las cámaras que vienen juntas en esta entrada (p. ej. un multiview de Livegrade), "
+            "cada una con su recorte.");
         if (ImGui::BeginPopup("dividir")) {
             ImGui::TextDisabled("La entrada trae...");
             const char* opts[] = {"2 cámaras lado a lado", "2 lado a lado con bandas negras (16:9)", "2 cámaras arriba y abajo",
@@ -1454,15 +1473,16 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
             ImGui::EndPopup();
         }
         ImGui::SameLine();
-        bool ownCrop = l.cropMode != 0;
+        bool ownCrop = l.cropMode != 0 && l.cropOn;
         if (ImGui::Checkbox("Recortar", &ownCrop)) {
-            if (!ownCrop) l.cropMode = 0;
-            else { l.cropMode = 1; l.crop[0] = l.crop[1] = 0; l.crop[2] = l.crop[3] = 1; }
+            if (!ownCrop) l.cropOn = false;  // se recuerda el recorte para volver a activarlo
+            else if (l.cropMode == 0) { l.cropMode = 1; l.crop[0] = l.crop[1] = 0; l.crop[2] = l.crop[3] = 1; l.cropOn = true; }
+            else l.cropOn = true;
             MarkDirty();
         }
-        Hint("Dividir: separa en capas las cámaras que vienen juntas en esta entrada (p. ej. un multiview de Livegrade). "
-             "Recortar: elige qué zona de la entrada muestra esta capa, por ejemplo para quitar los menús de cámara.");
-        if (g.selLayer < (int)L->layers.size() && L->layers[g.selLayer].cropMode != 0) CropEditor(L->layers[g.selLayer], refs);
+        Tip("Elige qué zona de la entrada muestra esta capa: para separar cámaras de un multiview, quitar los menús "
+            "de cámara o hacer zoom. Al desactivarlo se recuerda el recorte.");
+        if (g.selLayer < (int)L->layers.size() && L->layers[g.selLayer].cropMode != 0 && L->layers[g.selLayer].cropOn) CropEditor(L->layers[g.selLayer], refs);
     }
 
 }
@@ -1477,21 +1497,18 @@ static void TopBar() {
     float tabsW = ImGui::GetContentRegionAvail().x - rbw - st.ItemSpacing.x;
     ImGui::BeginChild("tabs", ImVec2(tabsW, ImGui::GetFrameHeight() + 4), 0,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
-    if (ImGui::BeginTabBar("layouts", ImGuiTabBarFlags_FittingPolicyScroll | ImGuiTabBarFlags_NoTooltip)) {
+    if (ImGui::BeginTabBar("layouts", ImGuiTabBarFlags_Reorderable | ImGuiTabBarFlags_FittingPolicyScroll | ImGuiTabBarFlags_NoTooltip)) {
         int force = g.forceTab;
-        int dragFrom = -1, dragTo = -1, ctxIdx = -1;
+        int ctxIdx = -1;
+        std::vector<std::pair<ImGuiID, int>> tabIds;  // id de la pestaña -> índice del layout
         for (int i = 0; i < (int)g.ui.layouts.size(); ++i) {
             LayoutConfig& L = g.ui.layouts[i];
             char lab[112];
             snprintf(lab, sizeof(lab), "%d  %s%s###L%d", i + 1, L.name.c_str(), Modified(L) ? "  •" : "", L.uid);
             bool open = ImGui::BeginTabItem(lab, nullptr, force == i ? ImGuiTabItemFlags_SetSelected : 0);
-            // Doble clic: renombrar. Arrastrar: reordenar. Clic derecho: menú.
+            tabIds.push_back({ImGui::GetItemID(), i});
+            // Doble clic: renombrar. Clic derecho: menú. Arrastrar: lo hace la propia barra (reordenable).
             if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) g.renameIdx = i;
-            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 6.0f)) {
-                float mx = ImGui::GetMousePos().x;
-                if (mx < ImGui::GetItemRectMin().x && i > 0) { dragFrom = i; dragTo = i - 1; }
-                if (mx > ImGui::GetItemRectMax().x && i + 1 < (int)g.ui.layouts.size()) { dragFrom = i; dragTo = i + 1; }
-            }
             if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) ctxIdx = i;
             if (open) {
                 if (force < 0 && i != g.uiLayout) {
@@ -1503,11 +1520,26 @@ static void TopBar() {
             }
         }
         g.forceTab = -1;
-        if (dragFrom >= 0) {
-            std::swap(g.ui.layouts[dragFrom], g.ui.layouts[dragTo]);
-            if (g.uiLayout == dragFrom) g.uiLayout = dragTo;
-            else if (g.uiLayout == dragTo) g.uiLayout = dragFrom;
-            MarkDirty();
+        // Si se han arrastrado pestañas, aplicar su orden visual a la lista de layouts (y a las teclas 1-9).
+        if (ImGuiTabBar* tb = ImGui::GetCurrentTabBar()) {
+            std::vector<int> order;
+            for (const ImGuiTabItem& t : tb->Tabs)
+                for (auto& [id, idx] : tabIds)
+                    if (t.ID == id) order.push_back(idx);
+            bool changed = order.size() == g.ui.layouts.size();
+            if (changed) {
+                changed = false;
+                for (size_t k = 0; k < order.size(); ++k) changed |= order[k] != (int)k;
+            }
+            if (changed) {
+                int selUid = g.ui.layouts[g.uiLayout].uid;
+                std::vector<LayoutConfig> re;
+                for (int idx : order) re.push_back(g.ui.layouts[idx]);
+                g.ui.layouts = re;
+                for (int k = 0; k < (int)re.size(); ++k)
+                    if (re[k].uid == selUid) g.uiLayout = k;
+                MarkDirty();
+            }
         }
         if (ImGui::TabItemButton("+", ImGuiTabItemFlags_Trailing | ImGuiTabItemFlags_NoTooltip)) ImGui::OpenPopup("nuevo");
         NewLayoutPopup();
@@ -1845,7 +1877,7 @@ static void RunRenderChecks(SelfTest& st) {
         g.comp.SetOutputSize(W, H, true, e);
         {
             std::lock_guard<std::mutex> lk(g.gpu);
-            g.comp.UploadInput(15, in.data(), W, H, RB10, false, true);
+            g.comp.UploadInput(15, in.data(), W, H, RB10, false, 1);
             LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
             RenderOptions o;
             g.comp.Render({d}, o, out.data(), RB10);
@@ -1866,6 +1898,29 @@ static void RunRenderChecks(SelfTest& st) {
         char what[128];
         snprintf(what, sizeof(what), "10 bits: degradado intacto (dif. máx. %d códigos, %d valores que en 8 bits se perderían)", maxd, notMul4);
         st.Check(maxd <= 1 && notMul4 > 10000, what);
+    }
+
+    // RGB 4:4:4 (r210): mitad izquierda roja, mitad derecha verde, debe salir igual.
+    {
+        const int RBR = ((W + 63) / 64) * 256;
+        std::vector<uint8_t> in((size_t)RBR * H, 0);
+        for (int y = 0; y < H; ++y) {
+            uint8_t* row = &in[(size_t)y * RBR];
+            for (int x = 0; x < W; ++x) {
+                uint32_t R = x < W / 2 ? 940 : 64, G = x < W / 2 ? 64 : 940, B = 64;
+                uint32_t v = R << 20 | G << 10 | B;
+                row[x * 4 + 0] = v >> 24; row[x * 4 + 1] = v >> 16; row[x * 4 + 2] = v >> 8; row[x * 4 + 3] = v;  // big-endian
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g.gpu);
+            g.comp.UploadInput(15, in.data(), W, H, RBR, false, 2);
+            LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
+            RenderOptions o;
+            g.comp.Render({d}, o, buf.data(), RB);
+        }
+        st.Check(IsColor(buf.data(), RB, 400, 500, 1, 0, 0) && IsColor(buf.data(), RB, 1500, 500, 0, 1, 0),
+                 "entrada RGB 4:4:4 10 bits se lee correctamente");
     }
 
     // Configuración: guardar y volver a leer sin perder nada (capas con número, plantillas, recortes...)
@@ -2026,10 +2081,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     ImFontConfig fc;
     static const ImWchar ranges[] = {0x0020, 0x00FF, 0x2010, 0x2027, 0x2190, 0x2193, 0};  // latín, guiones, flechas
     if (GetFileAttributesA("C:\\Windows\\Fonts\\segoeui.ttf") != INVALID_FILE_ATTRIBUTES) {
-        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 16.5f * g.dpi, &fc, ranges);
+        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 16.0f * g.dpi, &fc, ranges);
         const char* bold = GetFileAttributesA("C:\\Windows\\Fonts\\seguisb.ttf") != INVALID_FILE_ATTRIBUTES
                                ? "C:\\Windows\\Fonts\\seguisb.ttf" : "C:\\Windows\\Fonts\\segoeuib.ttf";
-        if (GetFileAttributesA(bold) != INVALID_FILE_ATTRIBUTES) gFontBold = io.Fonts->AddFontFromFileTTF(bold, 16.5f * g.dpi, &fc, ranges);
+        if (GetFileAttributesA(bold) != INVALID_FILE_ATTRIBUTES) gFontBold = io.Fonts->AddFontFromFileTTF(bold, 16.0f * g.dpi, &fc, ranges);
     } else {
         io.FontGlobalScale = g.dpi;
     }

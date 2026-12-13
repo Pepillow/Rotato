@@ -100,6 +100,25 @@ float4 PSDecodeV210(float4 pos : SV_Position) : SV_Target {
     return float4(c, 1);
 }
 
+// ---- RGB 4:4:4 10 bits (r210): un píxel por palabra de 32 bits en big-endian,
+// 2 bits libres + R10 + G10 + B10, niveles de vídeo (64-940).
+Texture2D<uint> gR210 : register(t0);
+
+float3 FetchR210(int2 p) {
+    p = clamp(p, int2(0, 0), gSrcSize - 1);
+    uint v = gR210.Load(int3(p, 0));
+    v = (v >> 24) | ((v >> 8) & 0xff00) | ((v << 8) & 0xff0000) | (v << 24);  // big-endian -> little-endian
+    float3 c = float3((v >> 20) & 1023, (v >> 10) & 1023, v & 1023);
+    return (c - 64.0) / 876.0;
+}
+
+float4 PSDecodeR210(float4 pos : SV_Position) : SV_Target {
+    int2 p = int2(pos.xy);
+    float3 c = FetchR210(p);
+    if (gInterlaced != 0) c = 0.5 * c + 0.25 * (FetchR210(p + int2(0, -1)) + FetchR210(p + int2(0, 1)));
+    return float4(c, 1);
+}
+
 // ---------------------------------------------------------------- capas
 // Cada capa se dibuja con scissor = su rectángulo destino. El shader calcula
 // qué punto de la fuente corresponde (rotación + recorte) y lo muestrea.

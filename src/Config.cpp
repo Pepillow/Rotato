@@ -46,6 +46,8 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
             l.id = atoi(tok.c_str() + 3);
         } else if (tok == "free") {
             l.cropLock = false;
+        } else if (tok == "cropoff") {
+            l.cropOn = false;
         } else if (tok == "fit") l.fit = FitMode::Fit;
         else if (tok == "fill") l.fit = FitMode::Fill;
         else if (tok == "stretch") l.fit = FitMode::Stretch;
@@ -153,8 +155,9 @@ bool PlaceLayer(const LayerConfig& layer, const InputConfig& input,
                 int srcW, int srcH, int outW, int outH, LayerPlacement& o) {
     if (srcW <= 0 || srcH <= 0) return false;
     float crop[4];
-    for (int i = 0; i < 4; ++i) crop[i] = layer.cropMode ? layer.crop[i] : input.crop[i];
-    if (layer.cropMode == 2) {  // píxeles -> normalizado
+    const int cm = layer.cropOn ? layer.cropMode : 0;
+    for (int i = 0; i < 4; ++i) crop[i] = cm ? layer.crop[i] : input.crop[i];
+    if (cm == 2) {  // píxeles -> normalizado
         crop[0] /= srcW; crop[2] /= srcW;
         crop[1] /= srcH; crop[3] /= srcH;
     }
@@ -233,6 +236,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (l.cropMode == 1) fprintf(f, " crop=%.5f,%.5f,%.5f,%.5f", l.crop[0], l.crop[1], l.crop[2], l.crop[3]);
         if (l.cropMode == 2) fprintf(f, " croppx=%.1f,%.1f,%.1f,%.1f", l.crop[0], l.crop[1], l.crop[2], l.crop[3]);
         if (!l.cropLock) fprintf(f, " free");
+        if (l.cropMode && !l.cropOn) fprintf(f, " cropoff");
         fprintf(f, "\n");
     };
     auto writeLayout = [&](const char* section, const LayoutConfig& L) {
@@ -292,7 +296,7 @@ bool SameLayers(const std::vector<LayerConfig>& a, const std::vector<LayerConfig
     auto eq = [](float x, float y, float tol) { return std::fabs(x - y) <= tol; };
     for (size_t i = 0; i < a.size(); ++i) {
         const LayerConfig &p = a[i], &q = b[i];
-        if (p.input != q.input || p.rotation != q.rotation || p.fit != q.fit || p.cropMode != q.cropMode) return false;
+        if (p.input != q.input || p.rotation != q.rotation || p.fit != q.fit || p.cropMode != q.cropMode || p.cropOn != q.cropOn) return false;
         for (int k = 0; k < 4; ++k) {
             if (!eq(p.cell[k], q.cell[k], 1e-4f)) return false;
             if (p.cropMode && !eq(p.crop[k], q.crop[k], p.cropMode == 2 ? 0.5f : 1e-4f)) return false;

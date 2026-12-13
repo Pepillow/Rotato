@@ -14,7 +14,7 @@ Ejecuta `rotato.exe --demo` (desde una ventana de comandos, o creando un acceso 
 
 ## Uso
 
-- **Barra superior:** los layouts son pestañas (teclas 1-9). Doble clic para renombrar, clic derecho para renombrar, duplicar, guardar como plantilla o borrar, y arrastrar para cambiar el orden (y con él la tecla). Con **+** creas uno nuevo desde una plantilla, desde una rejilla de columnas × filas (horizontal, o vertical para un monitor girado) o vacío. Los botones **Entradas** y **Capas** muestran u ocultan los paneles laterales.
+- **Barra superior:** los layouts son pestañas (teclas 1-9). Doble clic para renombrar; clic derecho para renombrar, duplicar, guardar como plantilla o borrar; arrastra una pestaña para moverla de sitio (la tecla sigue la posición). Con **+** creas uno nuevo desde una plantilla, desde una rejilla de columnas × filas (horizontal, o vertical para un monitor girado) o vacío. Los botones **Entradas** y **Capas** muestran u ocultan los paneles laterales.
 - **Panel izquierdo, Entradas:** con "+ Añadir entrada" creas una por cámara o señal y eliges su conector. Mientras eliges, ves un preview de la señal; al pulsar **Listo** queda en una línea con el conector y el formato. Las entradas son globales: la Entrada 1 es la misma en todos los layouts.
 - **Panel izquierdo, Salida:** conector de salida (solo los libres) y formato.
 - **Centro:** la salida en directo y el editor. Haz clic en una capa para seleccionarla, arrástrala o tira de sus bordes. **Supr** o **Retroceso** la borra.
@@ -23,7 +23,7 @@ Ejecuta `rotato.exe --demo` (desde una ventana de comandos, o creando un acceso 
 - **Panel derecho, Capa seleccionada:**
   - Entrada, rotación, encaje y posición.
   - **Dividir:** si la entrada trae varias cámaras juntas (multiview de Livegrade: 2 lado a lado, con o sin bandas negras, 2 arriba y abajo, o quad), crea una capa por cámara con su recorte. Las cámaras que no quieras se borran sin más: solo se dibuja lo que recorta cada capa.
-  - **Recortar:** recuadro sobre la imagen de la entrada. Con **Mantener proporción** (activado por defecto) conserva la forma de la imagen y funciona como un zoom sin deformar.
+  - **Recortar:** recuadro sobre la imagen de la entrada. Con **Mantener proporción** (activado por defecto) conserva la forma de la imagen y funciona como un zoom sin deformar. Al desactivar "Recortar" el recuadro se recuerda.
 - **Calidad de la salida** (panel izquierdo, bajo Salida): escalado (Lanczos-3, Lanczos-4 o píxel exacto), anti-ringing, pre-enfoque, profundidad (10 bits por defecto, en entrada y salida) y preroll. La Lupa solo se ve en la pantalla del ordenador, nunca en la salida SDI. La vista previa muestra la salida tal como sale, con el pre-enfoque, pero reducida. Para ver el detalle fino activa **Lupa** bajo el lienzo (200 % junto al ratón). El anti-ringing solo actúa al ampliar.
 
 Todo se guarda solo en `rotato.ini`, junto al programa.
