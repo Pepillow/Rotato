@@ -2588,7 +2588,7 @@ static void RunRenderChecks(SelfTest& st) {
         st.Check(quad, "LUT: quad con la misma entrada y cuatro LUTs (identidad, invertir, solo rojo, gris), cada cuarto el suyo");
 
         // Exactitud: rampa de grises con un LUT de gamma de 65 puntos frente a la curva exacta.
-        fill([](int x, int, float* c) { c[0] = c[1] = c[2] = x / float(W - 1); });
+        fill([&](int x, int, float* c) { c[0] = c[1] = c[2] = x / float(W - 1); });
         {
             std::lock_guard<std::mutex> lk(g.gpu);
             g.comp.UploadInput(15, in.data(), W, H, RBR, false, 2);
