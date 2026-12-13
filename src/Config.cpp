@@ -42,6 +42,10 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
                 return false;
             }
             l.cropMode = px ? 2 : 1;
+        } else if (tok.rfind("id=", 0) == 0) {
+            l.id = atoi(tok.c_str() + 3);
+        } else if (tok == "free") {
+            l.cropLock = false;
         } else if (tok == "fit") l.fit = FitMode::Fit;
         else if (tok == "fill") l.fit = FitMode::Fill;
         else if (tok == "stretch") l.fit = FitMode::Stretch;
@@ -90,6 +94,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             else if (key == "mode") c.output.mode = Lower(val);
             else if (key == "preroll") c.output.preroll = std::max(1, atoi(val.c_str()));
             else if (key == "sharpen") c.output.sharpen = std::clamp((float)atof(val.c_str()), 0.0f, 2.0f);
+            else if (key == "bits") c.output.tenBit = atoi(val.c_str()) != 8;
             else if (key == "antiring") c.output.antiRing = std::clamp((float)atof(val.c_str()), 0.0f, 1.0f);
             else if (key == "scaler") {
                 std::string v = Lower(val);
@@ -214,8 +219,9 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     for (int d : c.released) fprintf(f, " %d", d);
     fprintf(f, "\n\n");
     const char* scaler = c.output.scaler == 1 ? "pixel" : c.output.scaler == 2 ? "lanczos4" : "lanczos";
-    fprintf(f, "[output]\ndevice = %d\nmode = %s\npreroll = %d\nsharpen = %.2f\nscaler = %s\nantiring = %.2f\n\n",
-            c.output.device, c.output.mode.c_str(), c.output.preroll, c.output.sharpen, scaler, c.output.antiRing);
+    fprintf(f, "[output]\ndevice = %d\nmode = %s\npreroll = %d\nsharpen = %.2f\nscaler = %s\nantiring = %.2f\nbits = %d\n\n",
+            c.output.device, c.output.mode.c_str(), c.output.preroll, c.output.sharpen, scaler, c.output.antiRing,
+            c.output.tenBit ? 10 : 8);
     for (auto& [id, in] : c.inputs) {
         fprintf(f, "[input %d]\ndevice = %d\n", id, in.device);
         if (!in.name.empty()) fprintf(f, "name = %s\n", in.name.c_str());
@@ -226,6 +232,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
                 l.cell[3], l.rotation, FitName(l.fit), l.id);
         if (l.cropMode == 1) fprintf(f, " crop=%.5f,%.5f,%.5f,%.5f", l.crop[0], l.crop[1], l.crop[2], l.crop[3]);
         if (l.cropMode == 2) fprintf(f, " croppx=%.1f,%.1f,%.1f,%.1f", l.crop[0], l.crop[1], l.crop[2], l.crop[3]);
+        if (!l.cropLock) fprintf(f, " free");
         fprintf(f, "\n");
     };
     auto writeLayout = [&](const char* section, const LayoutConfig& L) {

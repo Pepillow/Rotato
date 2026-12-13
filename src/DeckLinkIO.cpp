@@ -198,8 +198,8 @@ DeviceInfo QueryDeviceInfo(IDeckLink* dl) {
 }
 
 // =================================================================== entrada
-InputDevice::InputDevice(int slot, IDeckLink* dl, std::string label)
-    : slot_(slot), label_(std::move(label)), dl_(dl) {
+InputDevice::InputDevice(int slot, IDeckLink* dl, std::string label, bool tenBit)
+    : slot_(slot), label_(std::move(label)), dl_(dl), ten_(tenBit) {
     dl_->AddRef();
 }
 
@@ -215,8 +215,7 @@ bool InputDevice::Start(std::string& err) {
     }
     in_->SetCallback(this);
     // Arranca en 1080p25; la detección automática cambia al formato real.
-    HRESULT hr = in_->EnableVideoInput(bmdModeHD1080p25, bmdFormat8BitYUV,
-                                       bmdVideoInputEnableFormatDetection);
+    HRESULT hr = in_->EnableVideoInput(bmdModeHD1080p25, PixFmt(), bmdVideoInputEnableFormatDetection);
     if (FAILED(hr)) {
         err = "EnableVideoInput falló (¿el conector está configurado como entrada o en uso por otra app?)";
         return false;
@@ -260,8 +259,7 @@ HRESULT InputDevice::VideoInputFormatChanged(BMDVideoInputFormatChangedEvents ev
     if (events & (bmdVideoInputDisplayModeChanged | bmdVideoInputFieldDominanceChanged |
                   bmdVideoInputColorspaceChanged)) {
         in_->PauseStreams();
-        in_->EnableVideoInput(mode->GetDisplayMode(), bmdFormat8BitYUV,
-                              bmdVideoInputEnableFormatDetection);
+        in_->EnableVideoInput(mode->GetDisplayMode(), PixFmt(), bmdVideoInputEnableFormatDetection);
         in_->FlushStreams();
         in_->StartStreams();
     }
@@ -315,9 +313,9 @@ InputDevice::Status InputDevice::GetStatus() {
 }
 
 uint64_t InputDevice::WithLatestFrame(uint64_t lastSeq,
-                                      const std::function<void(const uint8_t*, int, int, int, bool)>& f) {
+                                      const std::function<void(const uint8_t*, int, int, int, bool, bool)>& f) {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (seq_ != lastSeq && !buf_.empty()) f(buf_.data(), w_, h_, rowBytes_, interlaced_);
+    if (seq_ != lastSeq && !buf_.empty()) f(buf_.data(), w_, h_, rowBytes_, interlaced_, ten_);
     return seq_;
 }
 
@@ -346,7 +344,7 @@ OutputDevice::~OutputDevice() {
     if (dl_) dl_->Release();
 }
 
-bool OutputDevice::Start(BMDDisplayMode mode, int preroll, RenderFn render, std::string& err) {
+bool OutputDevice::Start(BMDDisplayMode mode, int preroll, bool tenBit, RenderFn render, std::string& err) {
     render_ = std::move(render);
     if (FAILED(QI_OUTPUT(dl_, &out_))) {
         err = "el dispositivo no tiene salida de vídeo";
@@ -362,9 +360,13 @@ bool OutputDevice::Start(BMDDisplayMode mode, int preroll, RenderFn render, std:
         return false;
     }
     next_ = 0;
+    const BMDPixelFormat fmt = tenBit ? bmdFormat10BitYUV : bmdFormat8BitYUV;
+    int rowBytes = tenBit ? ((w_ + 47) / 48) * 128 : w_ * 2;
+    int rb = 0;
+    if (SUCCEEDED(out_->RowBytesForPixelFormat(fmt, w_, &rb)) && rb > 0) rowBytes = rb;
     for (int i = 0; i < preroll; ++i) {
         IDeckLinkMutableVideoFrame* f = nullptr;
-        if (FAILED(out_->CreateVideoFrame(w_, h_, w_ * 2, bmdFormat8BitYUV, bmdFrameFlagDefault, &f))) {
+        if (FAILED(out_->CreateVideoFrame(w_, h_, rowBytes, fmt, bmdFrameFlagDefault, &f))) {
             err = "CreateVideoFrame falló";
             return false;
         }

@@ -204,8 +204,8 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
             g.demoUploaded = true;
         }
         for (auto& [c, in] : caps) {
-            g.seqs[c] = in->WithLatestFrame(g.seqs[c], [&](const uint8_t* p, int w, int h, int rb, bool il) {
-                g.comp.UploadInput(c, p, w, h, rb, il);
+            g.seqs[c] = in->WithLatestFrame(g.seqs[c], [&](const uint8_t* p, int w, int h, int rb, bool il, bool ten) {
+                g.comp.UploadInput(c, p, w, h, rb, il, ten);
             });
         }
         std::vector<LayerDraw> draws;
@@ -275,7 +275,7 @@ static bool HalfDuplex(int c) { return g.conns[c].info.duplex == "half duplex"; 
 static void OpenCapture(int c) {
     Connector& k = g.conns[c];
     if (k.cap || !k.dl) return;
-    auto* in = new InputDevice(c, k.dl, k.info.name);
+    auto* in = new InputDevice(c, k.dl, k.info.name, g.ui.output.tenBit);
     std::string err;
     if (!in->Start(err)) {
         k.capErr = err;
@@ -394,11 +394,11 @@ static void StartOutput() {
     {
         std::lock_guard<std::mutex> lk(g.gpu);
         std::string e;
-        g.comp.SetOutputSize(w, h, e);
+        g.comp.SetOutputSize(w, h, g.ui.output.tenBit, e);
     }
     auto* o = new OutputDevice(dl);
     std::string err;
-    if (!o->Start(mode, g.ui.output.preroll, RenderFrame, err)) {
+    if (!o->Start(mode, g.ui.output.preroll, g.ui.output.tenBit, RenderFrame, err)) {
         o->Stop();
         o->Release();
         g.outErr = err;
@@ -809,6 +809,20 @@ static void OutputSection() {
         if (ImGui::SliderFloat("##preenfoque", &g.ui.output.sharpen, 0, 2, "%.2f")) MarkDirty();
         Hint("Enfoca la salida para compensar el reescalado de un monitor 4K que recibe 1080. Se ve con la Lupa.");
         ImGui::Spacing();
+        int bits = g.ui.output.tenBit ? 0 : 1;
+        const char* bitNames[] = {"Profundidad: 10 bits", "Profundidad: 8 bits"};
+        if (ImGui::Combo("##bits", &bits, bitNames, 2)) {
+            g.ui.output.tenBit = bits == 0;
+            MarkDirty();
+            g.pending.push_back([] {  // reabrir capturas y salida con el nuevo formato
+                for (int c = 0; c < (int)g.conns.size(); ++c) CloseCapture(c);
+                ManageCaptures();
+                StartOutput();
+                if (!g.out) { std::lock_guard<std::mutex> lk(g.gpu); std::string e; g.comp.SetOutputSize(g.comp.OutputWidth(), g.comp.OutputHeight(), g.ui.output.tenBit, e); }
+            });
+        }
+        Hint("10 bits en entrada y salida: sin bandas en degradados. Mismo retardo; solo un 33 % más de datos por fotograma.");
+        ImGui::Spacing();
         ImGui::TextUnformatted("Preroll (latencia)");
         int pr = g.ui.output.preroll;
         if (ImGui::SliderInt("##preroll", &pr, 1, 4)) {
@@ -1085,6 +1099,26 @@ static void CropEditor(LayerConfig& l, std::vector<ID3D11ShaderResourceView*>& r
         }
         if (x1 < x0) std::swap(x0, x1);
         if (y1 < y0) std::swap(y0, y1);
+        if (l.cropLock && mode != 16) {  // mantener la proporción de la imagen: zoom sin deformar
+            const float A = (float)w / h;
+            bool horiz = (mode & 3) != 0, vert = (mode & 12) != 0;
+            float cw = x1 - x0, ch = y1 - y0;
+            if (horiz && !vert) ch = cw / A;
+            else if (vert && !horiz) cw = ch * A;
+            else cw = std::max(cw, ch * A), ch = cw / A;
+            // anclado en el lado/esquina contraria; sin salirse de la imagen
+            float ax = (mode & 1) ? x1 : x0, ay = (mode & 4) ? y1 : y0;
+            if (horiz && !vert) ay = std::clamp((start[1] + start[3] / 2) - ch / 2, 0.0f, std::max(0.0f, (float)h - ch));
+            if (vert && !horiz) ax = std::clamp((start[0] + start[2] / 2) - cw / 2, 0.0f, std::max(0.0f, (float)w - cw));
+            float maxW = (mode & 1) ? ax : (float)w - ax, maxH = (mode & 4) ? ay : (float)h - ay;
+            if (horiz && !vert) maxH = (float)h;
+            if (vert && !horiz) maxW = (float)w;
+            float s = std::min({1.0f, maxW / std::max(cw, 1.0f), maxH / std::max(ch, 1.0f)});
+            cw *= s; ch *= s;
+            if (horiz && !vert) { x0 = (mode & 1) ? ax - cw : ax; x1 = x0 + cw; y0 = ay; y1 = ay + ch; }
+            else if (vert && !horiz) { y0 = (mode & 4) ? ay - ch : ay; y1 = y0 + ch; x0 = ax; x1 = ax + cw; }
+            else { x0 = (mode & 1) ? ax - cw : ax; x1 = x0 + cw; y0 = (mode & 4) ? ay - ch : ay; y1 = y0 + ch; }
+        }
         x0 = std::round(std::clamp(x0, 0.0f, (float)w)); x1 = std::round(std::clamp(x1, 0.0f, (float)w));
         y0 = std::round(std::clamp(y0, 0.0f, (float)h)); y1 = std::round(std::clamp(y1, 0.0f, (float)h));
         if (x1 - x0 >= 8 && y1 - y0 >= 8) {
@@ -1092,7 +1126,17 @@ static void CropEditor(LayerConfig& l, std::vector<ID3D11ShaderResourceView*>& r
             MarkDirty();
         }
     }
-    Hint("Arrastra el recuadro o sus bordes sobre la imagen. Clic fuera de él para dibujar uno nuevo.");
+    if (ImGui::Checkbox("Mantener proporción", &l.cropLock)) {
+        if (l.cropLock) {  // ajustar el alto a la proporción de la imagen, centrado
+            float ch = l.crop[2] * h / w;
+            l.crop[1] = std::clamp(l.crop[1] + (l.crop[3] - ch) / 2, 0.0f, std::max(0.0f, h - ch));
+            l.crop[3] = std::min(ch, (float)h);
+        }
+        MarkDirty();
+    }
+    Hint(l.cropLock ? "El recuadro conserva la forma de la imagen: funciona como un zoom sin deformar. Arrastra el recuadro o "
+                      "sus bordes; clic fuera de él para dibujar uno nuevo."
+                    : "Recuadro libre. Arrastra el recuadro o sus bordes; clic fuera de él para dibujar uno nuevo.");
     if (ImGui::DragFloat4("Recorte px", l.crop, 1.0f, 0, 8192, "%.0f")) MarkDirty();
     if (ImGui::SmallButton("Imagen completa")) {
         l.crop[0] = l.crop[1] = 0; l.crop[2] = (float)w; l.crop[3] = (float)h;
@@ -1651,7 +1695,8 @@ static void RunRenderChecks(SelfTest& st) {
     const int W = 1920, H = 1080, RB = W * 2;
     std::vector<uint8_t> buf((size_t)RB * H);
     std::string e;
-    g.comp.SetOutputSize(W, H, e);
+    g.ui.output.tenBit = false;  // estas comprobaciones leen la salida en UYVY 8 bits
+    g.comp.SetOutputSize(W, H, false, e);
     auto renderLayout = [&](int idx) {
         g.uiLayout = idx;
         SyncToRender();
@@ -1769,6 +1814,64 @@ static void RunRenderChecks(SelfTest& st) {
         st.Check(!CanReset(E), "layout vacío sin guardar no ofrece restablecer");
     }
 
+    // 10 bits: un degradado fino de luma debe salir con todos sus valores intactos.
+    {
+        const int RB10 = Compositor::V210RowBytes(W);
+        std::vector<uint8_t> in((size_t)RB10 * H, 0), out((size_t)RB10 * H, 0);
+        auto lumaAt = [&](int x) { return 64 + (x * 876) / (W - 1); };  // 64..940, paso < 1 código por píxel
+        for (int y = 0; y < H; ++y) {
+            uint32_t* row = (uint32_t*)&in[(size_t)y * RB10];
+            for (int gx = 0; gx < W / 6; ++gx) {
+                int Yv[6];
+                for (int k = 0; k < 6; ++k) Yv[k] = lumaAt(gx * 6 + k);
+                const uint32_t C = 512;
+                row[gx * 4 + 0] = C | (uint32_t)Yv[0] << 10 | C << 20;
+                row[gx * 4 + 1] = (uint32_t)Yv[1] | C << 10 | (uint32_t)Yv[2] << 20;
+                row[gx * 4 + 2] = C | (uint32_t)Yv[3] << 10 | C << 20;
+                row[gx * 4 + 3] = (uint32_t)Yv[4] | C << 10 | (uint32_t)Yv[5] << 20;
+            }
+        }
+        g.comp.SetOutputSize(W, H, true, e);
+        {
+            std::lock_guard<std::mutex> lk(g.gpu);
+            g.comp.UploadInput(15, in.data(), W, H, RB10, false, true);
+            LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
+            RenderOptions o;
+            g.comp.Render({d}, o, out.data(), RB10);
+        }
+        int maxd = 0, notMul4 = 0;
+        for (int y = 100; y < 110; ++y) {
+            const uint32_t* row = (const uint32_t*)&out[(size_t)y * RB10];
+            for (int gx = 0; gx < W / 6; ++gx) {
+                int Yo[6] = {(int)(row[gx * 4] >> 10 & 1023), (int)(row[gx * 4 + 1] & 1023), (int)(row[gx * 4 + 1] >> 20 & 1023),
+                             (int)(row[gx * 4 + 2] >> 10 & 1023), (int)(row[gx * 4 + 3] & 1023), (int)(row[gx * 4 + 3] >> 20 & 1023)};
+                for (int k = 0; k < 6; ++k) {
+                    maxd = std::max(maxd, std::abs(Yo[k] - lumaAt(gx * 6 + k)));
+                    notMul4 += Yo[k] % 4 != 0;
+                }
+            }
+        }
+        g.comp.SetOutputSize(W, H, false, e);
+        char what[128];
+        snprintf(what, sizeof(what), "10 bits: degradado intacto (dif. máx. %d códigos, %d valores que en 8 bits se perderían)", maxd, notMul4);
+        st.Check(maxd <= 1 && notMul4 > 10000, what);
+    }
+
+    // Configuración: guardar y volver a leer sin perder nada (capas con número, plantillas, recortes...)
+    {
+        std::string p = st.dir + "/config_prueba.ini";
+        AppConfig a = g.ui, b;
+        a.templates.push_back(GridLayout(2, 2, true, {0, 1}));
+        a.layouts[0].saved = a.layouts[0].layers;
+        a.layouts[1].layers[0].cropLock = false;
+        std::string err2;
+        bool ok = SaveConfig(p, a) && LoadConfig(p, b, err2);
+        bool same = ok && b.layouts.size() == a.layouts.size() && b.templates.size() == a.templates.size() &&
+                    !b.layouts[1].layers[0].cropLock && b.layouts[0].saved.size() == a.layouts[0].saved.size();
+        for (size_t i = 0; same && i < a.layouts.size(); ++i) same = SameLayers(a.layouts[i].layers, b.layouts[i].layers);
+        st.Check(same, ok ? "configuración: guardar y leer conserva layouts, plantillas y recortes" : ("configuración: error al leer: " + err2).c_str());
+    }
+
     float cell[4] = {1.4f, -0.3f, 0.5f, 0.5f};
     ClampCell(cell);
     st.Check(cell[0] >= 0 && cell[0] + cell[2] <= 1.0001f && cell[1] >= 0, "capa fuera del lienzo vuelve dentro");
@@ -1883,7 +1986,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         return 1;
     }
     if (st.log) st.Check(true, "Direct3D 11 iniciado y shaders compilados");
-    g.comp.SetOutputSize(1920, 1080, err);
+    g.comp.SetOutputSize(1920, 1080, g.ui.output.tenBit, err);
 
     // ---- ventana
     HICON icon = LoadIconW(hInst, MAKEINTRESOURCEW(1));

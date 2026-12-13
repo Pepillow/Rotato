@@ -23,6 +23,7 @@ struct LayerConfig {
     int cropMode = 0;              // 0 = usa el de la entrada, 1 = normalizado, 2 = píxeles
     float crop[4] = {0, 0, 1, 1};
     int id = 0;                    // número fijo de la capa dentro del layout ("Capa 3"), da su color
+    bool cropLock = true;          // el recorte mantiene la proporción de la imagen (zoom sin deformar)
 };
 
 struct LayoutConfig {
@@ -42,6 +43,7 @@ struct OutputConfig {
     float sharpen = 0.0f;          // pre-enfoque 0..2 (para monitores 4K que reciben 1080)
     int scaler = 0;                // 0 = Lanczos-3, 1 = píxel exacto, 2 = Lanczos-4
     float antiRing = 0.8f;         // 0..1
+    bool tenBit = true;            // entrada y salida en 10 bits (v210)
 };
 
 struct AppConfig {

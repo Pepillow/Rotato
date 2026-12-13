@@ -17,7 +17,7 @@ Texture2D<float4> gUYVY : register(t0);
 cbuffer DecodeCB : register(b0) {
     int2 gSrcSize;
     int  gInterlaced;
-    int  gPad0;
+    int  gWords;      // v210: palabras de 32 bits por línea
 };
 
 float3 YuvToRgb(float y, float u, float v) {
@@ -52,6 +52,51 @@ float4 PSDecode(float4 pos : SV_Position) : SV_Target {
         // desentrelazado sencillo para monitorado: filtro vertical que elimina el "peine"
         c = 0.5 * c + 0.25 * (FetchSrc(p + int2(0, -1)) + FetchSrc(p + int2(0, 1)));
     }
+    return float4(c, 1);
+}
+
+// ---- 10 bits (v210): 6 píxeles en 4 palabras de 32 bits, cada palabra con tres
+// muestras de 10 bits. Se sube como textura R10G10B10A2, así cada canal R/G/B es una muestra.
+//   palabra 0: Cb0 Y0 Cr0 | 1: Y1 Cb1 Y2 | 2: Cr1 Y3 Cb2 | 3: Y4 Cr2 Y5
+Texture2D<float4> gV210 : register(t0);
+
+float3 YuvToRgb10(float y, float u, float v) {  // códigos 0..1023, rango legal
+    float Y  = (y - 64.0) / 876.0;
+    float Cb = (u - 512.0) / 896.0;
+    float Cr = (v - 512.0) / 896.0;
+    return float3(Y + 1.5748 * Cr, Y - 0.1873 * Cb - 0.4681 * Cr, Y + 1.8556 * Cb);
+}
+
+float3 FetchV210(int2 p) {
+    p = clamp(p, int2(0, 0), gSrcSize - 1);
+    int g = p.x / 6, k = p.x - g * 6, base = g * 4;
+    float4 w0 = gV210.Load(int3(base, p.y, 0)) * 1023.0;
+    float4 w1 = gV210.Load(int3(base + 1, p.y, 0)) * 1023.0;
+    float4 w2 = gV210.Load(int3(base + 2, p.y, 0)) * 1023.0;
+    float4 w3 = gV210.Load(int3(base + 3, p.y, 0)) * 1023.0;
+    float y = k == 0 ? w0.g : k == 1 ? w1.r : k == 2 ? w1.b : k == 3 ? w2.g : k == 4 ? w3.r : w3.b;
+    int j = k / 2;
+    float cb = j == 0 ? w0.r : j == 1 ? w1.g : w2.b;
+    float cr = j == 0 ? w0.b : j == 1 ? w2.r : w3.g;
+    if ((k & 1) != 0) {  // croma interpolado con la pareja siguiente
+        float cb2, cr2;
+        if (j == 0) { cb2 = w1.g; cr2 = w2.r; }
+        else if (j == 1) { cb2 = w2.b; cr2 = w3.g; }
+        else {
+            float4 n0 = gV210.Load(int3(min(base + 4, gWords - 1), p.y, 0)) * 1023.0;
+            cb2 = n0.r; cr2 = n0.b;
+            if (p.x + 1 >= gSrcSize.x) { cb2 = cb; cr2 = cr; }
+        }
+        cb = 0.5 * (cb + cb2);
+        cr = 0.5 * (cr + cr2);
+    }
+    return YuvToRgb10(y, cb, cr);
+}
+
+float4 PSDecodeV210(float4 pos : SV_Position) : SV_Target {
+    int2 p = int2(pos.xy);
+    float3 c = FetchV210(p);
+    if (gInterlaced != 0) c = 0.5 * c + 0.25 * (FetchV210(p + int2(0, -1)) + FetchV210(p + int2(0, 1)));
     return float4(c, 1);
 }
 
@@ -175,6 +220,31 @@ float4 PSEncode(float4 pos : SV_Position) : SV_Target {
     float U  = clamp(128.0 + 224.0 * cb, 1.0, 254.0) / 255.0;
     float V  = clamp(128.0 + 224.0 * cr, 1.0, 254.0) / 255.0;
     return float4(U, Y0, V, Y1);
+}
+
+// Composición RGB -> v210 (10 bits). Cada píxel de salida es una palabra de 32 bits.
+float4 PSEncodeV210(float4 pos : SV_Position) : SV_Target {
+    int i = int(pos.x), y = int(pos.y);
+    int g = i / 4, w = i - g * 4, x0 = g * 6;
+    float Yc[6];
+    float3 c[6];
+    [unroll] for (int k = 0; k < 6; ++k) {
+        c[k] = Sharpened(int2(min(x0 + k, gOutSize.x - 1), y));
+        Yc[k] = clamp(64.0 + 876.0 * dot(c[k], kLuma), 4.0, 1019.0);
+    }
+    float Cb[3], Cr[3];
+    [unroll] for (int j = 0; j < 3; ++j) {
+        float3 a = 0.5 * (c[2 * j] + c[2 * j + 1]);
+        float ya = dot(a, kLuma);
+        Cb[j] = clamp(512.0 + 896.0 * (a.b - ya) / 1.8556, 4.0, 1019.0);
+        Cr[j] = clamp(512.0 + 896.0 * (a.r - ya) / 1.5748, 4.0, 1019.0);
+    }
+    float3 v;
+    if (w == 0) v = float3(Cb[0], Yc[0], Cr[0]);
+    else if (w == 1) v = float3(Yc[1], Cb[1], Yc[2]);
+    else if (w == 2) v = float3(Cr[1], Yc[3], Cb[2]);
+    else v = float3(Yc[4], Cr[2], Yc[5]);
+    return float4(round(v) / 1023.0, 0);
 }
 
 // Vista previa para la interfaz: exactamente lo que sale (con el pre-enfoque), en RGB.

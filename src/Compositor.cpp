@@ -2,11 +2,12 @@
 #include "Shaders.h"
 
 #include <d3dcompiler.h>
+#include <algorithm>
 #include <cstring>
 
 template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
-struct DecodeCB { int32_t size[2]; int32_t interlaced; int32_t pad; };
+struct DecodeCB { int32_t size[2]; int32_t interlaced; int32_t words; };
 struct LayerCB { float dest[4]; float crop[4]; float size[2]; float kscale[2]; int32_t rotation; int32_t scaler; float antiRing; float pad; };
 struct EncodeCB { int32_t size[2]; float sharpen; float pad; };
 
@@ -19,7 +20,7 @@ void Compositor::InputTex::Release() {
 Compositor::~Compositor() {
     for (auto& t : inputs_) t.Release();
     ReleaseOutput();
-    SafeRelease(vs_); SafeRelease(psDecode_); SafeRelease(psLayer_); SafeRelease(psEncode_); SafeRelease(psPreview_);
+    SafeRelease(vs_); SafeRelease(psDecode_); SafeRelease(psLayer_); SafeRelease(psEncode_); SafeRelease(psPreview_); SafeRelease(psDecodeV210_); SafeRelease(psEncodeV210_);
     SafeRelease(cbDecode_); SafeRelease(cbLayer_); SafeRelease(cbEncode_);
     SafeRelease(rsScissor_); SafeRelease(rsNoScissor_);
     SafeRelease(ctx_); SafeRelease(dev_);
@@ -68,6 +69,14 @@ bool Compositor::Init(std::string& err) {
     }
     dev_->CreatePixelShader(bp->GetBufferPointer(), bp->GetBufferSize(), nullptr, &psPreview_);
     SafeRelease(bp);
+    ID3DBlob *bd10 = nullptr, *be10 = nullptr;
+    if (!Compile("PSDecodeV210", "ps_5_0", &bd10, err) || !Compile("PSEncodeV210", "ps_5_0", &be10, err)) {
+        SafeRelease(bd10); SafeRelease(be10); SafeRelease(bvs); SafeRelease(bd); SafeRelease(bl); SafeRelease(be);
+        return false;
+    }
+    dev_->CreatePixelShader(bd10->GetBufferPointer(), bd10->GetBufferSize(), nullptr, &psDecodeV210_);
+    dev_->CreatePixelShader(be10->GetBufferPointer(), be10->GetBufferSize(), nullptr, &psEncodeV210_);
+    SafeRelease(bd10); SafeRelease(be10);
     dev_->CreateVertexShader(bvs->GetBufferPointer(), bvs->GetBufferSize(), nullptr, &vs_);
     dev_->CreatePixelShader(bd->GetBufferPointer(), bd->GetBufferSize(), nullptr, &psDecode_);
     dev_->CreatePixelShader(bl->GetBufferPointer(), bl->GetBufferSize(), nullptr, &psLayer_);
@@ -86,7 +95,7 @@ bool Compositor::Init(std::string& err) {
     rd.ScissorEnable = TRUE;
     dev_->CreateRasterizerState(&rd, &rsScissor_);
 
-    if (!vs_ || !psDecode_ || !psLayer_ || !psEncode_ || !psPreview_ || !cbDecode_ || !cbLayer_ || !cbEncode_ ||
+    if (!vs_ || !psDecode_ || !psLayer_ || !psEncode_ || !psPreview_ || !psDecodeV210_ || !psEncodeV210_ || !cbDecode_ || !cbLayer_ || !cbEncode_ ||
         !rsScissor_ || !rsNoScissor_) {
         err = "fallo creando recursos de GPU";
         return false;
@@ -120,15 +129,16 @@ void Compositor::ReleaseOutput() {
     outW_ = outH_ = 0;
 }
 
-bool Compositor::SetOutputSize(int w, int h, std::string& err) {
-    if (w == outW_ && h == outH_ && comp_) return true;
+bool Compositor::SetOutputSize(int w, int h, bool ten, std::string& err) {
+    if (w == outW_ && h == outH_ && ten == outTen_ && comp_) return true;
     ReleaseOutput();
     comp_ = MakeTex(dev_, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
                     D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
-    enc_ = MakeTex(dev_, w / 2, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT,
-                   D3D11_BIND_RENDER_TARGET, 0);
-    staging_ = MakeTex(dev_, w / 2, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_STAGING, 0,
-                       D3D11_CPU_ACCESS_READ);
+    // UYVY: un texel RGBA8 cada 2 píxeles. v210: un texel R10G10B10A2 por palabra de 32 bits.
+    const int encW = ten ? V210RowBytes(w) / 4 : w / 2;
+    const DXGI_FORMAT encF = ten ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    enc_ = MakeTex(dev_, encW, h, encF, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0);
+    staging_ = MakeTex(dev_, encW, h, encF, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ);
     preview_ = MakeTex(dev_, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT,
                        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
     if (!comp_ || !enc_ || !staging_ || !preview_) { err = "no se pudieron crear las texturas de salida"; return false; }
@@ -137,24 +147,25 @@ bool Compositor::SetOutputSize(int w, int h, std::string& err) {
     dev_->CreateRenderTargetView(comp_, nullptr, &compRTV_);
     dev_->CreateShaderResourceView(comp_, nullptr, &compSRV_);
     dev_->CreateRenderTargetView(enc_, nullptr, &encRTV_);
-    outW_ = w; outH_ = h;
+    outW_ = w; outH_ = h; outTen_ = ten;
     return true;
 }
 
-bool Compositor::EnsureInput(int slot, int w, int h) {
+bool Compositor::EnsureInput(int slot, int w, int h, bool ten, int rowBytes) {
     if (slot >= (int)inputs_.size()) inputs_.resize(slot + 1);
     InputTex& t = inputs_[slot];
-    if (t.w == w && t.h == h && t.rgb) return true;
+    const int words = ten ? rowBytes / 4 : w / 2;
+    if (t.w == w && t.h == h && t.ten == ten && t.words == words && t.rgb) return true;
     t.Release();
-    t.upload = MakeTex(dev_, w / 2, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DYNAMIC,
-                       D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE);
+    t.upload = MakeTex(dev_, words, h, ten ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM,
+                       D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE);
     t.rgb = MakeTex(dev_, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
                     D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
     if (!t.upload || !t.rgb) { t.Release(); return false; }
     dev_->CreateShaderResourceView(t.upload, nullptr, &t.uploadSRV);
     dev_->CreateRenderTargetView(t.rgb, nullptr, &t.rgbRTV);
     dev_->CreateShaderResourceView(t.rgb, nullptr, &t.rgbSRV);
-    t.w = w; t.h = h;
+    t.w = w; t.h = h; t.ten = ten; t.words = words;
     return true;
 }
 
@@ -184,25 +195,25 @@ static void SetViewport(ID3D11DeviceContext* ctx, int w, int h) {
     ctx->RSSetViewports(1, &vp);
 }
 
-bool Compositor::UploadInput(int slot, const uint8_t* uyvy, int w, int h, int rowBytes, bool interlaced) {
+bool Compositor::UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, bool ten) {
     if (w <= 0 || h <= 0 || (w & 1)) return false;
-    if (!EnsureInput(slot, w, h)) return false;
+    if (!EnsureInput(slot, w, h, ten, rowBytes)) return false;
     InputTex& t = inputs_[slot];
 
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(ctx_->Map(t.upload, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return false;
-    const size_t lineBytes = (size_t)w * 2;
+    const size_t lineBytes = (size_t)t.words * 4;
     for (int y = 0; y < h; ++y)
-        memcpy((uint8_t*)m.pData + (size_t)y * m.RowPitch, uyvy + (size_t)y * rowBytes, lineBytes);
+        memcpy((uint8_t*)m.pData + (size_t)y * m.RowPitch, data + (size_t)y * rowBytes, lineBytes);
     ctx_->Unmap(t.upload, 0);
 
-    DecodeCB cb = {{w, h}, interlaced ? 1 : 0, 0};
+    DecodeCB cb = {{w, h}, interlaced ? 1 : 0, t.words};
     UpdateCB(cbDecode_, cb);
     ResetState();
     ctx_->RSSetState(rsNoScissor_);
     ctx_->OMSetRenderTargets(1, &t.rgbRTV, nullptr);
     SetViewport(ctx_, w, h);
-    ctx_->PSSetShader(psDecode_, nullptr, 0);
+    ctx_->PSSetShader(ten ? psDecodeV210_ : psDecode_, nullptr, 0);
     ctx_->PSSetConstantBuffers(0, 1, &cbDecode_);
     ctx_->PSSetShaderResources(0, 1, &t.uploadSRV);
     ctx_->Draw(3, 0);
@@ -248,10 +259,10 @@ bool Compositor::Render(const std::vector<LayerDraw>& layers, const RenderOption
     // 2) pre-enfoque + RGB -> UYVY
     ctx_->RSSetState(rsNoScissor_);
     ctx_->OMSetRenderTargets(1, &encRTV_, nullptr);
-    SetViewport(ctx_, outW_ / 2, outH_);
+    SetViewport(ctx_, outTen_ ? V210RowBytes(outW_) / 4 : outW_ / 2, outH_);
     EncodeCB ecb = {{outW_, outH_}, opt.sharpen, 0};
     UpdateCB(cbEncode_, ecb);
-    ctx_->PSSetShader(psEncode_, nullptr, 0);
+    ctx_->PSSetShader(outTen_ ? psEncodeV210_ : psEncode_, nullptr, 0);
     ctx_->PSSetConstantBuffers(0, 1, &cbEncode_);
     ctx_->PSSetShaderResources(0, 1, &compSRV_);
     ctx_->Draw(3, 0);
@@ -272,9 +283,9 @@ bool Compositor::Render(const std::vector<LayerDraw>& layers, const RenderOption
     ctx_->CopyResource(staging_, enc_);
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(ctx_->Map(staging_, 0, D3D11_MAP_READ, 0, &m))) return false;
-    const size_t lineBytes = (size_t)outW_ * 2;
+    const size_t lineBytes = outTen_ ? (size_t)V210RowBytes(outW_) : (size_t)outW_ * 2;
     for (int y = 0; y < outH_; ++y)
-        memcpy(dst + (size_t)y * dstRowBytes, (const uint8_t*)m.pData + (size_t)y * m.RowPitch, lineBytes);
+        memcpy(dst + (size_t)y * dstRowBytes, (const uint8_t*)m.pData + (size_t)y * m.RowPitch, std::min(lineBytes, (size_t)dstRowBytes));
     ctx_->Unmap(staging_, 0);
     return true;
 }

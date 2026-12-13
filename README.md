@@ -23,8 +23,8 @@ Ejecuta `rotato.exe --demo` (desde una ventana de comandos, o creando un acceso 
 - **Panel derecho, Capa seleccionada:**
   - Entrada, rotación, encaje y posición.
   - **Dividir:** si la entrada trae varias cámaras juntas (multiview de Livegrade: 2 lado a lado, con o sin bandas negras, 2 arriba y abajo, o quad), crea una capa por cámara con su recorte. Las cámaras que no quieras se borran sin más: solo se dibuja lo que recorta cada capa.
-  - **Recortar:** recuadro sobre la imagen de la entrada.
-- **Calidad de la salida:** escalado, anti-ringing, pre-enfoque y preroll. La vista previa muestra la salida tal como sale, con el pre-enfoque, pero reducida. Para ver el detalle fino activa **Lupa** bajo el lienzo (200 % junto al ratón). El anti-ringing solo actúa al ampliar.
+  - **Recortar:** recuadro sobre la imagen de la entrada. Con **Mantener proporción** (activado por defecto) conserva la forma de la imagen y funciona como un zoom sin deformar.
+- **Calidad de la salida** (panel izquierdo, bajo Salida): escalado (Lanczos-3, Lanczos-4 o píxel exacto), anti-ringing, pre-enfoque, profundidad (10 bits por defecto, en entrada y salida) y preroll. La Lupa solo se ve en la pantalla del ordenador, nunca en la salida SDI. La vista previa muestra la salida tal como sale, con el pre-enfoque, pero reducida. Para ver el detalle fino activa **Lupa** bajo el lienzo (200 % junto al ratón). El anti-ringing solo actúa al ampliar.
 
 Todo se guarda solo en `rotato.ini`, junto al programa.
 
@@ -44,7 +44,6 @@ Necesitas Visual Studio Community (2022 o posterior) con "Desarrollo para el esc
 
 1. LUT 3D .cube de 65 puntos por entrada.
 2. Etiquetas y timecode sobre la imagen; marcos de tally.
-3. Pipeline en 10 bits.
 4. Modo "alineado por timecode".
 5. Soporte AJA (SDK NTV2).
 6. Varias salidas con layouts distintos.

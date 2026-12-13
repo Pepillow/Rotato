@@ -38,7 +38,7 @@ bool ModeInfo(IDeckLink* dl, bool output, BMDDisplayMode mode, int& w, int& h,
 // ------------------------------------------------------------------ entrada
 class InputDevice final : public IDeckLinkInputCallback {
 public:
-    InputDevice(int slot, IDeckLink* dl, std::string label);
+    InputDevice(int slot, IDeckLink* dl, std::string label, bool tenBit = true);
     ~InputDevice();
     bool Start(std::string& err);
     void Stop();
@@ -56,10 +56,11 @@ public:
     };
     Status GetStatus();
 
-    // Llama a f(datos, ancho, alto, rowBytes, entrelazado) si hay un fotograma
+    // Llama a f(datos, ancho, alto, rowBytes, entrelazado, 10 bits) si hay un fotograma
     // más nuevo que 'lastSeq'. Devuelve el número de secuencia actual.
     uint64_t WithLatestFrame(uint64_t lastSeq,
-                             const std::function<void(const uint8_t*, int, int, int, bool)>& f);
+                             const std::function<void(const uint8_t*, int, int, int, bool, bool)>& f);
+    bool TenBit() const { return ten_; }
 
     int Slot() const { return slot_; }
     const std::string& Label() const { return label_; }
@@ -83,6 +84,8 @@ private:
     std::string label_;
     IDeckLink* dl_ = nullptr;
     IDeckLinkInput* in_ = nullptr;
+    bool ten_ = true;
+    BMDPixelFormat PixFmt() const { return ten_ ? bmdFormat10BitYUV : bmdFormat8BitYUV; }
 
     std::mutex mtx_;
     std::vector<uint8_t> buf_;
@@ -98,7 +101,7 @@ public:
     using RenderFn = std::function<void(uint8_t* dst, int rowBytes)>;
     OutputDevice(IDeckLink* dl);
     ~OutputDevice();
-    bool Start(BMDDisplayMode mode, int preroll, RenderFn render, std::string& err);
+    bool Start(BMDDisplayMode mode, int preroll, bool tenBit, RenderFn render, std::string& err);
     void Stop();
     int Width() const { return w_; }
     int Height() const { return h_; }

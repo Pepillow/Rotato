@@ -24,10 +24,13 @@ class Compositor {
 public:
     ~Compositor();
     bool Init(std::string& err);
-    bool SetOutputSize(int w, int h, std::string& err);
+    // ten = salida en 10 bits (v210); si no, UYVY 8 bits.
+    bool SetOutputSize(int w, int h, bool ten, std::string& err);
+    bool OutputTenBit() const { return outTen_; }
+    static int V210RowBytes(int w) { return ((w + 47) / 48) * 128; }
 
-    // Sube un fotograma UYVY 8 bits de la entrada 'slot' y lo convierte a RGB en GPU.
-    bool UploadInput(int slot, const uint8_t* uyvy, int w, int h, int rowBytes, bool interlaced);
+    // Sube un fotograma (UYVY 8 bits o v210 10 bits) de la entrada 'slot' y lo convierte a RGB en GPU.
+    bool UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, bool ten = false);
     bool HasInput(int slot) const;
     void InputSize(int slot, int& w, int& h) const;
 
@@ -44,7 +47,8 @@ public:
 
 private:
     struct InputTex {
-        int w = 0, h = 0;
+        int w = 0, h = 0, words = 0;
+        bool ten = false;
         ID3D11Texture2D* upload = nullptr;          // UYVY (RGBA8, w/2 x h), dinámica
         ID3D11ShaderResourceView* uploadSRV = nullptr;
         ID3D11Texture2D* rgb = nullptr;             // RGBA16F, w x h
@@ -52,7 +56,7 @@ private:
         ID3D11ShaderResourceView* rgbSRV = nullptr;
         void Release();
     };
-    bool EnsureInput(int slot, int w, int h);
+    bool EnsureInput(int slot, int w, int h, bool ten, int rowBytes);
     void ResetState();
     template <class T> void UpdateCB(ID3D11Buffer* cb, const T& data);
     void ReleaseOutput();
@@ -64,6 +68,9 @@ private:
     ID3D11PixelShader* psLayer_ = nullptr;
     ID3D11PixelShader* psEncode_ = nullptr;
     ID3D11PixelShader* psPreview_ = nullptr;
+    ID3D11PixelShader* psDecodeV210_ = nullptr;
+    ID3D11PixelShader* psEncodeV210_ = nullptr;
+    bool outTen_ = false;
     ID3D11Buffer* cbDecode_ = nullptr;
     ID3D11Buffer* cbLayer_ = nullptr;
     ID3D11Buffer* cbEncode_ = nullptr;
