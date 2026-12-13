@@ -2507,6 +2507,35 @@ static void RunRenderChecks(SelfTest& st) {
         st.Check(same && differs, "huella de fotograma: igual si se repite, distinta si cambia");
     }
 
+    // Tiempo de composición de un caso pesado (cuatro capas reducidas x0,56 con nitidez, 1080p).
+    // En la autoprueba la GPU es por software (WARP), así que el número solo sirve para comparar versiones.
+    {
+        auto src = MakePattern(0, W, H);
+        std::vector<LayerDraw> ds;
+        for (int q = 0; q < 4; ++q) {
+            LayerDraw d{15, {(float)(q % 2) * W / 2, (float)(q / 2) * H / 2, (float)W / 2 * 1.12f, (float)H / 2 * 1.12f},
+                        {0, 0, 1, 1}, {1.78f, 1.78f}, 0};
+            d.dest[2] = std::min(d.dest[2], W - d.dest[0]);
+            d.dest[3] = std::min(d.dest[3], H - d.dest[1]);
+            d.scaler = 2;
+            d.sharpen = 0.1f;
+            ds.push_back(d);
+        }
+        double ms = 0;
+        {
+            std::lock_guard<std::mutex> lk(g.gpu);
+            g.comp.UploadInput(15, src.data(), W, H, W * 2, false, 0);
+            RenderOptions o;
+            g.comp.Render(ds, o, buf.data(), RB);  // calentar
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 3; ++i) g.comp.Render(ds, o, buf.data(), RB);
+            ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 3;
+        }
+        char what[160];
+        snprintf(what, sizeof(what), "rendimiento: cuatro capas reducidas con nitidez, %.0f ms por fotograma en GPU por software", ms);
+        st.Check(true, what);
+    }
+
     // LUT 3D por capa: lectura de .cube de disco (ruta con acentos), exactitud en la GPU, quad con
     // cuatro LUTs sobre la misma entrada y que el layout los aplique.
     {
