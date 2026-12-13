@@ -1,4 +1,4 @@
-#include "Compositor.h"
+#include "CompositorD3D11.h"
 #include "Lut.h"
 #include "Shaders.h"
 
@@ -20,18 +20,18 @@ struct ScaleCB {
     float destST[2]; int32_t rows; int32_t pad;
 };
 
-void Compositor::InputTex::Release() {
+void CompositorD3D11::InputTex::Release() {
     SafeRelease(upload); SafeRelease(uploadSRV);
     SafeRelease(rgb); SafeRelease(rgbRTV); SafeRelease(rgbSRV);
     w = h = 0;
 }
 
-void Compositor::Graded::Release() {
+void CompositorD3D11::Graded::Release() {
     SafeRelease(tex); SafeRelease(rtv); SafeRelease(srv);
     w = h = 0;
 }
 
-Compositor::~Compositor() {
+CompositorD3D11::~CompositorD3D11() {
     for (auto& t : inputs_) t.Release();
     for (auto& [k, gr] : graded_) gr.Release();
     for (auto& [k, l] : luts_) { SafeRelease(l.tex); SafeRelease(l.srv); }
@@ -70,7 +70,7 @@ static ID3D11Buffer* MakeCB(ID3D11Device* dev, UINT size) {
     return b;
 }
 
-bool Compositor::Init(std::string& err) {
+bool CompositorD3D11::Init(std::string& err) {
     D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1,
                                    D3D11_SDK_VERSION, &dev_, nullptr, &ctx_);
@@ -138,7 +138,7 @@ bool Compositor::Init(std::string& err) {
     return true;
 }
 
-template <class T> void Compositor::UpdateCB(ID3D11Buffer* cb, const T& data) {
+template <class T> void CompositorD3D11::UpdateCB(ID3D11Buffer* cb, const T& data) {
     D3D11_MAPPED_SUBRESOURCE m;
     if (SUCCEEDED(ctx_->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
         memcpy(m.pData, &data, sizeof(T));
@@ -157,14 +157,14 @@ static ID3D11Texture2D* MakeTex(ID3D11Device* dev, int w, int h, DXGI_FORMAT fmt
     return t;
 }
 
-void Compositor::ReleaseOutput() {
+void CompositorD3D11::ReleaseOutput() {
     SafeRelease(comp_); SafeRelease(compRTV_); SafeRelease(compSRV_);
     SafeRelease(enc_); SafeRelease(encRTV_); SafeRelease(staging_);
     SafeRelease(preview_); SafeRelease(previewRTV_); SafeRelease(previewSRV_);
     outW_ = outH_ = 0;
 }
 
-bool Compositor::SetOutputSize(int w, int h, bool ten, std::string& err) {
+bool CompositorD3D11::SetOutputSize(int w, int h, bool ten, std::string& err) {
     if (w == outW_ && h == outH_ && ten == outTen_ && comp_) return true;
     ReleaseOutput();
     comp_ = MakeTex(dev_, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
@@ -186,7 +186,7 @@ bool Compositor::SetOutputSize(int w, int h, bool ten, std::string& err) {
     return true;
 }
 
-bool Compositor::EnsureInput(int slot, int w, int h, int fmt, int rowBytes) {
+bool CompositorD3D11::EnsureInput(int slot, int w, int h, int fmt, int rowBytes) {
     if (slot >= (int)inputs_.size()) inputs_.resize(slot + 1);
     InputTex& t = inputs_[slot];
     const int words = fmt ? rowBytes / 4 : w / 2;
@@ -204,17 +204,17 @@ bool Compositor::EnsureInput(int slot, int w, int h, int fmt, int rowBytes) {
     return true;
 }
 
-bool Compositor::HasInput(int slot) const {
+bool CompositorD3D11::HasInput(int slot) const {
     return slot >= 0 && slot < (int)inputs_.size() && inputs_[slot].rgb != nullptr;
 }
 
-void Compositor::InputSize(int slot, int& w, int& h) const {
+void CompositorD3D11::InputSize(int slot, int& w, int& h) const {
     w = h = 0;
     if (HasInput(slot)) { w = inputs_[slot].w; h = inputs_[slot].h; }
 }
 
 // El contexto se comparte con la interfaz (ImGui): fija todo el estado que usamos.
-void Compositor::ResetState() {
+void CompositorD3D11::ResetState() {
     ctx_->IASetInputLayout(nullptr);
     ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx_->VSSetShader(vs_, nullptr, 0);
@@ -230,7 +230,7 @@ static void SetViewport(ID3D11DeviceContext* ctx, int w, int h) {
     ctx->RSSetViewports(1, &vp);
 }
 
-bool Compositor::UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, int fmt, bool fullLevels) {
+bool CompositorD3D11::UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, int fmt, bool fullLevels) {
     if (w <= 0 || h <= 0 || (w & 1)) return false;
     if (!EnsureInput(slot, w, h, fmt, rowBytes)) return false;
     InputTex& t = inputs_[slot];
@@ -257,7 +257,7 @@ bool Compositor::UploadInput(int slot, const uint8_t* data, int w, int h, int ro
     return true;
 }
 
-bool Compositor::EnsureMid(int w, int h) {
+bool CompositorD3D11::EnsureMid(int w, int h) {
     if (mid_ && w <= midW_ && h <= midH_) return true;
     SafeRelease(mid_); SafeRelease(midRTV_); SafeRelease(midSRV_);
     midW_ = std::max(w, midW_);
@@ -270,7 +270,7 @@ bool Compositor::EnsureMid(int w, int h) {
     return true;
 }
 
-int Compositor::CreateLut(const Lut3D& lut, std::string& err) {
+int CompositorD3D11::CreateLut(const Lut3D& lut, std::string& err) {
     const int n = lut.size;
     if (n < 2 || lut.rgb.size() != (size_t)n * n * n * 3) { err = "LUT vacío"; return -1; }
     std::vector<float> rgba((size_t)n * n * n * 4);
@@ -300,7 +300,7 @@ int Compositor::CreateLut(const Lut3D& lut, std::string& err) {
     return id;
 }
 
-void Compositor::DestroyLut(int id) {
+void CompositorD3D11::DestroyLut(int id) {
     auto it = luts_.find(id);
     if (it == luts_.end()) return;
     SafeRelease(it->second.tex);
@@ -313,7 +313,7 @@ void Compositor::DestroyLut(int id) {
 }
 
 // Imagen de la entrada 'slot' con el LUT aplicado (se recalcula en cada Render).
-ID3D11ShaderResourceView* Compositor::GradedInput(int slot, int lut) {
+ID3D11ShaderResourceView* CompositorD3D11::GradedInput(int slot, int lut) {
     auto lt = luts_.find(lut);
     if (lt == luts_.end() || !HasInput(slot)) return nullptr;
     const InputTex& in = inputs_[slot];
@@ -345,7 +345,7 @@ ID3D11ShaderResourceView* Compositor::GradedInput(int slot, int lut) {
     return gr.srv;
 }
 
-bool Compositor::Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes) {
+bool CompositorD3D11::Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes) {
     if (!comp_) return false;
     ID3D11ShaderResourceView* nullSRV = nullptr;
     const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};  // RGB 0 -> negro legal (código 16)
@@ -472,3 +472,5 @@ bool Compositor::Render(const std::vector<LayerDraw>& layers, const RenderOption
     ctx_->Unmap(staging_, 0);
     return true;
 }
+
+std::unique_ptr<Compositor> CreateCompositor() { return std::make_unique<CompositorD3D11>(); }

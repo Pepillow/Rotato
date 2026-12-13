@@ -1,11 +1,11 @@
-// Compositor en GPU (Direct3D 11). En macOS se sustituye por una versión Metal
-// con la misma interfaz.
+// Compositor en GPU: compone las capas y deja la salida lista para la tarjeta (UYVY o v210).
+// Interfaz común; cada plataforma tiene su implementación: Direct3D 11 en Windows
+// (CompositorD3D11.cpp) y Metal en macOS (CompositorMetal.mm). Las dos ejecutan los mismos
+// algoritmos (Shaders.h y ShadersMetal.h) y las autopruebas comprueban que dan lo mismo.
 #pragma once
-#include <d3d11.h>
 #include <cstdint>
-#include <map>
+#include <memory>
 #include <string>
-#include <utility>
 #include <vector>
 
 struct Lut3D;
@@ -18,7 +18,7 @@ struct LayerDraw {
     int rotation;
     int scaler = 0;        // 0 = Lanczos-3, 1 = píxel exacto, 2 = Lanczos-4
     float antiRing = 0.8f; // 0..1
-    float sharpen = 0;     // nitidez de la capa (compensación del escalado), 0..1
+    float sharpen = 0;     // nitidez de la capa (compensación del escalado), 0..1,5
     int lut = -1;          // LUT 3D (de CreateLut), -1 = ninguno
 };
 
@@ -28,109 +28,41 @@ struct RenderOptions {
 
 class Compositor {
 public:
-    ~Compositor();
-    bool Init(std::string& err);
+    virtual ~Compositor() = default;
+    virtual bool Init(std::string& err) = 0;
+    virtual const char* ApiName() const = 0;  // "Direct3D 11", "Metal"
     // ten = salida en 10 bits (v210); si no, UYVY 8 bits.
-    bool SetOutputSize(int w, int h, bool ten, std::string& err);
-    bool OutputTenBit() const { return outTen_; }
+    virtual bool SetOutputSize(int w, int h, bool ten, std::string& err) = 0;
+    virtual bool OutputTenBit() const = 0;
     static int V210RowBytes(int w) { return ((w + 47) / 48) * 128; }
 
     // Sube un fotograma de la entrada 'slot' y lo convierte a RGB en GPU.
     // fmt: 0 = UYVY 8 bits, 1 = v210 (YUV 4:2:2 10 bits), 2 = r210 (RGB 4:4:4 10 bits), 3 = DPX (RGB 10 bits, AJA).
-    bool UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, int fmt = 0,
-                     bool fullLevels = false);
-    bool HasInput(int slot) const;
+    virtual bool UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, int fmt = 0,
+                             bool fullLevels = false) = 0;
+    virtual bool HasInput(int slot) const = 0;
+    virtual void InputSize(int slot, int& w, int& h) const = 0;
 
     // LUT 3D en la GPU. Devuelve un identificador (>= 0) para LayerDraw::lut, o -1 si falla.
-    int CreateLut(const Lut3D& lut, std::string& err);
-    void DestroyLut(int id);
-    void InputSize(int slot, int& w, int& h) const;
+    virtual int CreateLut(const Lut3D& lut, std::string& err) = 0;
+    virtual void DestroyLut(int id) = 0;
 
-    // Compone las capas y deja el resultado en UYVY en dst (rowBytes de la tarjeta).
+    // Compone las capas y deja el resultado en dst (rowBytes de la tarjeta).
     // Con dst == nullptr solo compone (para la vista previa sin salida).
-    bool Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes);
+    virtual bool Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes) = 0;
+    virtual int OutputWidth() const = 0;
+    virtual int OutputHeight() const = 0;
 
-    ID3D11Device* Device() const { return dev_; }
-    ID3D11DeviceContext* Context() const { return ctx_; }
-    ID3D11ShaderResourceView* OutputSRV() const { return previewSRV_; }  // como sale
-    ID3D11ShaderResourceView* InputSRV(int slot) const { return HasInput(slot) ? inputs_[slot].rgbSRV : nullptr; }
-    int OutputWidth() const { return outW_; }
-    int OutputHeight() const { return outH_; }
+    // Texturas para la interfaz (ImTextureID de la plataforma), con una referencia propia: hay que
+    // devolverla con ReleaseTexture cuando la interfaz termine el fotograma (el hilo de render puede
+    // rehacerlas mientras tanto).
+    virtual void* AcquireOutputTexture() = 0;          // la salida, tal como sale
+    virtual void* AcquireInputTexture(int slot) = 0;   // una entrada, ya en RGB
+    virtual void ReleaseTexture(void* tex) = 0;
 
-private:
-    struct InputTex {
-        int w = 0, h = 0, words = 0;
-        int fmt = 0;
-        ID3D11Texture2D* upload = nullptr;          // UYVY (RGBA8, w/2 x h), dinámica
-        ID3D11ShaderResourceView* uploadSRV = nullptr;
-        ID3D11Texture2D* rgb = nullptr;             // RGBA16F, w x h
-        ID3D11RenderTargetView* rgbRTV = nullptr;
-        ID3D11ShaderResourceView* rgbSRV = nullptr;
-        void Release();
-    };
-    bool EnsureInput(int slot, int w, int h, int fmt, int rowBytes);
-    void ResetState();
-    template <class T> void UpdateCB(ID3D11Buffer* cb, const T& data);
-    void ReleaseOutput();
-
-    ID3D11Device* dev_ = nullptr;
-    ID3D11DeviceContext* ctx_ = nullptr;
-    ID3D11VertexShader* vs_ = nullptr;
-    ID3D11PixelShader* psDecode_ = nullptr;
-    ID3D11PixelShader* psLayer_ = nullptr;
-    ID3D11PixelShader* psEncode_ = nullptr;
-    ID3D11PixelShader* psPreview_ = nullptr;
-    ID3D11PixelShader* psDecodeV210_ = nullptr;
-    ID3D11PixelShader* psDecodeR210_ = nullptr;
-    ID3D11PixelShader* psEncodeV210_ = nullptr;
-    bool outTen_ = false;
-    ID3D11Buffer* cbDecode_ = nullptr;
-    ID3D11Buffer* cbLayer_ = nullptr;
-    ID3D11Buffer* cbEncode_ = nullptr;
-    ID3D11RasterizerState* rsScissor_ = nullptr;
-    ID3D11RasterizerState* rsNoScissor_ = nullptr;
-
-    std::vector<InputTex> inputs_;
-
-    // LUTs: textura 3D (RGBA 32 bits por canal) y, por cada entrada que la usa, la imagen de la
-    // entrada ya con el LUT aplicado (se calcula una vez por fotograma aunque la usen varias capas).
-    struct LutTex {
-        ID3D11Texture3D* tex = nullptr;
-        ID3D11ShaderResourceView* srv = nullptr;
-        int size = 0;
-        float dmin[3] = {0, 0, 0}, dmax[3] = {1, 1, 1};
-    };
-    struct Graded {
-        int w = 0, h = 0;
-        ID3D11Texture2D* tex = nullptr;
-        ID3D11RenderTargetView* rtv = nullptr;
-        ID3D11ShaderResourceView* srv = nullptr;
-        void Release();
-    };
-    std::map<int, LutTex> luts_;
-    int nextLut_ = 0;
-    std::map<std::pair<int, int>, Graded> graded_;  // (entrada, LUT) -> imagen con el LUT
-    ID3D11PixelShader* psLut_ = nullptr;
-    // Escalado en dos pasadas: textura intermedia (ancho de destino x filas del recorte), se reutiliza.
-    ID3D11PixelShader* psScaleH_ = nullptr;
-    ID3D11PixelShader* psScaleV_ = nullptr;
-    ID3D11Buffer* cbScale_ = nullptr;
-    ID3D11Texture2D* mid_ = nullptr;
-    ID3D11RenderTargetView* midRTV_ = nullptr;
-    ID3D11ShaderResourceView* midSRV_ = nullptr;
-    int midW_ = 0, midH_ = 0;
-    bool EnsureMid(int w, int h);
-    ID3D11Buffer* cbLut_ = nullptr;
-    ID3D11ShaderResourceView* GradedInput(int slot, int lut);
-
-    int outW_ = 0, outH_ = 0;
-    ID3D11Texture2D* comp_ = nullptr;               // RGBA16F
-    ID3D11RenderTargetView* compRTV_ = nullptr;
-    ID3D11ShaderResourceView* compSRV_ = nullptr;
-    ID3D11Texture2D* enc_ = nullptr;                // RGBA8 (UYVY) outW/2 x outH
-    ID3D11RenderTargetView* encRTV_ = nullptr;
-    ID3D11Texture2D* staging_ = nullptr;
-    ID3D11Texture2D* preview_ = nullptr;             // RGBA8 para la interfaz
-    ID3D11RenderTargetView* previewRTV_ = nullptr;
-    ID3D11ShaderResourceView* previewSRV_ = nullptr;
+    // Objetos nativos para la ventana de la plataforma (ID3D11Device/Context, MTLDevice/MTLCommandQueue).
+    virtual void* NativeDevice() const = 0;
+    virtual void* NativeQueue() const = 0;
 };
+
+std::unique_ptr<Compositor> CreateCompositor();

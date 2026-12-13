@@ -1,6 +1,7 @@
 // Rotato: multiview por software para tarjetas Blackmagic DeckLink y AJA.
-// Interfaz gráfica (Dear ImGui + Direct3D 11) sobre el motor de captura,
-// composición en GPU y salida SDI.
+// Interfaz gráfica (Dear ImGui) sobre el motor de captura, composición en GPU y salida SDI.
+// Este archivo no depende de la plataforma: la ventana, los diálogos y las rutas están en
+// Platform.h (PlatformWin.cpp en Windows, PlatformMac.mm en macOS).
 //
 // Modelo:
 //  - Conector: cada toma de vídeo de una tarjeta (p. ej. "DeckLink Duo (2)" o "Kona 4 · SDI 2"),
@@ -8,11 +9,6 @@
 //  - Entrada 1..8: entradas globales. Se asigna un conector a cada una, y las capas
 //    de todos los layouts hacen referencia a entradas, no a conectores.
 //  - Salida: un conector libre.
-#include <windows.h>
-#include <objbase.h>
-#include <d3d11.h>
-#include <dxgi1_3.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -28,8 +24,6 @@
 #include <vector>
 
 #include "imgui.h"
-#include "imgui_impl_dx11.h"
-#include "imgui_impl_win32.h"
 #include "imgui_internal.h"  // orden visual de las pestañas reordenables
 
 #include "Compositor.h"
@@ -38,40 +32,14 @@
 #include "Levels.h"
 #include "LevelTracker.h"
 #include "Lut.h"
-#include <commdlg.h>
-
-extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
-
-static HWND gHwnd;
-
-static std::string ExeDir() {
-    char p[MAX_PATH];
-    GetModuleFileNameA(nullptr, p, MAX_PATH);
-    std::string s(p);
-    size_t k = s.find_last_of("\\/");
-    return k == std::string::npos ? "" : s.substr(0, k + 1);
-}
-
-// Configuración en la carpeta estándar de Windows para los ajustes de cada usuario
-// (%APPDATA%\Rotato, oculta como la Library de macOS), no junto al programa.
-// Si había un rotato.ini junto al exe de versiones anteriores, se traslada allí.
-static std::string ConfigPath(const char* file) {
-    std::string dir;
-    if (const char* ad = getenv("APPDATA")) dir = std::string(ad) + "\\Rotato\\";
-    if (dir.empty() || (!CreateDirectoryA(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS))
-        return ExeDir() + file;  // sin AppData utilizable: como antes
-    std::string path = dir + file, old = ExeDir() + file;
-    if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetFileAttributesA(old.c_str()) != INVALID_FILE_ATTRIBUTES)
-        if (!MoveFileExA(old.c_str(), path.c_str(), MOVEFILE_COPY_ALLOWED)) CopyFileA(old.c_str(), path.c_str(), TRUE);
-    return path;
-}
+#include "Platform.h"
 
 static double Now() {
     using namespace std::chrono;
     return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
-static ImTextureID Tex(ID3D11ShaderResourceView* srv) { return (ImTextureID)(intptr_t)srv; }
+static ImTextureID Tex(void* tex) { return (ImTextureID)(intptr_t)tex; }
 
 // ============================================================ estado
 struct Connector {
@@ -101,7 +69,7 @@ struct App {
     int uiLayout = 0;
     std::string cfgPath;
 
-    Compositor comp;
+    std::unique_ptr<Compositor> comp;
     ConnectorList devs;                  // conectores de todos los fabricantes
     std::vector<Connector> conns;
     double infoTime = 0;
@@ -209,7 +177,7 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
             for (int c = 0; c < (int)g.conns.size(); ++c)
                 if (g.conns[c].demoPattern >= 0) {
                     auto pat = MakePattern(g.conns[c].demoPattern, 1920, 1080);
-                    g.comp.UploadInput(c, pat.data(), 1920, 1080, 1920 * 2, false);
+                    g.comp->UploadInput(c, pat.data(), 1920, 1080, 1920 * 2, false);
                 }
             g.demoUploaded = true;
         }
@@ -218,11 +186,11 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
             for (auto& [s, ic] : slots)
                 if (ic.device == c) full = ic.fullLevels;
             g.seqs[c] = in->WithLatestFrame(g.seqs[c], [&](const uint8_t* p, int w, int h, int rb, bool il, int fmt) {
-                g.comp.UploadInput(c, p, w, h, rb, il, fmt, full);
+                g.comp->UploadInput(c, p, w, h, rb, il, fmt, full);
             });
         }
         std::vector<LayerDraw> draws;
-        const int ow = g.comp.OutputWidth(), oh = g.comp.OutputHeight();
+        const int ow = g.comp->OutputWidth(), oh = g.comp->OutputHeight();
         for (const LayerConfig& l : layers) {
             auto it = slots.find(l.input);
             if (it == slots.end() || it->second.device < 0) continue;
@@ -231,7 +199,7 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
             bool live = c < (int)g.conns.size() && g.conns[c].demoPattern >= 0;
             for (auto& p : caps) live |= p.first == c && p.second->GetStatus().signal;
             int sw, sh;
-            g.comp.InputSize(c, sw, sh);
+            g.comp->InputSize(c, sw, sh);
             LayerPlacement pl;
             if (!live || !sw || !PlaceLayer(l, it->second, sw, sh, ow, oh, pl)) continue;
             LayerDraw d;
@@ -251,7 +219,7 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
             }
             draws.push_back(d);
         }
-        g.comp.Render(draws, opt, dst, rowBytes);
+        g.comp->Render(draws, opt, dst, rowBytes);
     }
     for (auto& p : caps) p.second->Drop();
 }
@@ -431,7 +399,7 @@ static void StartOutput() {
     {
         std::lock_guard<std::mutex> lk(g.gpu);
         std::string e;
-        g.comp.SetOutputSize(vm.w, vm.h, g.ui.output.tenBit, e);
+        g.comp->SetOutputSize(vm.w, vm.h, g.ui.output.tenBit, e);
     }
     IPlayout* o = dev->CreatePlayout();
     std::string err;
@@ -622,11 +590,11 @@ static void ColorDot(ImU32 col) {
     ImGui::SameLine();
 }
 
-static ID3D11ShaderResourceView* GrabSRV(int conn, int& w, int& h, std::vector<ID3D11ShaderResourceView*>& refs) {
+static void* GrabSRV(int conn, int& w, int& h, std::vector<void*>& refs) {
     std::lock_guard<std::mutex> lk(g.gpu);
-    ID3D11ShaderResourceView* srv = g.comp.InputSRV(conn);
-    g.comp.InputSize(conn, w, h);
-    if (srv) { srv->AddRef(); refs.push_back(srv); }
+    void* srv = g.comp->AcquireInputTexture(conn);
+    g.comp->InputSize(conn, w, h);
+    if (srv) refs.push_back(srv);
     return srv;
 }
 
@@ -635,7 +603,7 @@ static void SourceSize(int slot, int& w, int& h) {
     if (!SlotHasConnector(slot)) return;
     std::lock_guard<std::mutex> lk(g.gpu);
     int a, b;
-    g.comp.InputSize(g.ui.inputs[slot].device, a, b);
+    g.comp->InputSize(g.ui.inputs[slot].device, a, b);
     if (a) { w = a; h = b; }
 }
 
@@ -670,7 +638,7 @@ static void SanitizeName(std::string& n) {
     n.erase(std::remove_if(n.begin(), n.end(), [](char c) { return c == ';' || c == '#'; }), n.end());
 }
 
-static void PreviewBox(ID3D11ShaderResourceView* srv, int w, int h, const char* emptyText, ImU32 border) {
+static void PreviewBox(void* srv, int w, int h, const char* emptyText, ImU32 border) {
     float tw = ImGui::GetContentRegionAvail().x;
     float th = tw * 9.0f / 16.0f;
     ImVec2 p0 = ImGui::GetCursorScreenPos();
@@ -741,7 +709,7 @@ static bool ConnectorAvailable(int c, int slot, std::string* why) {
     return true;
 }
 
-static void InputsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
+static void InputsPanel(std::vector<void*>& refs) {
     Section("Entradas");
     if (!g.driverVer.empty()) {
         int a = 0, b = 0;
@@ -798,7 +766,7 @@ static void InputsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
             }
             ImU32 border = kLayerCol[s % 8];
             int w = 0, h = 0;
-            ID3D11ShaderResourceView* srv = nullptr;
+            void* srv = nullptr;
             bool signal = false;
             const char* empty = "Sin conector";
             if (c >= 0) {
@@ -962,7 +930,7 @@ static void OutputSection() {
                 for (int c = 0; c < (int)g.conns.size(); ++c) CloseCapture(c);
                 ManageCaptures();
                 StartOutput();
-                if (!g.out) { std::lock_guard<std::mutex> lk(g.gpu); std::string e; g.comp.SetOutputSize(g.comp.OutputWidth(), g.comp.OutputHeight(), g.ui.output.tenBit, e); }
+                if (!g.out) { std::lock_guard<std::mutex> lk(g.gpu); std::string e; g.comp->SetOutputSize(g.comp->OutputWidth(), g.comp->OutputHeight(), g.ui.output.tenBit, e); }
             });
         }
         Tip("10 bits en entrada y salida: sin bandas en degradados. Mismo retardo; solo un 33 % más de datos por fotograma.");
@@ -994,7 +962,7 @@ static void PushPanelScrollbar(bool scrolls) {
     ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(1, 1, 1, .32f * a));
 }
 
-static void LeftPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
+static void LeftPanel(std::vector<void*>& refs) {
     InputsPanel(refs);
     OutputSection();
 }
@@ -1006,15 +974,15 @@ static std::string LayerLabel(const LayerConfig& l) {
     return s;
 }
 
-static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
-    ID3D11ShaderResourceView* srv = nullptr;
+static void EditorPanel(std::vector<void*>& refs) {
+    void* srv = nullptr;
     int ow, oh;
     {
         std::lock_guard<std::mutex> lk(g.gpu);
-        srv = g.comp.OutputSRV();
-        if (srv) { srv->AddRef(); refs.push_back(srv); }
-        ow = g.comp.OutputWidth();
-        oh = g.comp.OutputHeight();
+        srv = g.comp->AcquireOutputTexture();
+        if (srv) refs.push_back(srv);
+        ow = g.comp->OutputWidth();
+        oh = g.comp->OutputHeight();
     }
     if (!srv || ow <= 0) return;
 
@@ -1164,10 +1132,10 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
 }
 
 // Recorte sobre la imagen de la entrada.
-static void CropEditor(LayerConfig& l, std::vector<ID3D11ShaderResourceView*>& refs) {
+static void CropEditor(LayerConfig& l, std::vector<void*>& refs) {
     int conn = SlotHasConnector(l.input) ? g.ui.inputs[l.input].device : -1;
     int w = 0, h = 0;
-    ID3D11ShaderResourceView* srv = conn >= 0 && Capturing(conn) ? GrabSRV(conn, w, h, refs) : nullptr;
+    void* srv = conn >= 0 && Capturing(conn) ? GrabSRV(conn, w, h, refs) : nullptr;
     if (!srv || w <= 0) {
         Hint("Conecta una señal a esta entrada para dibujar el recorte sobre su imagen.");
         return;
@@ -1419,10 +1387,10 @@ static void LoadLutEntry(const LutEntry& e) {
     const bool ok = LoadCube(e.path, lut, err);
     std::lock_guard<std::mutex> lk(g.gpu);
     App::LutRuntime& rt = g.lutRt[e.id];
-    if (rt.handle >= 0) g.comp.DestroyLut(rt.handle);
+    if (rt.handle >= 0) g.comp->DestroyLut(rt.handle);
     rt = App::LutRuntime();
     if (!ok) { rt.err = err; return; }
-    rt.handle = g.comp.CreateLut(lut, err);
+    rt.handle = g.comp->CreateLut(lut, err);
     if (rt.handle < 0) { rt.err = err; return; }
     rt.size = lut.size;
     rt.from1D = lut.from1D;
@@ -1456,7 +1424,7 @@ static void RemoveLut(const std::string& id) {
         std::lock_guard<std::mutex> lk(g.gpu);
         auto it = g.lutRt.find(id);
         if (it != g.lutRt.end()) {
-            if (it->second.handle >= 0) g.comp.DestroyLut(it->second.handle);
+            if (it->second.handle >= 0) g.comp->DestroyLut(it->second.handle);
             g.lutRt.erase(it);
         }
     }
@@ -1472,20 +1440,7 @@ static void RemoveLut(const std::string& id) {
 }
 
 static std::string ChooseCubeFile() {
-    wchar_t file[1024] = L"";
-    OPENFILENAMEW ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = gHwnd;
-    ofn.lpstrFilter = L"LUT 3D (*.cube)\0*.cube\0Todos los archivos\0*.*\0";
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = 1024;
-    ofn.lpstrTitle = L"Cargar LUT";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (!GetOpenFileNameW(&ofn)) return "";
-    int n = WideCharToMultiByte(CP_UTF8, 0, file, -1, nullptr, 0, nullptr, nullptr);
-    std::string s(n > 1 ? n - 1 : 0, '\0');
-    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, file, -1, &s[0], n, nullptr, nullptr);
-    return s;
+    return plat::ChooseFile("Cargar LUT", "LUT 3D", "cube");
 }
 
 static std::string LutLabel(const std::string& id) {
@@ -1595,7 +1550,7 @@ static void DuplicateLayer(LayoutConfig& L, int idx) {
     MarkDirty();
 }
 
-static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
+static void RightPanel(std::vector<void*>& refs) {
     ImGui::PushItemWidth(-ImGui::GetFontSize() * 6.0f);
     struct PopW { ~PopW() { ImGui::PopItemWidth(); } } popw;
     const ImGuiStyle& st = ImGui::GetStyle();
@@ -1760,7 +1715,7 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         int srcW = 0, srcH = 0;
         if (SlotHasConnector(l.input)) {
             std::lock_guard<std::mutex> lk(g.gpu);
-            g.comp.InputSize(g.ui.inputs[l.input].device, srcW, srcH);
+            g.comp->InputSize(g.ui.inputs[l.input].device, srcW, srcH);
         }
         ImGui::SameLine();
         ImGui::BeginDisabled(!ownCrop);
@@ -1800,9 +1755,9 @@ static bool LayerZoom(const LayerConfig& l, float& zoom) {
     int sw = 0, sh = 0, ow = 0, oh = 0;
     {
         std::lock_guard<std::mutex> lk(g.gpu);
-        g.comp.InputSize(it->second.device, sw, sh);
-        ow = g.comp.OutputWidth();
-        oh = g.comp.OutputHeight();
+        g.comp->InputSize(it->second.device, sw, sh);
+        ow = g.comp->OutputWidth();
+        oh = g.comp->OutputHeight();
     }
     LayerPlacement pl;
     if (!sw || !ow || !PlaceLayer(l, it->second, sw, sh, ow, oh, pl)) return false;
@@ -2135,76 +2090,8 @@ static void StatusBar() {
     ImGui::TextDisabled("%s", right);
 }
 
-// ============================================================ ventana y D3D
-static IDXGISwapChain2* gSwap = nullptr;
-static ID3D11RenderTargetView* gRTV = nullptr;
-static HANDLE gWait = nullptr;
-static UINT gResizeW = 0, gResizeH = 0;
-
-static void CreateRTV() {
-    ID3D11Texture2D* bb = nullptr;
-    gSwap->GetBuffer(0, IID_PPV_ARGS(&bb));
-    g.comp.Device()->CreateRenderTargetView(bb, nullptr, &gRTV);
-    bb->Release();
-}
-
-static bool CreateSwapChain() {
-    IDXGIDevice* dxgiDev = nullptr;
-    IDXGIAdapter* adapter = nullptr;
-    IDXGIFactory2* factory = nullptr;
-    if (FAILED(g.comp.Device()->QueryInterface(IID_PPV_ARGS(&dxgiDev)))) return false;
-    dxgiDev->GetAdapter(&adapter);
-    adapter->GetParent(IID_PPV_ARGS(&factory));
-    DXGI_SWAP_CHAIN_DESC1 sd = {};
-    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    sd.SampleDesc.Count = 1;
-    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.BufferCount = 2;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    sd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-    IDXGISwapChain1* sc1 = nullptr;
-    HRESULT hr = factory->CreateSwapChainForHwnd(g.comp.Device(), gHwnd, &sd, nullptr, nullptr, &sc1);
-    factory->Release();
-    adapter->Release();
-    dxgiDev->Release();
-    if (FAILED(hr)) return false;
-    sc1->QueryInterface(IID_PPV_ARGS(&gSwap));
-    sc1->Release();
-    gSwap->SetMaximumFrameLatency(1);
-    gWait = gSwap->GetFrameLatencyWaitableObject();
-    CreateRTV();
-    return true;
-}
-
-static float gNewDpi = 0;  // escala nueva pendiente de aplicar (otra pantalla o cambio de escala en Windows)
-
-static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) return true;
-    switch (msg) {
-        case WM_DPICHANGED: {  // la ventana pasa a una pantalla con otra escala, o cambia la escala de Windows
-            gNewDpi = HIWORD(wParam) / 96.0f;
-            const RECT* r = (const RECT*)lParam;  // tamaño que propone Windows para la nueva escala
-            SetWindowPos(hWnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
-            return 0;
-        }
-        case WM_SIZE:
-            if (wParam != SIZE_MINIMIZED) { gResizeW = LOWORD(lParam); gResizeH = HIWORD(lParam); }
-            return 0;
-        case WM_GETMINMAXINFO: {
-            auto* mmi = (MINMAXINFO*)lParam;
-            mmi->ptMinTrackSize.x = 1000;
-            mmi->ptMinTrackSize.y = 640;
-            return 0;
-        }
-        case WM_SYSCOMMAND:
-            if ((wParam & 0xfff0) == SC_KEYMENU) return 0;
-            break;
-        case WM_DESTROY:
-            PostQuitMessage(0);
-            return 0;
-    }
-    return DefWindowProcW(hWnd, msg, wParam, lParam);
-}
+// ============================================================ escala de la interfaz
+static float gNewDpi = 0;  // escala nueva pendiente de aplicar (otra pantalla, cambio de escala del sistema, autoprueba)
 
 static void BuildFonts(float dpi) {
     ImGuiIO& io = ImGui::GetIO();
@@ -2214,23 +2101,20 @@ static void BuildFonts(float dpi) {
     io.FontGlobalScale = 1.0f;
     ImFontConfig fc;
     static const ImWchar ranges[] = {0x0020, 0x00FF, 0x2010, 0x2027, 0x2190, 0x2193, 0};  // latín, guiones, flechas
-    if (GetFileAttributesA("C:\\Windows\\Fonts\\segoeui.ttf") != INVALID_FILE_ATTRIBUTES) {
-        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 16.0f * kUiScale * dpi, &fc, ranges);
-        const char* bold = GetFileAttributesA("C:\\Windows\\Fonts\\seguisb.ttf") != INVALID_FILE_ATTRIBUTES
-                               ? "C:\\Windows\\Fonts\\seguisb.ttf" : "C:\\Windows\\Fonts\\segoeuib.ttf";
-        // Iconos de Windows, fundidos con la fuente normal (Segoe Fluent Icons en Windows 11, MDL2 en 10)
-        const char* iconFont = GetFileAttributesA("C:\\Windows\\Fonts\\SegoeIcons.ttf") != INVALID_FILE_ATTRIBUTES
-                                   ? "C:\\Windows\\Fonts\\SegoeIcons.ttf" : "C:\\Windows\\Fonts\\segmdl2.ttf";
-        if (GetFileAttributesA(iconFont) != INVALID_FILE_ATTRIBUTES) {
+    const plat::Fonts f = plat::SystemFonts();
+    if (!f.regular.empty()) {
+        io.Fonts->AddFontFromFileTTF(f.regular.c_str(), 16.0f * kUiScale * dpi, &fc, ranges);
+        // Iconos del sistema, fundidos con la fuente normal (en Windows, Segoe Fluent Icons o MDL2)
+        if (!f.icons.empty()) {
             static const ImWchar iconRanges[] = {0xE700, 0xE900, 0};
             ImFontConfig ic;
             ic.MergeMode = true;
             ic.GlyphOffset = ImVec2(0, 2.0f * kUiScale * dpi);
-            gIcons = io.Fonts->AddFontFromFileTTF(iconFont, 15.0f * kUiScale * dpi, &ic, iconRanges) != nullptr;
+            gIcons = io.Fonts->AddFontFromFileTTF(f.icons.c_str(), 15.0f * kUiScale * dpi, &ic, iconRanges) != nullptr;
         }
-        if (GetFileAttributesA(bold) != INVALID_FILE_ATTRIBUTES) {
-            gFontBold = io.Fonts->AddFontFromFileTTF(bold, 16.0f * kUiScale * dpi, &fc, ranges);
-            gFontHeader = io.Fonts->AddFontFromFileTTF(bold, 19.0f * kUiScale * dpi, &fc, ranges);
+        if (!f.bold.empty()) {
+            gFontBold = io.Fonts->AddFontFromFileTTF(f.bold.c_str(), 16.0f * kUiScale * dpi, &fc, ranges);
+            gFontHeader = io.Fonts->AddFontFromFileTTF(f.bold.c_str(), 19.0f * kUiScale * dpi, &fc, ranges);
         }
     } else {
         io.FontGlobalScale = dpi * kUiScale;
@@ -2242,20 +2126,6 @@ static void ApplyUiScale(float dpi) {
     ImGui::GetStyle() = ImGuiStyle();
     ApplyStyle(dpi);
     BuildFonts(dpi);
-}
-
-static bool gNoDialogs = false;  // en la autoprueba no puede haber ventanas modales
-
-static LONG WINAPI CrashHandler(EXCEPTION_POINTERS* e) {
-    if (gNoDialogs) {
-        fprintf(stderr, "excepción 0x%08lX\n", (unsigned long)e->ExceptionRecord->ExceptionCode);
-        return EXCEPTION_EXECUTE_HANDLER;
-    }
-    char msg[256];
-    snprintf(msg, sizeof(msg), "Rotato ha fallado (excepción 0x%08lX en %p).\nHaz una captura de este mensaje y envíala.",
-             (unsigned long)e->ExceptionRecord->ExceptionCode, e->ExceptionRecord->ExceptionAddress);
-    MessageBoxA(nullptr, msg, "Rotato", MB_ICONERROR);
-    return EXCEPTION_EXECUTE_HANDLER;
 }
 
 // ============================================================ autoprueba (CI)
@@ -2287,7 +2157,7 @@ static void RunRenderChecks(SelfTest& st) {
     std::vector<uint8_t> buf((size_t)RB * H);
     std::string e;
     g.ui.output.tenBit = false;  // estas comprobaciones leen la salida en UYVY 8 bits
-    g.comp.SetOutputSize(W, H, false, e);
+    g.comp->SetOutputSize(W, H, false, e);
     auto renderLayout = [&](int idx) {
         g.uiLayout = idx;
         SyncToRender();
@@ -2394,13 +2264,13 @@ static void RunRenderChecks(SelfTest& st) {
                 }
             {
                 std::lock_guard<std::mutex> lk(g.gpu);
-                g.comp.UploadInput(15, src.data(), W, H, W * 2, false, 0);
+                g.comp->UploadInput(15, src.data(), W, H, W * 2, false, 0);
                 LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1.0f / zoom, 1.0f / zoom}, {1, 1}, 0};
                 d.scaler = scaler;
                 d.antiRing = 0.8f;
                 d.sharpen = sharpen;
                 RenderOptions o;
-                g.comp.Render({d}, o, buf.data(), RB);
+                g.comp->Render({d}, o, buf.data(), RB);
             }
             const double fo = f / zoom;  // ciclos por píxel de salida
             double ss = 0, sc = 0, cc = 0, ys = 0, yc = 0, s1 = 0, c1 = 0, y1 = 0;
@@ -2472,13 +2342,13 @@ static void RunRenderChecks(SelfTest& st) {
                 row[gx * 4 + 3] = (uint32_t)Yv[4] | C << 10 | (uint32_t)Yv[5] << 20;
             }
         }
-        g.comp.SetOutputSize(W, H, true, e);
+        g.comp->SetOutputSize(W, H, true, e);
         {
             std::lock_guard<std::mutex> lk(g.gpu);
-            g.comp.UploadInput(15, in.data(), W, H, RB10, false, 1);
+            g.comp->UploadInput(15, in.data(), W, H, RB10, false, 1);
             LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
             RenderOptions o;
-            g.comp.Render({d}, o, out.data(), RB10);
+            g.comp->Render({d}, o, out.data(), RB10);
         }
         int maxd = 0, notMul4 = 0;
         for (int y = 100; y < 110; ++y) {
@@ -2492,7 +2362,7 @@ static void RunRenderChecks(SelfTest& st) {
                 }
             }
         }
-        g.comp.SetOutputSize(W, H, false, e);
+        g.comp->SetOutputSize(W, H, false, e);
         char what[128];
         snprintf(what, sizeof(what), "10 bits: degradado intacto (dif. máx. %d códigos, %d valores que en 8 bits se perderían)", maxd, notMul4);
         st.Check(maxd <= 1 && notMul4 > 10000, what);
@@ -2512,10 +2382,10 @@ static void RunRenderChecks(SelfTest& st) {
         }
         {
             std::lock_guard<std::mutex> lk(g.gpu);
-            g.comp.UploadInput(15, in.data(), W, H, RBR, false, 2);
+            g.comp->UploadInput(15, in.data(), W, H, RBR, false, 2);
             LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
             RenderOptions o;
-            g.comp.Render({d}, o, buf.data(), RB);
+            g.comp->Render({d}, o, buf.data(), RB);
         }
         st.Check(IsColor(buf.data(), RB, 400, 500, 1, 0, 0) && IsColor(buf.data(), RB, 1500, 500, 0, 1, 0),
                  "entrada RGB 4:4:4 10 bits se lee correctamente");
@@ -2531,10 +2401,10 @@ static void RunRenderChecks(SelfTest& st) {
         }
         {
             std::lock_guard<std::mutex> lk(g.gpu);
-            g.comp.UploadInput(15, in.data(), W, H, RBR, false, 2, true);
+            g.comp->UploadInput(15, in.data(), W, H, RBR, false, 2, true);
             LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
             RenderOptions o;
-            g.comp.Render({d}, o, buf.data(), RB);
+            g.comp->Render({d}, o, buf.data(), RB);
         }
         st.Check(IsColor(buf.data(), RB, 400, 500, 1, 0, 0) && IsColor(buf.data(), RB, 1500, 500, 0, 1, 0),
                  "entrada RGB en niveles de datos (0-1023) se lee correctamente");
@@ -2596,11 +2466,11 @@ static void RunRenderChecks(SelfTest& st) {
         double ms = 0;
         {
             std::lock_guard<std::mutex> lk(g.gpu);
-            g.comp.UploadInput(15, src.data(), W, H, W * 2, false, 0);
+            g.comp->UploadInput(15, src.data(), W, H, W * 2, false, 0);
             RenderOptions o;
-            g.comp.Render(ds, o, buf.data(), RB);  // calentar
+            g.comp->Render(ds, o, buf.data(), RB);  // calentar
             auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < 3; ++i) g.comp.Render(ds, o, buf.data(), RB);
+            for (int i = 0; i < 3; ++i) g.comp->Render(ds, o, buf.data(), RB);
             ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 3;
         }
         char what[160];
@@ -2625,11 +2495,8 @@ static void RunRenderChecks(SelfTest& st) {
             return s;
         };
         auto write = [&](const std::string& name, const std::string& text) {
-            std::string p = st.dir + "/" + name;
-            int n = MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, nullptr, 0);
-            std::wstring w(n, L'\0');
-            MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, &w[0], n);
-            if (FILE* f = _wfopen(w.c_str(), L"wb")) { fwrite(text.data(), 1, text.size(), f); fclose(f); }
+            const std::string p = st.dir + "/" + name;
+            if (FILE* f = plat::OpenFile(p, "wb")) { fwrite(text.data(), 1, text.size(), f); fclose(f); }
             return p;
         };
         const std::string pId = write("LUT identidad 65 \xc3\xb1.cube", cube(65, [](const float* i, float* o) { for (int k = 0; k < 3; ++k) o[k] = i[k]; }));
@@ -2673,7 +2540,7 @@ static void RunRenderChecks(SelfTest& st) {
         const int hs[4] = {handle(idId), handle(idInv), handle(idRed), handle(idGray)};
         {
             std::lock_guard<std::mutex> lk(g.gpu);
-            g.comp.UploadInput(15, in.data(), W, H, RBR, false, 2);
+            g.comp->UploadInput(15, in.data(), W, H, RBR, false, 2);
             std::vector<LayerDraw> ds;
             for (int q = 0; q < 4; ++q) {  // quad: la misma entrada con cuatro LUTs
                 LayerDraw d{15, {(float)(q % 2) * W / 2, (float)(q / 2) * H / 2, (float)W / 2, (float)H / 2}, {0, 0, 1, 1}, {2, 2}, 0};
@@ -2681,7 +2548,7 @@ static void RunRenderChecks(SelfTest& st) {
                 ds.push_back(d);
             }
             RenderOptions o;
-            g.comp.Render(ds, o, buf.data(), RB);
+            g.comp->Render(ds, o, buf.data(), RB);
         }
         const float gy = 0.2126f * 0.8f + 0.7152f * 0.3f + 0.0722f * 0.1f;
         bool quad = IsColor(buf.data(), RB, 480, 270, 0.8f, 0.3f, 0.1f) && IsColor(buf.data(), RB, 1440, 270, 0.2f, 0.7f, 0.9f) &&
@@ -2693,11 +2560,11 @@ static void RunRenderChecks(SelfTest& st) {
         const int hGam = handle(idGam);  // fuera del cerrojo: handle() lo toma
         {
             std::lock_guard<std::mutex> lk(g.gpu);
-            g.comp.UploadInput(15, in.data(), W, H, RBR, false, 2);
+            g.comp->UploadInput(15, in.data(), W, H, RBR, false, 2);
             LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
             d.lut = hGam;
             RenderOptions o;
-            g.comp.Render({d}, o, buf.data(), RB);
+            g.comp->Render({d}, o, buf.data(), RB);
         }
         double maxErr = 0;
         for (int x = W / 20; x < W; x += 7) {
@@ -2768,10 +2635,10 @@ static void RunRenderChecks(SelfTest& st) {
         }
         {
             std::lock_guard<std::mutex> lk(g.gpu);
-            g.comp.UploadInput(15, in.data(), W, H, W * 4, false, 3);
+            g.comp->UploadInput(15, in.data(), W, H, W * 4, false, 3);
             LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
             RenderOptions o;
-            g.comp.Render({d}, o, buf.data(), RB);
+            g.comp->Render({d}, o, buf.data(), RB);
         }
         const int yGray = buf[(size_t)1000 * RB + 960 * 2 + 1];  // luma de salida (gris medio = 126)
         char what[160];
@@ -2868,14 +2735,14 @@ static void RunRenderChecks(SelfTest& st) {
         snprintf(what, sizeof(what), "profundidad del contenido YUV: 10 bits=%d, 8 bits con ceros=%d, 8 bits escalado=%d", b10, b8z, b8s);
         st.Check(b10 == 10 && b8z == 8 && b8s == 8, what);
 
-        g.comp.SetOutputSize(W, H, false, e);
+        g.comp->SetOutputSize(W, H, false, e);
         auto white = [&](int code, bool full) {
             fill([&](int, int) { return code; });
             std::lock_guard<std::mutex> lk(g.gpu);
-            g.comp.UploadInput(15, in.data(), W, H, RB10, false, 1, full);
+            g.comp->UploadInput(15, in.data(), W, H, RB10, false, 1, full);
             LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
             RenderOptions o;
-            g.comp.Render({d}, o, buf.data(), RB);
+            g.comp->Render({d}, o, buf.data(), RB);
             return (int)buf[(size_t)540 * RB + 960 * 2 + 1];  // luma de salida en 8 bits (blanco = 235)
         };
         int yV = white(940, false), yF = white(1023, true), yVasF = white(940, true), yFasV = white(1023, false);
@@ -2931,29 +2798,6 @@ static void RunRenderChecks(SelfTest& st) {
     renderLayout(2);
 }
 
-static void SaveBackbuffer(const std::string& path, ID3D11Texture2D* bb) {
-    D3D11_TEXTURE2D_DESC d;
-    bb->GetDesc(&d);
-    d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.MiscFlags = 0;
-    ID3D11Texture2D* st = nullptr;
-    if (FAILED(g.comp.Device()->CreateTexture2D(&d, nullptr, &st))) return;
-    g.comp.Context()->CopyResource(st, bb);
-    D3D11_MAPPED_SUBRESOURCE m;
-    if (SUCCEEDED(g.comp.Context()->Map(st, 0, D3D11_MAP_READ, 0, &m))) {
-        FILE* f = fopen(path.c_str(), "wb");
-        if (f) {
-            fprintf(f, "P6 %u %u 255\n", d.Width, d.Height);
-            for (UINT y = 0; y < d.Height; ++y) {
-                const uint8_t* row = (const uint8_t*)m.pData + (size_t)y * m.RowPitch;
-                for (UINT x = 0; x < d.Width; ++x) fwrite(row + x * 4, 1, 3, f);
-            }
-            fclose(f);
-        }
-        g.comp.Context()->Unmap(st, 0);
-    }
-    st->Release();
-}
-
 // Escenas de la autoprueba: tamaño de ventana + estado de la interfaz.
 struct Scene { int w, h, layout, sel; bool crop; int out; bool left, right; int edit; const char* file; };
 static const Scene kScenes[] = {
@@ -2992,64 +2836,25 @@ static void SetupDemo() {
     g.conns[3].demoPattern = 2;
 }
 
-// Vigilante: una segunda copia de Rotato, sin ventana, que espera a que la principal termine. Si
-// termina sin parar las salidas (Administrador de tareas, fallo), deja la salida en negro y los
-// canales libres, en vez de un fotograma congelado y canales "en uso por otro programa".
-static int RunGuardian(DWORD pid) {
-    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
-    if (!h) return 0;
-    WaitForSingleObject(h, INFINITE);
-    CloseHandle(h);
-    AjaLog("vigilante: Rotato ha terminado, limpieza");
-    CleanStaleAja();  // si cerró bien no queda nada suyo y no hace nada
-    return 0;
-}
-
-// El vigilante no puede ser hijo directo de Rotato: "Finalizar tarea" del Administrador de tareas
-// cierra la aplicación con sus hijos, y el vigilante moriría con ella. Se lanza a través de un
-// intermediario que termina enseguida: así queda suelto y sobrevive.
-static void StartGuardian(DWORD pid = 0, bool direct = false) {
-    wchar_t exe[MAX_PATH];
-    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
-    if (!pid) pid = GetCurrentProcessId();
-    std::wstring cmd = L"\"" + std::wstring(exe) + (direct ? L"\" --vigilante " : L"\" --lanzar-vigilante ") + std::to_wstring(pid);
-    STARTUPINFOW si = {};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi = {};
-    if (CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
-}
-
-int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
-    for (int i = 1; i + 1 < __argc; ++i) {
-        if (std::string(__argv[i]) == "--vigilante") return RunGuardian((DWORD)strtoul(__argv[i + 1], nullptr, 10));
-        if (std::string(__argv[i]) == "--lanzar-vigilante") {
-            StartGuardian((DWORD)strtoul(__argv[i + 1], nullptr, 10), true);
-            return 0;
-        }
-    }
-    SetUnhandledExceptionFilter(CrashHandler);
-    ImGui_ImplWin32_EnableDpiAwareness();
-    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 1;
-
+// Programa principal, igual en todas las plataformas. Lo llama el main de cada una (PlatformWin.cpp,
+// PlatformMac.mm) después de preparar el proceso.
+int RotatoMain(int argc, char** argv) {
     SelfTest st;
-    for (int i = 1; i < __argc; ++i) {
-        std::string a = __argv[i];
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
         if (a == "--demo") g.demo = true;
-        if (a == "--selftest" && i + 1 < __argc) { st.dir = __argv[++i]; g.demo = true; }
+        if (a == "--selftest" && i + 1 < argc) { st.dir = argv[++i]; g.demo = true; }
     }
-    if (st.dir.empty() && !g.demo) { AjaLog("arranque"); StartGuardian(); }
+    if (st.dir.empty() && !g.demo) { AjaLog("arranque"); plat::StartGuardian(); }
     if (!st.dir.empty()) {
-        CreateDirectoryA(st.dir.c_str(), nullptr);
-        st.log = fopen((st.dir + "/resultado.txt").c_str(), "w");
+        plat::MakeDir(st.dir);
+        st.log = plat::OpenFile(st.dir + "/resultado.txt", "w");
         if (!st.log) return 3;
-        gNoDialogs = true;
+        plat::SetNoDialogs(true);
     }
 
     // ---- configuración
-    g.cfgPath = ConfigPath(g.demo ? "rotato_demo.ini" : "rotato.ini");
+    g.cfgPath = plat::ConfigPath(g.demo ? "rotato_demo.ini" : "rotato.ini");
     std::string err;
     if (!LoadConfig(g.cfgPath, g.ui, err) || !st.dir.empty()) {
         g.ui = AppConfig();
@@ -3070,41 +2875,31 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     g.forceTab = g.uiLayout;
 
     // ---- GPU
-    if (!g.comp.Init(err)) {
+    g.comp = CreateCompositor();
+    if (!g.comp->Init(err)) {
         if (st.log) { fprintf(st.log, "FALLO  GPU: %s\n", err.c_str()); fclose(st.log); return 2; }
-        MessageBoxA(nullptr, ("No se pudo iniciar la GPU: " + err).c_str(), "Rotato", MB_ICONERROR);
+        plat::ShowError("No se pudo iniciar la GPU: " + err);
         return 1;
     }
-    if (st.log) st.Check(true, "Direct3D 11 iniciado y shaders compilados");
-    g.comp.SetOutputSize(1920, 1080, g.ui.output.tenBit, err);
+    if (st.log) st.Check(true, (std::string(g.comp->ApiName()) + " iniciado y shaders compilados").c_str());
+    g.comp->SetOutputSize(1920, 1080, g.ui.output.tenBit, err);
 
-    // ---- ventana
-    HICON icon = LoadIconW(hInst, MAKEINTRESOURCEW(1));
-    WNDCLASSEXW wc = {sizeof(wc), CS_CLASSDC, WndProc, 0, 0, hInst, icon, LoadCursor(nullptr, IDC_ARROW),
-                      nullptr, nullptr, L"Rotato", icon};
-    RegisterClassExW(&wc);
-    int w0 = st.log ? kScenes[0].w : 1600, h0 = st.log ? kScenes[0].h : 940;
-    gHwnd = CreateWindowW(wc.lpszClassName, L"Rotato", WS_OVERLAPPEDWINDOW, 0, 0, w0, h0, nullptr, nullptr, hInst, nullptr);
-    if (!CreateSwapChain()) {
-        if (st.log) { fprintf(st.log, "FALLO  no se pudo crear la ventana Direct3D\n"); fclose(st.log); return 2; }
-        MessageBoxA(nullptr, "No se pudo crear la ventana Direct3D.", "Rotato", MB_ICONERROR);
-        return 1;
-    }
-    ShowWindow(gHwnd, st.log ? SW_SHOWNORMAL : SW_SHOWMAXIMIZED);
-    UpdateWindow(gHwnd);
-
-    // ---- ImGui
+    // ---- ventana e ImGui
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
-    g.dpi = ImGui_ImplWin32_GetDpiScaleForHwnd(gHwnd);
+    int w0 = st.log ? kScenes[0].w : 1600, h0 = st.log ? kScenes[0].h : 940;
+    if (!plat::CreateMainWindow(w0, h0, !st.log, *g.comp, err)) {
+        if (st.log) { fprintf(st.log, "FALLO  no se pudo crear la ventana: %s\n", err.c_str()); fclose(st.log); return 2; }
+        plat::ShowError("No se pudo crear la ventana: " + err);
+        return 1;
+    }
+    g.dpi = plat::WindowDpi();
     ApplyStyle(g.dpi);
     BuildFonts(g.dpi);
-    ImGui_ImplWin32_Init(gHwnd);
-    ImGui_ImplDX11_Init(g.comp.Device(), g.comp.Context());
 
     // ---- conectores
     if (g.demo) SetupDemo();
@@ -3143,30 +2938,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     bool done = false;
     int frameNo = 0, scene = 0;
     while (!done) {
-        WaitForSingleObjectEx(gWait, 50, TRUE);
-        MSG msg;
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-            if (msg.message == WM_QUIT) done = true;
-        }
-        if (done) break;
+        if (!plat::PumpEvents()) break;
+        if (float d = plat::TakeDpiChange(); d > 0) gNewDpi = d;
 
         auto todo = std::move(g.pending);
         g.pending.clear();
         for (auto& f : todo) f();
 
-        if (gResizeW) {
-            std::lock_guard<std::mutex> lk(g.gpu);
-            if (gRTV) { gRTV->Release(); gRTV = nullptr; }
-            gSwap->ResizeBuffers(0, gResizeW, gResizeH, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
-            gResizeW = gResizeH = 0;
-            CreateRTV();
-        }
         // Autoprueba: preparar la escena
         if (st.log && frameNo % 30 == 0 && scene < kSceneCount) {
             const Scene& sc = kScenes[scene];
-            SetWindowPos(gHwnd, nullptr, 0, 0, sc.w, sc.h, SWP_NOMOVE | SWP_NOZORDER);
+            plat::SetWindowSize(sc.w, sc.h);
             g.uiLayout = sc.layout;
             g.forceTab = sc.layout;
             g.selLayer = sc.sel;
@@ -3215,14 +2997,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             if (std::fabs(gNewDpi - g.dpi) > 0.01f) {
                 g.dpi = gNewDpi;
                 ApplyUiScale(g.dpi);
-                ImGui_ImplDX11_InvalidateDeviceObjects();  // la textura de las fuentes se rehace en NewFrame
+                plat::InvalidateFontTexture();  // la textura de las fuentes se rehace en el siguiente fotograma
             }
             gNewDpi = 0;
         }
-        ImGui_ImplDX11_NewFrame();
-        ImGui_ImplWin32_NewFrame();
+        plat::BeginFrame(g.gpu);
         ImGui::NewFrame();
-        std::vector<ID3D11ShaderResourceView*> refs;
+        std::vector<void*> refs;
 
         if (!io.WantTextInput) {
             for (int k = 0; k < 9; ++k)
@@ -3293,18 +3074,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
 
         ImGui::Render();
         {
-            std::lock_guard<std::mutex> lk(g.gpu);
-            const float clear[4] = {0.08f, 0.08f, 0.09f, 1};
-            g.comp.Context()->OMSetRenderTargets(1, &gRTV, nullptr);
-            g.comp.Context()->ClearRenderTargetView(gRTV, clear);
-            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-            g.comp.Context()->OMSetRenderTargets(0, nullptr, nullptr);
             ++frameNo;
-            if (st.log && frameNo % 30 == 29 && scene < kSceneCount) {
-                ID3D11Texture2D* bb = nullptr;
-                gSwap->GetBuffer(0, IID_PPV_ARGS(&bb));
-                SaveBackbuffer(st.dir + "/" + kScenes[scene].file, bb);
-                bb->Release();
+            const bool shot = st.log && frameNo % 30 == 29 && scene < kSceneCount;
+            plat::EndFrame(g.gpu, shot ? st.dir + "/" + kScenes[scene].file : std::string());
+            if (shot) {
                 char what[160];
                 snprintf(what, sizeof(what), "captura %s", kScenes[scene].file);
                 st.Check(true, what);
@@ -3316,25 +3089,22 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
                 }
                 if (++scene == kSceneCount) done = true;
             }
-            gSwap->Present(1, 0);
         }
-        for (auto* r : refs) r->Release();
+        {
+            std::lock_guard<std::mutex> lk(g.gpu);
+            for (auto* r : refs) g.comp->ReleaseTexture(r);
+        }
     }
 
     // ---- cierre
     if (!st.log) Save();
     StopOutput();
     for (int c = 0; c < (int)g.conns.size(); ++c) CloseCapture(c);
-    ImGui_ImplDX11_Shutdown();
-    ImGui_ImplWin32_Shutdown();
+    plat::DestroyMainWindow();
     ImGui::DestroyContext();
-    if (gRTV) gRTV->Release();
-    if (gSwap) gSwap->Release();
     g.conns.clear();
     g.devs.clear();
-    DestroyWindow(gHwnd);
-    UnregisterClassW(wc.lpszClassName, wc.hInstance);
-    CoUninitialize();
+    g.comp.reset();
     if (st.log) {
         fprintf(st.log, "%s\n", st.fails ? "RESULTADO: HAY FALLOS" : "RESULTADO: TODO CORRECTO");
         fclose(st.log);

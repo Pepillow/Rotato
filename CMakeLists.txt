@@ -60,9 +60,10 @@ if(ROTATO_AJA)
 endif()
 
 add_executable(rotato WIN32
-    src/main.cpp
+    src/App.cpp
+    src/PlatformWin.cpp
     src/Config.cpp
-    src/Compositor.cpp
+    src/CompositorD3D11.cpp
     src/DeckLinkIO.cpp
     src/VideoIO.cpp
     src/Lut.cpp
