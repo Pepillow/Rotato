@@ -53,6 +53,9 @@ public:
         uint64_t frames = 0;      // fotogramas con señal
         uint64_t callbacks = 0;   // fotogramas recibidos en total (con o sin señal)
         std::string note;         // aviso sobre la señal (p. ej. RGB 4:4:4)
+        std::string sampling;     // "YUV 4:2:2" o "RGB 4:4:4", si la tarjeta lo ha detectado
+        int signalBits = 0;       // profundidad que declara la señal (8/10/12), 0 = no informada
+        int contentBits = 0;      // profundidad real del contenido medida en la imagen (8 o 10), 0 = sin medir
     };
     Status GetStatus();
 

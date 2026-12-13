@@ -251,6 +251,11 @@ HRESULT InputDevice::VideoInputFormatChanged(BMDVideoInputFormatChangedEvents ev
     if (!mode || !in_) return S_OK;
     {
         std::lock_guard<std::mutex> lk(mtx_);
+        status_.sampling = (flags & bmdDetectedVideoInputRGB444) ? "RGB 4:4:4"
+                           : (flags & bmdDetectedVideoInputYCbCr422) ? "YUV 4:2:2" : status_.sampling;
+        status_.signalBits = (flags & bmdDetectedVideoInput12BitDepth) ? 12
+                             : (flags & bmdDetectedVideoInput10BitDepth) ? 10
+                             : (flags & bmdDetectedVideoInput8BitDepth) ? 8 : status_.signalBits;
         status_.note = (flags & bmdDetectedVideoInputRGB444)
                            ? "La señal llega en RGB 4:4:4. Rotato espera YUV 4:2:2: cámbialo en el equipo de origen "
                              "(en DaVinci, desactiva \"Use 4:4:4 SDI\")."
@@ -296,7 +301,26 @@ HRESULT InputDevice::VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame, IDe
     FrameAccess acc(frame, false);
     if (!acc.Bytes()) return S_OK;
 
+    // Profundidad real del contenido: un origen de 8 bits llega por SDI con los dos bits
+    // bajos de cada muestra a cero. Se mide de vez en cuando sobre unas cuantas líneas.
+    int measured = 0;
+    if (ten_ && (status_.frames % 25) == 0) {
+        const uint8_t* p = acc.Bytes();
+        size_t lsb = 0, total = 0;
+        for (int y = 0; y < h; y += 32) {
+            const uint32_t* row = (const uint32_t*)(p + (size_t)y * rb);
+            for (int i = 0; i < rb / 4; ++i) {
+                uint32_t v = row[i];
+                lsb += ((v & 3) != 0) + (((v >> 10) & 3) != 0) + (((v >> 20) & 3) != 0);
+                total += 3;
+            }
+        }
+        if (total) measured = (lsb * 1000 / total) >= 5 ? 10 : 8;  // >0,5 % de muestras con bits bajos
+    }
+
     std::lock_guard<std::mutex> lk(mtx_);
+    if (measured) status_.contentBits = measured;
+    if (!ten_) status_.contentBits = 0;
     buf_.resize((size_t)rb * h);
     memcpy(buf_.data(), acc.Bytes(), buf_.size());
     w_ = w; h_ = h; rowBytes_ = rb;

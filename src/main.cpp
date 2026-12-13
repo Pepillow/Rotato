@@ -618,7 +618,16 @@ static std::string SlotStatus(int s, ImVec4& col) {
     if (k.demoPattern >= 0) { col = kGreen; return src + "1080p25"; }
     if (k.cap) {
         auto st = k.cap->GetStatus();
-        if (st.signal) { col = kGreen; return src + st.modeName + (st.interlaced ? " (entrelazado)" : ""); }
+        if (st.signal) {
+            col = kGreen;
+            std::string s = src + st.modeName + (st.interlaced ? " (entrelazado)" : "");
+            if (!st.sampling.empty()) s += "  ·  " + st.sampling;
+            if (!k.cap->TenBit()) s += "  ·  capturando en 8 bits";
+            else if (st.contentBits == 8) s += "  ·  10 bits (contenido de 8)";
+            else if (st.contentBits == 10) s += "  ·  10 bits";
+            else if (st.signalBits) s += "  ·  " + std::to_string(st.signalBits) + " bits";
+            return s;
+        }
         col = kAmber;
         return src + "sin señal";
     }
@@ -710,6 +719,8 @@ static void InputsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
             if (c >= 0 && g.conns[c].cap) {
                 auto stt = g.conns[c].cap->GetStatus();
                 if (!stt.note.empty()) Wrapped(kAmber, "%s", stt.note.c_str());
+                if (stt.signal && stt.contentBits == 8)
+                    Hint("La señal SDI va en 10 bits, pero lo que llega solo usa 8: el equipo de origen está sacando 8 bits.");
                 if (stt.signal && g.out && g.outFps > 0 && std::fabs(stt.fps - g.outFps) > 0.01)
                     Wrapped(kAmber, "Cadencia distinta a la salida: se repiten o descartan fotogramas.");
             }
