@@ -1878,8 +1878,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     g.comp.SetOutputSize(1920, 1080, err);
 
     // ---- ventana
-    WNDCLASSEXW wc = {sizeof(wc), CS_CLASSDC, WndProc, 0, 0, hInst, nullptr, LoadCursor(nullptr, IDC_ARROW),
-                      nullptr, nullptr, L"Rotato", nullptr};
+    HICON icon = LoadIconW(hInst, MAKEINTRESOURCEW(1));
+    WNDCLASSEXW wc = {sizeof(wc), CS_CLASSDC, WndProc, 0, 0, hInst, icon, LoadCursor(nullptr, IDC_ARROW),
+                      nullptr, nullptr, L"Rotato", icon};
     RegisterClassExW(&wc);
     int w0 = st.log ? kScenes[0].w : 1600, h0 = st.log ? kScenes[0].h : 940;
     gHwnd = CreateWindowW(wc.lpszClassName, L"Rotato", WS_OVERLAPPEDWINDOW, 0, 0, w0, h0, nullptr, nullptr, hInst, nullptr);

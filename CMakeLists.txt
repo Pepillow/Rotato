@@ -48,6 +48,7 @@ add_executable(rotato WIN32
     src/Compositor.cpp
     src/DeckLinkIO.cpp
     "${DL_GEN}/DeckLinkAPI_i.c"
+    resources/rotato.rc
     ${IMGUI_SOURCES})
 
 target_include_directories(rotato PRIVATE src "${DL_GEN}" "${DECKLINK_SDK_DIR}" ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
