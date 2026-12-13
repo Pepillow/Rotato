@@ -73,6 +73,20 @@ static std::string ExeDir() {
     return k == std::string::npos ? "" : s.substr(0, k + 1);
 }
 
+// Configuración en la carpeta estándar de Windows para los ajustes de cada usuario
+// (%APPDATA%\Rotato, oculta como la Library de macOS), no junto al programa.
+// Si había un rotato.ini junto al exe de versiones anteriores, se traslada allí.
+static std::string ConfigPath(const char* file) {
+    std::string dir;
+    if (const char* ad = getenv("APPDATA")) dir = std::string(ad) + "\\Rotato\\";
+    if (dir.empty() || (!CreateDirectoryA(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS))
+        return ExeDir() + file;  // sin AppData utilizable: como antes
+    std::string path = dir + file, old = ExeDir() + file;
+    if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetFileAttributesA(old.c_str()) != INVALID_FILE_ATTRIBUTES)
+        if (!MoveFileExA(old.c_str(), path.c_str(), MOVEFILE_COPY_ALLOWED)) CopyFileA(old.c_str(), path.c_str(), TRUE);
+    return path;
+}
+
 static double Now() {
     using namespace std::chrono;
     return duration<double>(steady_clock::now().time_since_epoch()).count();
@@ -2176,7 +2190,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     }
 
     // ---- configuración
-    g.cfgPath = ExeDir() + (g.demo ? "rotato_demo.ini" : "rotato.ini");
+    g.cfgPath = ConfigPath(g.demo ? "rotato_demo.ini" : "rotato.ini");
     std::string err;
     if (!LoadConfig(g.cfgPath, g.ui, err) || !st.dir.empty()) {
         g.ui = AppConfig();

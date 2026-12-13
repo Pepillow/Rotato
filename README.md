@@ -26,7 +26,7 @@ Ejecuta `Rotato.exe --demo` (desde una ventana de comandos, o creando un acceso 
   - **Recortar:** recuadro sobre la imagen de la entrada. Con **Mantener proporción** (activado por defecto) conserva la forma de la imagen y funciona como un zoom sin deformar. Al desactivar "Recortar" el recuadro se recuerda.
 - **Calidad de la salida** (panel izquierdo, bajo Salida): escalado (Lanczos-3, Lanczos-4 o píxel exacto), anti-ringing, pre-enfoque, profundidad (10 bits por defecto, en entrada y salida) y preroll. La Lupa solo se ve en la pantalla del ordenador, nunca en la salida SDI. La vista previa muestra la salida tal como sale, con el pre-enfoque, pero reducida. Para ver el detalle fino activa **Lupa** bajo el lienzo (200 % junto al ratón). El anti-ringing solo actúa al ampliar.
 
-Todo se guarda solo en `rotato.ini`, junto al programa.
+Todo se guarda solo en `%APPDATA%\Rotato\rotato.ini` (la carpeta de ajustes de tu usuario; para abrirla, escribe `%APPDATA%\Rotato` en la barra del Explorador). Si tenías un `rotato.ini` junto al programa de una versión anterior, se traslada allí automáticamente.
 
 ## Notas
 
