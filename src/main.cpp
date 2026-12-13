@@ -121,6 +121,9 @@ struct App {
     int openQuality = -1;        // autoprueba: abrir/cerrar el apartado de calidad
     bool scaleEditOpen = false;  // apartado "Ajustar" del escalado de la capa
     bool scrollRightEnd = false; // autoprueba: panel derecho desplazado hasta el final
+    bool hasClip = false;        // capa copiada (Ctrl+C), con todo: entrada, posición, recorte, escalado...
+    LayerConfig clip;
+    int clipLayoutUid = -1;      // layout del que se copió
     bool showLeft = true, showRight = true;
     std::set<int> editing;       // entradas desplegadas para elegir conector
     int forceTab = 0;            // pestaña de layout a seleccionar en el próximo fotograma
@@ -1109,7 +1112,7 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     std::string info = std::to_string(ow) + "×" + std::to_string(oh);
     float iw = ImGui::CalcTextSize(info.c_str()).x;
     {  // atajos, solo si caben sin pisar la resolución
-        const char* longH = "Clic: seleccionar  ·  Arrastrar: mover  ·  Bordes: tamaño  ·  Supr: borrar  ·  1-9: layout";
+        const char* longH = "Clic: seleccionar  ·  Arrastrar: mover  ·  Bordes: tamaño  ·  Ctrl+C/V/D: copiar, pegar, duplicar  ·  Supr: borrar  ·  1-9: layout";
         const char* shortH = "Supr: borrar  ·  1-9: layout";
         ImGui::SameLine();
         float room = (p0.x + size.x - iw - 20) - ImGui::GetCursorScreenPos().x;
@@ -1383,6 +1386,46 @@ static void NewLayoutPopup() {
 
 static void ScaleSection(LayerConfig& l);
 
+// ---- copiar, pegar y duplicar capas
+static void CopyLayer(const LayoutConfig& L, int idx) {
+    if (idx < 0 || idx >= (int)L.layers.size()) return;
+    g.clip = L.layers[idx];
+    g.hasClip = true;
+    g.clipLayoutUid = L.uid;
+}
+
+// Pega delante de las demás. En el mismo layout, un poco desplazada para que se vea que hay dos;
+// en otro layout, en la misma posición. Devuelve el índice de la capa nueva.
+static int PasteLayer(LayoutConfig& L, const LayerConfig& src, bool offset) {
+    LayerConfig l = src;
+    l.id = NextLayerId(L);
+    if (offset) {
+        const float d = 0.03f;
+        float c[4] = {l.cell[0] + d, l.cell[1] + d, l.cell[2], l.cell[3]};
+        ClampCell(c);
+        if (std::fabs(c[0] - l.cell[0]) < 1e-4f && std::fabs(c[1] - l.cell[1]) < 1e-4f) {  // ya en el borde
+            c[0] = l.cell[0] - d; c[1] = l.cell[1] - d;
+            ClampCell(c);
+        }
+        for (int k = 0; k < 4; ++k) l.cell[k] = c[k];
+    }
+    L.layers.push_back(l);
+    return (int)L.layers.size() - 1;
+}
+
+static void PasteClip(LayoutConfig& L) {
+    if (!g.hasClip) return;
+    g.selLayer = PasteLayer(L, g.clip, L.uid == g.clipLayoutUid);
+    MarkDirty();
+}
+
+static void DuplicateLayer(LayoutConfig& L, int idx) {
+    if (idx < 0 || idx >= (int)L.layers.size()) return;
+    LayerConfig copy = L.layers[idx];
+    g.selLayer = PasteLayer(L, copy, true);
+    MarkDirty();
+}
+
 static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     ImGui::PushItemWidth(-ImGui::GetFontSize() * 6.0f);
     struct PopW { ~PopW() { ImGui::PopItemWidth(); } } popw;
@@ -1462,7 +1505,9 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         ImGui::PopID();
     }
     if (n == 0) Hint("Sin capas. Añade una o crea un layout desde una plantilla o rejilla (+ en la barra de arriba).");
-    const float b4 = (full - st.ItemSpacing.x * 3) / 4;
+    // + Capa · Duplicar · ↑ · ↓ · Borrar (las flechas, cuadradas; el resto se reparte el ancho)
+    const float arrowW = ImGui::GetFrameHeight() * 1.3f;
+    const float b4 = (full - st.ItemSpacing.x * 4 - arrowW * 2) / 3;
     if (ImGui::Button("+ Capa", ImVec2(b4, 0))) {
         LayerConfig l;
         l.input = g.ui.inputs.empty() ? 0 : g.ui.inputs.begin()->first;
@@ -1474,8 +1519,13 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     }
     Tip("Añadir una capa delante de las demás");
     ImGui::SameLine();
+    ImGui::BeginDisabled(g.selLayer < 0);
+    if (ImGui::Button("Duplicar", ImVec2(b4, 0))) DuplicateLayer(*L, g.selLayer);
+    Tip("Duplicar la capa con todos sus ajustes (Ctrl+D). Ctrl+C y Ctrl+V copian y pegan, también en otro layout.");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
     ImGui::BeginDisabled(g.selLayer < 0 || g.selLayer + 1 >= n);
-    if (ImGui::Button("↑", ImVec2(b4, 0))) {
+    if (ImGui::Button("↑", ImVec2(arrowW, 0))) {
         std::swap(L->layers[g.selLayer], L->layers[g.selLayer + 1]);
         ++g.selLayer;
         MarkDirty();
@@ -1484,7 +1534,7 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(g.selLayer <= 0);
-    if (ImGui::Button("↓", ImVec2(b4, 0))) {
+    if (ImGui::Button("↓", ImVec2(arrowW, 0))) {
         std::swap(L->layers[g.selLayer], L->layers[g.selLayer - 1]);
         --g.selLayer;
         MarkDirty();
@@ -2261,6 +2311,34 @@ static void RunRenderChecks(SelfTest& st) {
                  "entrada RGB en niveles de datos (0-1023) se lee correctamente");
     }
 
+    // Copiar, pegar y duplicar capas: se copia todo; en otro layout va en la misma posición, en el
+    // mismo layout se desplaza; cada copia tiene su propio número de capa.
+    {
+        LayoutConfig A = GridLayout(2, 1, false, {0, 1}), B = PresetLayout(1);
+        A.uid = 901; B.uid = 902;
+        LayerConfig& src = A.layers[0];
+        src.rotation = 90; src.cropMode = 2; src.crop[0] = 100; src.crop[2] = 480; src.crop[3] = 270;
+        src.scale = "ampliacion"; src.scaleCustom = true; src.custom.sharpen = 0.3f;
+        CopyLayer(A, 0);
+        const size_t nb = B.layers.size();
+        PasteClip(B);
+        const LayerConfig& pb = B.layers.back();
+        bool other = B.layers.size() == nb + 1 && pb.rotation == 90 && pb.cropMode == 2 && pb.crop[2] == 480 &&
+                     pb.scale == "ampliacion" && pb.scaleCustom && std::fabs(pb.custom.sharpen - 0.3f) < 1e-4f &&
+                     std::fabs(pb.cell[0] - src.cell[0]) < 1e-5f && pb.id == NextLayerId(B) - 1 && g.selLayer == (int)B.layers.size() - 1;
+        PasteClip(A);
+        const LayerConfig& pa = A.layers.back();
+        bool same = A.layers.size() == 3 && std::fabs(pa.cell[0] - src.cell[0]) > 0.01f && pa.id != src.id && pa.id != A.layers[1].id;
+        DuplicateLayer(A, 1);
+        bool dup = A.layers.size() == 4 && A.layers.back().input == A.layers[1].input && A.layers.back().id != A.layers[1].id;
+        std::set<int> ids;
+        for (auto& l : A.layers) ids.insert(l.id);
+        st.Check(other && same && dup && ids.size() == A.layers.size(),
+                 "copiar/pegar capa: a otro layout en la misma posición; en el mismo, desplazada; duplicar; números únicos");
+        g.hasClip = false;
+        g.selLayer = -1;
+    }
+
     // Huella de fotograma (detección de fotogramas repetidos en la fuente)
     {
         std::vector<uint8_t> f1((size_t)5120 * 1080), f2;
@@ -2720,6 +2798,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
                 g.selLayer = -1;
                 MarkDirty();
             }
+            // Copiar, pegar y duplicar capas (Ctrl en Windows, Cmd en Mac)
+            if (L && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_C)) CopyLayer(*L, g.selLayer);
+            if (L && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_V)) PasteClip(*L);
+            if (L && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_D)) DuplicateLayer(*L, g.selLayer);
         }
 
         const ImGuiViewport* vp = ImGui::GetMainViewport();
