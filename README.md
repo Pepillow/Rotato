@@ -54,9 +54,9 @@ Necesitas Visual Studio Community (2022 o posterior) con "Desarrollo para el esc
 
 1. Varias salidas con layouts distintos.
 2. Etiquetas y timecode sobre la imagen; marcos de tally.
-4. Modo "alineado por timecode".
-5. AJA: 4K por cuatro cables (quad link) y salida HDMI.
-6. Versión nativa macOS (Metal + SwiftUI).
+3. Modo "alineado por timecode".
+4. AJA: 4K por cuatro cables (quad link) y salida HDMI.
+5. Versión nativa macOS (Metal + SwiftUI).
 
 ## Código
 
