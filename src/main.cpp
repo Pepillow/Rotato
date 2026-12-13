@@ -121,7 +121,6 @@ struct App {
 
     int selLayer = -1;
     bool snap = true;
-    bool loupe = false;
     int openQuality = -1;        // autoprueba: abrir/cerrar el apartado de calidad
     bool scaleEditOpen = false;  // apartado "Ajustar" del escalado de la capa
     bool scrollRightEnd = false; // autoprueba: panel derecho desplazado hasta el final
@@ -451,6 +450,18 @@ static void RefreshInfo() {
 
 // ============================================================ estilo y ayudas
 static ImFont* gFontBold = nullptr;
+static ImFont* gFontHeader = nullptr;  // encabezados de bloque (Entradas, Salida, Layout, Capas)
+static bool gIcons = false;            // fuente de iconos de Windows (Segoe MDL2 / Fluent) cargada
+
+// Iconos (Segoe MDL2 Assets / Segoe Fluent Icons), en UTF-8
+#define ICON_SAVE "\xee\x9d\x8e"     // E74E
+#define ICON_RESET "\xee\x9c\xac"    // E72C
+#define ICON_DELETE "\xee\x9d\x8d"   // E74D
+#define ICON_ADD "\xee\x9c\x90"      // E710
+#define ICON_COPY "\xee\xa3\x88"     // E8C8
+#define ICON_ROT_L "\xee\x9e\xa7"    // E7A7
+#define ICON_ROT_R "\xee\x9e\xa6"    // E7A6
+#define ICON_FULL "\xee\x9d\x80"     // E740
 static const ImU32 kLayerCol[] = {IM_COL32(86, 170, 255, 255), IM_COL32(255, 166, 77, 255),
                                   IM_COL32(110, 214, 140, 255), IM_COL32(236, 112, 196, 255),
                                   IM_COL32(240, 214, 90, 255),  IM_COL32(160, 140, 255, 255),
@@ -563,9 +574,25 @@ static void Field(const char* label) {
 
 static void Section(const char* title) {
     ImGui::Spacing();
-    if (gFontBold) ImGui::PushFont(gFontBold);
+    ImFont* f = gFontHeader ? gFontHeader : gFontBold;
+    if (f) ImGui::PushFont(f);
     ImGui::TextUnformatted(title);
-    if (gFontBold) ImGui::PopFont();
+    if (f) ImGui::PopFont();
+    ImGui::Dummy(ImVec2(0, 2));
+}
+
+// Botón cuadrado con icono (o con texto si no hay fuente de iconos), con su explicación al pasar.
+static bool IconButton(const char* id, const char* icon, const char* fallback, const char* tip, bool accent = false) {
+    const float s = ImGui::GetFrameHeight();
+    if (accent) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(kAccent.x, kAccent.y, kAccent.z, .85f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(kAccent.x, kAccent.y, kAccent.z, 1));
+    }
+    std::string lab = std::string(gIcons ? icon : fallback) + "##" + id;
+    const bool r = ImGui::Button(lab.c_str(), gIcons ? ImVec2(s, s) : ImVec2(0, s));
+    if (accent) ImGui::PopStyleColor(2);
+    if (tip && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", tip);
+    return r;
 }
 
 static bool ToggleButton(const char* label, bool on, ImVec2 size = ImVec2(0, 0)) {
@@ -1098,33 +1125,11 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     }
     dl->PopClipRect();
 
-    // Lupa: la salida al 200 % alrededor del ratón, para juzgar foco, escalado y nitidez
-    // (la vista del lienzo está reducida y esos detalles no se ven).
-    if (g.loupe && hovered) {
-        ImVec2 m = ImGui::GetMousePos();
-        float u = (m.x - p0.x) / size.x, v = (m.y - p0.y) / size.y;
-        const float box = 300 * g.dpi, zoom = 2.0f;
-        float hu = box / (zoom * ow) / 2, hv = box / (zoom * oh) / 2;  // medio lado en uv
-        u = std::clamp(u, hu, 1 - hu);
-        v = std::clamp(v, hv, 1 - hv);
-        ImVec2 a(m.x + 20, m.y + 20);
-        ImVec2 vmax = ImGui::GetMainViewport()->Size;
-        if (a.x + box > vmax.x) a.x = m.x - 20 - box;
-        if (a.y + box > vmax.y) a.y = m.y - 20 - box;
-        ImDrawList* fg = ImGui::GetForegroundDrawList();
-        fg->AddImage(Tex(srv), a, ImVec2(a.x + box, a.y + box), ImVec2(u - hu, v - hv), ImVec2(u + hu, v + hv));
-        fg->AddRect(a, ImVec2(a.x + box, a.y + box), IM_COL32(255, 255, 255, 200), 4, 0, 1.5f);
-        fg->AddText(ImVec2(a.x + 8, a.y + 6), IM_COL32(255, 255, 255, 220), "200%");
-    }
-
     // Barra bajo el lienzo
     ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + size.y + ImGui::GetStyle().ItemSpacing.y));
     ImGui::Checkbox("Imantar a rejilla", &g.snap);
     Tip("Al mover o redimensionar, las capas se ajustan a mitades, tercios, cuartos y sextos.");
-    ImGui::SameLine();
-    ImGui::Checkbox("Lupa 200 %", &g.loupe);
-    Tip("Muestra la salida al 200 % junto al ratón para ver el detalle fino (foco, escalado, nitidez). "
-        "Solo se ve en esta pantalla, nunca en la salida SDI.");
+
     std::string info = std::to_string(ow) + "×" + std::to_string(oh);
     float iw = ImGui::CalcTextSize(info.c_str()).x;
     {  // atajos, solo si caben sin pisar la resolución
@@ -1245,6 +1250,17 @@ static void CropEditor(LayerConfig& l, std::vector<ID3D11ShaderResourceView*>& r
             MarkDirty();
         }
     }
+    {
+        const float iw = ImGui::GetFrameHeight();
+        const float x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - iw;
+        ImVec2 back = ImGui::GetCursorPos();
+        ImGui::SetCursorPosX(x);
+        if (IconButton("cropFull", ICON_FULL, "Completa", "Imagen completa: el recorte vuelve a abarcar toda la entrada")) {
+            l.crop[0] = l.crop[1] = 0; l.crop[2] = (float)w; l.crop[3] = (float)h;
+            MarkDirty();
+        }
+        ImGui::SetCursorPos(back);
+    }
     if (ImGui::Checkbox("Mantener proporción", &l.cropLock)) {
         if (l.cropLock) {  // ajustar el alto a la proporción de la imagen, centrado
             float ch = l.crop[2] * h / w;
@@ -1256,10 +1272,6 @@ static void CropEditor(LayerConfig& l, std::vector<ID3D11ShaderResourceView*>& r
     Tip("Activado: el recuadro conserva la forma de la imagen y funciona como un zoom sin deformar. "
         "Arrastra el recuadro o sus bordes sobre la imagen; clic fuera de él para dibujar uno nuevo.");
     if (ImGui::DragFloat4("Recorte px", l.crop, 1.0f, 0, 8192, "%.0f")) MarkDirty();
-    if (ImGui::SmallButton("Imagen completa")) {
-        l.crop[0] = l.crop[1] = 0; l.crop[2] = (float)w; l.crop[3] = (float)h;
-        MarkDirty();
-    }
 }
 
 // ============================================================ panel derecho
@@ -1492,6 +1504,10 @@ static std::string LutLabel(const std::string& id) {
 static void LutSection(LayerConfig& l) {
     Field("LUT");
     ImGui::SetNextItemWidth(-1);
+    {
+        const float cw = ImGui::GetContentRegionAvail().x;
+        ImGui::SetNextWindowSizeConstraints(ImVec2(cw, 0), ImVec2(cw, FLT_MAX));
+    }
     if (ImGui::BeginCombo("##lut", l.lut.empty() ? "Sin LUT" : LutLabel(l.lut).c_str())) {
         if (ImGui::Selectable("Sin LUT", l.lut.empty())) { l.lut.clear(); MarkDirty(); }
         if (!g.ui.luts.empty()) ImGui::Separator();
@@ -1591,80 +1607,82 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     LayoutConfig* L = CurrentLayout();
     if (!L) return;
 
-    // ---- layout
+    // ---- layout: nombre y, en la misma línea, guardar, restablecer y borrar
     Section("Layout");
     char nb[64];
     snprintf(nb, sizeof(nb), "%s", L->name.c_str());
-    ImGui::SetNextItemWidth(-1);
+    const float icon = ImGui::GetFrameHeight();
+    ImGui::SetNextItemWidth(full - (icon + st.ItemSpacing.x) * 3);
     if (ImGui::InputTextWithHint("##nombreLayout", "Nombre del layout", nb, sizeof(nb))) {
         L->name = nb;
         SanitizeName(L->name);
         MarkDirty();
     }
     bool mod = Modified(*L);
+    ImGui::SameLine();
     ImGui::BeginDisabled(!mod);
-    if (ToggleButton("Guardar", mod, ImVec2(b3, 0))) {
+    if (IconButton("guardar", ICON_SAVE, "Guardar", "Guardar el layout tal como está: será su punto de restablecer.", mod)) {
         L->saved = L->layers;
         MarkDirty();
     }
-    Tip("Guarda el layout tal como está: será su punto de \"Restablecer\".");
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(!CanReset(*L) || !mod);
-    if (ImGui::Button("Restablecer", ImVec2(b3, 0))) {
+    if (IconButton("restablecer", ICON_RESET, "Restablecer",
+                   !L->saved.empty() ? "Restablecer: vuelve a la última versión guardada."
+                                     : "Restablecer: vuelve a la plantilla original, conservando entradas y recortes.")) {
         ResetLayout(*L);
         g.selLayer = -1;
         MarkDirty();
     }
-    Tip(!L->saved.empty() ? "Vuelve a la última versión guardada."
-                                            : "Vuelve a la plantilla original, conservando entradas y recortes.");
     ImGui::EndDisabled();
     ImGui::SameLine();
-    if (ImGui::Button("Más...", ImVec2(b3, 0))) ImGui::OpenPopup("masLayout");
-    if (ImGui::BeginPopup("masLayout")) {
-        if (ImGui::Selectable("Renombrar")) { g.renameIdx = g.uiLayout; }
-        if (ImGui::Selectable("Duplicar")) {
-            LayoutConfig c = *L;
-            c.name += " (copia)";
-            AddLayout(c);
-        }
-        if (ImGui::Selectable("Guardar como plantilla")) {
-            LayoutConfig t = *L;
-            t.saved.clear();
-            g.ui.templates.push_back(t);
-            MarkDirty();
-        }
-        ImGui::BeginDisabled(g.ui.layouts.size() <= 1);
-        if (ImGui::Selectable("Borrar layout")) {
-            g.ui.layouts.erase(g.ui.layouts.begin() + g.uiLayout);
-            SelectLayout(std::max(0, g.uiLayout - 1));
-            ImGui::EndDisabled();
-            ImGui::EndPopup();
-            return;
-        }
+    ImGui::BeginDisabled(g.ui.layouts.size() <= 1);
+    if (IconButton("borrarLayout", ICON_DELETE, "Borrar",
+                   "Borrar este layout. Duplicar y guardar como plantilla: clic derecho en su pestaña.")) {
+        g.ui.layouts.erase(g.ui.layouts.begin() + g.uiLayout);
+        SelectLayout(std::max(0, g.uiLayout - 1));
+        MarkDirty();
         ImGui::EndDisabled();
-        ImGui::EndPopup();
+        return;
     }
+    ImGui::EndDisabled();
     if (!CanReset(*L)) Hint("Layout propio sin guardar: pulsa Guardar para tener un punto de restablecer.");
 
     // ---- capas (la primera de la lista es la de delante)
     ImGui::Spacing();
     Section("Capas");
     int n = (int)L->layers.size();
-    for (int i = n - 1; i >= 0; --i) {
+    // Lista: la primera es la de delante (la última del vector). Arrastrar una capa arriba o abajo
+    // la cambia de orden.
+    for (int d = 0; d < n; ++d) {
+        const int i = n - 1 - d;
         const LayerConfig& l = L->layers[i];
-        ImGui::PushID(i);
+        ImGui::PushID(l.id);
         ColorDot(LayerColor(l));
         std::string lab = LayerLabel(l);
         if (l.rotation) lab += "   " + std::to_string(l.rotation) + "°";
+        if (!l.lut.empty()) lab += "   · LUT";
+        if (l.scaleCustom) lab += "   · escalado propio";
         if (ImGui::Selectable(lab.c_str(), i == g.selLayer)) g.selLayer = i;
+        if (ImGui::IsItemActive() && !ImGui::IsItemHovered()) {
+            const float dy = ImGui::GetMouseDragDelta(0).y;
+            const int dd = d + (dy < 0 ? -1 : 1);
+            if (dd >= 0 && dd < n && std::fabs(dy) > 2) {
+                const int j = n - 1 - dd;
+                std::swap(L->layers[i], L->layers[j]);
+                if (g.selLayer == i) g.selLayer = j;
+                else if (g.selLayer == j) g.selLayer = i;
+                ImGui::ResetMouseDragDelta();
+                MarkDirty();
+            }
+        }
+        if (ImGui::IsItemHovered() && !ImGui::IsItemActive())
+            ImGui::SetTooltip("Arrastra arriba o abajo para cambiar el orden (la primera queda delante).");
         ImGui::PopID();
     }
     if (n == 0) Hint("Sin capas. Añade una o crea un layout desde una plantilla o rejilla (+ en la barra de arriba).");
-    // + Capa · Duplicar · ↑ · ↓ · Borrar (las flechas, cuadradas; el resto se reparte el ancho)
-    const float arrowW = ImGui::GetFrameHeight() * 1.3f;
-    const float b4 = (full - st.ItemSpacing.x * 4 - arrowW * 2) / 3;
-    if (ImGui::Button("+ Capa", ImVec2(b4, 0))) {
+    if (IconButton("nuevaCapa", ICON_ADD, "+ Capa", "Añadir una capa delante de las demás")) {
         LayerConfig l;
         l.input = g.ui.inputs.empty() ? 0 : g.ui.inputs.begin()->first;
         l.cell[0] = l.cell[1] = 0.25f; l.cell[2] = l.cell[3] = 0.5f;
@@ -1673,38 +1691,17 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         g.selLayer = (int)L->layers.size() - 1;
         MarkDirty();
     }
-    Tip("Añadir una capa delante de las demás");
     ImGui::SameLine();
     ImGui::BeginDisabled(g.selLayer < 0);
-    if (ImGui::Button("Duplicar", ImVec2(b4, 0))) DuplicateLayer(*L, g.selLayer);
-    Tip("Duplicar la capa con todos sus ajustes (Ctrl+D). Ctrl+C y Ctrl+V copian y pegan, también en otro layout.");
-    ImGui::EndDisabled();
+    if (IconButton("duplicarCapa", ICON_COPY, "Duplicar",
+                   "Duplicar la capa con todos sus ajustes (Ctrl+D). Ctrl+C y Ctrl+V copian y pegan, también en otro layout."))
+        DuplicateLayer(*L, g.selLayer);
     ImGui::SameLine();
-    ImGui::BeginDisabled(g.selLayer < 0 || g.selLayer + 1 >= n);
-    if (ImGui::Button("↑", ImVec2(arrowW, 0))) {
-        std::swap(L->layers[g.selLayer], L->layers[g.selLayer + 1]);
-        ++g.selLayer;
-        MarkDirty();
-    }
-    Tip("Subir (más delante)");
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    ImGui::BeginDisabled(g.selLayer <= 0);
-    if (ImGui::Button("↓", ImVec2(arrowW, 0))) {
-        std::swap(L->layers[g.selLayer], L->layers[g.selLayer - 1]);
-        --g.selLayer;
-        MarkDirty();
-    }
-    Tip("Bajar (más detrás)");
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    ImGui::BeginDisabled(g.selLayer < 0);
-    if (ImGui::Button("Borrar##capa", ImVec2(b4, 0))) {
+    if (IconButton("borrarCapa", ICON_DELETE, "Borrar", "Borrar la capa (Supr)")) {
         L->layers.erase(L->layers.begin() + g.selLayer);
         g.selLayer = -1;
         MarkDirty();
     }
-    Tip("Borrar la capa (Supr)");
     ImGui::EndDisabled();
 
     // ---- capa seleccionada
@@ -1724,19 +1721,12 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
             ImGui::EndCombo();
         }
         Field("Rotación");
-        float rb = (ImGui::GetContentRegionAvail().x - st.ItemSpacing.x * 3) / 4;
-        for (int r : {0, 90, 180, 270}) {
-            char lab[16];
-            snprintf(lab, sizeof(lab), "%d°", r);
-            if (ToggleButton(lab, l.rotation == r, ImVec2(rb, 0))) { l.rotation = r; MarkDirty(); }
-            if (r != 270) ImGui::SameLine();
-        }
-        Field("Encaje");
-        int fit = (int)l.fit;
-        const char* fits[] = {"Encajar entera", "Llenar (recorta)", "Estirar"};
-        if (ImGui::Combo("##encaje", &fit, fits, 3)) { l.fit = (FitMode)fit; MarkDirty(); }
-        Tip("Encajar: la imagen entera, sin deformar (con bandas si hace falta). Llenar: ocupa toda la celda recortando lo "
-            "que sobra. Estirar: ocupa la celda deformando.");
+        if (IconButton("rotIzq", ICON_ROT_L, "-90°", "Girar 90° a la izquierda")) { l.rotation = (l.rotation + 270) % 360; MarkDirty(); }
+        ImGui::SameLine();
+        if (IconButton("rotDer", ICON_ROT_R, "+90°", "Girar 90° a la derecha")) { l.rotation = (l.rotation + 90) % 360; MarkDirty(); }
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%d°", l.rotation);
         Field("Posición y tamaño  (X, Y, ancho, alto en %)");
         float pct[4] = {l.cell[0] * 100, l.cell[1] * 100, l.cell[2] * 100, l.cell[3] * 100};
         if (ImGui::DragFloat4("##posicion", pct, 0.1f, 0, 100, "%.1f")) {
@@ -1747,7 +1737,7 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         ImGui::PopItemWidth();
 
         Field("Zona de la entrada");
-        if (ImGui::Button("Dividir...", ImVec2(b3, 0))) ImGui::OpenPopup("dividir");
+        if (ImGui::Button("Dividir multiview...")) ImGui::OpenPopup("dividir");
         Tip("Separa en capas las cámaras de una señal multiview, "
             "cada una con su recorte.");
         if (ImGui::BeginPopup("dividir")) {
@@ -1854,6 +1844,10 @@ static void ScaleSection(LayerConfig& l) {
     else label = ScalePresetName(l.scale);
     if (l.scaleCustom) label += " (modificado)";
     ImGui::SetNextItemWidth(-1);
+    {
+        const float cw = ImGui::GetContentRegionAvail().x;
+        ImGui::SetNextWindowSizeConstraints(ImVec2(cw, 0), ImVec2(cw, FLT_MAX));
+    }
     if (ImGui::BeginCombo("##escaladoCapa", label.c_str())) {
         if (ImGui::Selectable("Automático (según la escala de la capa)", l.scale == "auto" && !l.scaleCustom)) {
             l.scale = "auto";
@@ -1902,7 +1896,7 @@ static void ScaleSection(LayerConfig& l) {
     Field("Nitidez");
     if (ImGui::SliderFloat("##nitidez", &v.sharpen, 0, 1, "%.2f")) changed = true;
     Tip("Compensa el detalle fino que pierde el propio escalado. Medido: 0,20 al ampliar y 0,10 al reducir dejan la "
-        "imagen como el original. Por encima, realza: más nítido que la fuente, y puede engañar al juzgar el foco.");
+        "imagen como el original. Por encima, sale con más definición que el original, y puede engañar al juzgar el foco.");
     Field("Anti-ringing");
     if (ImGui::SliderFloat("##antiring", &v.antiRing, 0, 1, "%.2f")) changed = true;
     Tip("Solo actúa al ampliar: evita el halo junto a los bordes de mucho contraste. Con 0,8 el halo se queda en un 2 %.");
@@ -1910,8 +1904,8 @@ static void ScaleSection(LayerConfig& l) {
     if (v.scaler != 1 && known) {
         const float fair = zoom > 1.03f ? 0.2f : zoom < 0.97f ? 0.1f : 0.0f;
         if (v.sharpen > fair + 0.12f)
-            Wrapped(kAmber, fair == 0 ? "A 1:1 el escalado no pierde detalle: esta nitidez realza la imagen."
-                                      : "Más nitidez de la que pierde el escalado: la imagen sale realzada.");
+            Wrapped(kAmber, fair == 0 ? "A 1:1 el escalado no pierde detalle: con esta nitidez la imagen sale con más definición que el original."
+                                      : "Más nitidez de la que pierde el escalado: la imagen sale con más definición que el original.");
     }
     ImGui::PopItemWidth();
     if (changed) {
@@ -2090,10 +2084,18 @@ static void TopBar() {
 
 static void StatusBar() {
     std::string left;
+    bool warn = false;
     if (g.out) {
-        char b[160];
-        snprintf(b, sizeof(b), "Salida %s  ·  render %.2f ms  ·  tardíos %llu  ·  perdidos %llu", g.outModeName.c_str(),
-                 g.out->LastRenderMs(), (unsigned long long)g.out->Late(), (unsigned long long)g.out->Dropped());
+        // ¿Siguen apareciendo fotogramas tardíos o perdidos? (en los últimos 2 s)
+        static uint64_t lastBad = 0;
+        static double lastBadTime = -100;
+        const uint64_t bad = g.out->Late() + g.out->Dropped();
+        if (bad != lastBad) { lastBad = bad; lastBadTime = Now(); }
+        warn = Now() - lastBadTime < 2.0 && bad > 0;
+        char b[220];
+        snprintf(b, sizeof(b), "Salida %s  ·  render %.2f ms  ·  tardíos %llu  ·  perdidos %llu%s", g.outModeName.c_str(),
+                 g.out->LastRenderMs(), (unsigned long long)g.out->Late(), (unsigned long long)g.out->Dropped(),
+                 warn ? "  ·  no llega a tiempo: se repiten fotogramas (sube el preroll o aligera las capas)" : "");
         left = b;
     } else if (g.demoOut) {
         left = "Salida " + g.outModeName;
@@ -2105,7 +2107,8 @@ static void StatusBar() {
     float winR = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
     ImVec2 c0 = ImGui::GetCursorScreenPos();
     ImGui::PushClipRect(c0, ImVec2(winR - rw - 20, c0.y + ImGui::GetTextLineHeight() + 4), true);
-    ImGui::TextDisabled("%s", left.c_str());
+    if (warn) ImGui::TextColored(kAmber, "%s", left.c_str());
+    else ImGui::TextDisabled("%s", left.c_str());
     ImGui::PopClipRect();
     ImGui::SameLine();
     ImGui::SetCursorScreenPos(ImVec2(winR - rw, c0.y));
@@ -2996,7 +2999,20 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 16.0f * g.dpi, &fc, ranges);
         const char* bold = GetFileAttributesA("C:\\Windows\\Fonts\\seguisb.ttf") != INVALID_FILE_ATTRIBUTES
                                ? "C:\\Windows\\Fonts\\seguisb.ttf" : "C:\\Windows\\Fonts\\segoeuib.ttf";
-        if (GetFileAttributesA(bold) != INVALID_FILE_ATTRIBUTES) gFontBold = io.Fonts->AddFontFromFileTTF(bold, 16.0f * g.dpi, &fc, ranges);
+        // Iconos de Windows, fundidos con la fuente normal (Segoe Fluent Icons en Windows 11, MDL2 en 10)
+        const char* iconFont = GetFileAttributesA("C:\\Windows\\Fonts\\SegoeIcons.ttf") != INVALID_FILE_ATTRIBUTES
+                                   ? "C:\\Windows\\Fonts\\SegoeIcons.ttf" : "C:\\Windows\\Fonts\\segmdl2.ttf";
+        if (GetFileAttributesA(iconFont) != INVALID_FILE_ATTRIBUTES) {
+            static const ImWchar iconRanges[] = {0xE700, 0xE900, 0};
+            ImFontConfig ic;
+            ic.MergeMode = true;
+            ic.GlyphOffset = ImVec2(0, 2.0f * g.dpi);
+            gIcons = io.Fonts->AddFontFromFileTTF(iconFont, 15.0f * g.dpi, &ic, iconRanges) != nullptr;
+        }
+        if (GetFileAttributesA(bold) != INVALID_FILE_ATTRIBUTES) {
+            gFontBold = io.Fonts->AddFontFromFileTTF(bold, 16.0f * g.dpi, &fc, ranges);
+            gFontHeader = io.Fonts->AddFontFromFileTTF(bold, 19.0f * g.dpi, &fc, ranges);
+        }
     } else {
         io.FontGlobalScale = g.dpi;
     }

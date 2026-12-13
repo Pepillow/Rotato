@@ -60,9 +60,8 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
             if (!(cs >> sc >> l.custom.antiRing >> l.custom.sharpen)) { err = "escalado mal formado: " + tok; return false; }
             l.custom.scaler = sc == "pixel" ? 1 : sc == "lanczos4" ? 2 : 0;
             l.scaleCustom = true;
-        } else if (tok == "fit") l.fit = FitMode::Fit;
-        else if (tok == "fill") l.fit = FitMode::Fill;
-        else if (tok == "stretch") l.fit = FitMode::Stretch;
+        } else if (tok == "fit" || tok == "fill" || tok == "stretch") {
+            l.fit = FitMode::Fit;  // siempre "encajar entera" (llenar se hace con el recorte)
         else { err = "opción de capa desconocida: " + tok; return false; }
     }
     return true;
@@ -74,6 +73,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
     AppConfig c;
     std::string line, section;
     int sectionId = -1, lineNo = 0;
+    int version = 1;  // versión del formato: 2 = encaje único (los layouts anteriores se reinician)
     while (std::getline(f, line)) {
         ++lineNo;
         size_t cpos = line.find_first_of(";#");
@@ -172,7 +172,8 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             else if (key == "antiring") p.s.antiRing = std::clamp((float)atof(val.c_str()), 0.0f, 1.0f);
             else if (key == "sharpen") p.s.sharpen = std::clamp((float)atof(val.c_str()), 0.0f, 1.0f);
         } else if (section == "general") {
-            if (key == "start_layout") c.startLayout = std::max(0, atoi(val.c_str()) - 1);
+            if (key == "version") version = atoi(val.c_str());
+            else if (key == "start_layout") c.startLayout = std::max(0, atoi(val.c_str()) - 1);
             else if (key == "autopreview") c.autoPreview = atoi(val.c_str()) != 0;
             else if (key == "released") {
                 std::istringstream rs(val);
@@ -181,7 +182,10 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             }
         }
     }
-    if (c.layouts.empty()) c.layouts = DefaultLayouts();
+    if (c.layouts.empty() || version < 2) {  // versión anterior: layouts de partida
+        c.layouts = DefaultLayouts();
+        c.startLayout = 0;
+    }
     for (auto& L : c.layouts) {
         for (auto& l : L.layers) ClampCell(l.cell);
         for (auto& l : L.layers)
@@ -267,7 +271,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     FILE* f = fopen(tmp.c_str(), "w");
     if (!f) return false;
     fprintf(f, "; Rotato - configuración (se guarda sola desde la aplicación)\n\n");
-    fprintf(f, "[general]\nstart_layout = %d\nautopreview = %d\nreleased =", c.startLayout + 1, c.autoPreview ? 1 : 0);
+    fprintf(f, "[general]\nversion = 2\nstart_layout = %d\nautopreview = %d\nreleased =", c.startLayout + 1, c.autoPreview ? 1 : 0);
     for (int d : c.released) fprintf(f, " %d", d);
     fprintf(f, "\n\n");
     fprintf(f, "[output]\ndevice = %d\nconnector = %s\nmode = %s\npreroll = %d\nbits = %d\n\n",

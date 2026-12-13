@@ -262,7 +262,7 @@ bool Compositor::EnsureMid(int w, int h) {
     SafeRelease(mid_); SafeRelease(midRTV_); SafeRelease(midSRV_);
     midW_ = std::max(w, midW_);
     midH_ = std::max(h, midH_);
-    mid_ = MakeTex(dev_, midW_, midH_, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
+    mid_ = MakeTex(dev_, midW_, midH_, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D11_USAGE_DEFAULT,
                    D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
     if (!mid_) { midW_ = midH_ = 0; return false; }
     dev_->CreateRenderTargetView(mid_, nullptr, &midRTV_);
