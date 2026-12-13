@@ -472,6 +472,9 @@ static const ImVec4 kGreen(.42f, .85f, .55f, 1), kAmber(.96f, .72f, .32f, 1), kR
 static ImU32 LayerColor(const LayerConfig& l) { return kLayerCol[(l.id + 7) % 8]; }
 static ImU32 Alpha(ImU32 c, int a) { return (c & 0x00FFFFFF) | ((ImU32)a << 24); }
 
+// Tamaño general de la interfaz (texto y controles, proporcional). 1,0 = 16 px a 100 %.
+static const float kUiScale = 1.125f;
+
 static void ApplyStyle(float dpi) {
     ImGuiStyle& s = ImGui::GetStyle();
     s.WindowRounding = 0; s.ChildRounding = 10; s.FrameRounding = 6; s.PopupRounding = 8;
@@ -517,7 +520,7 @@ static void ApplyStyle(float dpi) {
     c[ImGuiCol_PopupBg] = ImVec4(.12f, .125f, .14f, 1);
     c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, .55f);
     c[ImGuiCol_TitleBg] = c[ImGuiCol_TitleBgActive] = c[ImGuiCol_TitleBgCollapsed] = ImVec4(.14f, .145f, .16f, 1);
-    s.ScaleAllSizes(dpi);
+    s.ScaleAllSizes(dpi * kUiScale);
 }
 
 static std::string SlotName(int s) {
@@ -839,7 +842,17 @@ static void InputsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
                             stt.repeatsPerSec);
             }
             if (c >= 0 && !g.conns[c].capErr.empty()) Wrapped(kRed, "%s", g.conns[c].capErr.c_str());
-            if (ImGui::SmallButton("Quitar entrada")) removeSlot = s;
+            {   // a la derecha, como Editar/Listo, y en rojo
+                const char* ql = "Quitar entrada";
+                const float qw = ImGui::CalcTextSize(ql).x + ImGui::GetStyle().FramePadding.x * 2;
+                ImGui::Spacing();
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - qw));
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(.55f, .17f, .17f, 1));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(.70f, .21f, .21f, 1));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(.80f, .25f, .25f, 1));
+                if (ImGui::Button(ql)) removeSlot = s;
+                ImGui::PopStyleColor(3);
+            }
         }
         ImGui::Spacing();
         ImGui::Separator();
@@ -1250,27 +1263,6 @@ static void CropEditor(LayerConfig& l, std::vector<ID3D11ShaderResourceView*>& r
             MarkDirty();
         }
     }
-    {
-        const float iw = ImGui::GetFrameHeight();
-        const float x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - iw;
-        ImVec2 back = ImGui::GetCursorPos();
-        ImGui::SetCursorPosX(x);
-        if (IconButton("cropFull", ICON_FULL, "Completa", "Imagen completa: el recorte vuelve a abarcar toda la entrada")) {
-            l.crop[0] = l.crop[1] = 0; l.crop[2] = (float)w; l.crop[3] = (float)h;
-            MarkDirty();
-        }
-        ImGui::SetCursorPos(back);
-    }
-    if (ImGui::Checkbox("Mantener proporción", &l.cropLock)) {
-        if (l.cropLock) {  // ajustar el alto a la proporción de la imagen, centrado
-            float ch = l.crop[2] * h / w;
-            l.crop[1] = std::clamp(l.crop[1] + (l.crop[3] - ch) / 2, 0.0f, std::max(0.0f, h - ch));
-            l.crop[3] = std::min(ch, (float)h);
-        }
-        MarkDirty();
-    }
-    Tip("Activado: el recuadro conserva la forma de la imagen y funciona como un zoom sin deformar. "
-        "Arrastra el recuadro o sus bordes sobre la imagen; clic fuera de él para dibujar uno nuevo.");
     if (ImGui::DragFloat4("Recorte px", l.crop, 1.0f, 0, 8192, "%.0f")) MarkDirty();
 }
 
@@ -1750,7 +1742,7 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
                 }
             ImGui::EndPopup();
         }
-        ImGui::SameLine();
+        // Recortar · Mantener proporción · restablecer, en una línea
         bool ownCrop = l.cropMode != 0 && l.cropOn;
         if (ImGui::Checkbox("Recortar", &ownCrop)) {
             if (!ownCrop) l.cropOn = false;  // se recuerda el recorte para volver a activarlo
@@ -1760,6 +1752,31 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         }
         Tip("Elige qué zona de la entrada muestra esta capa: para separar cámaras de un multiview, quitar los menús "
             "de cámara o hacer zoom. Al desactivarlo se recuerda el recorte.");
+        int srcW = 0, srcH = 0;
+        if (SlotHasConnector(l.input)) {
+            std::lock_guard<std::mutex> lk(g.gpu);
+            g.comp.InputSize(g.ui.inputs[l.input].device, srcW, srcH);
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!ownCrop);
+        if (ImGui::Checkbox("Mantener proporción", &l.cropLock)) {
+            if (l.cropLock && l.cropMode == 2 && srcW > 0) {  // ajustar el alto a la proporción de la imagen, centrado
+                float ch = l.crop[2] * srcH / srcW;
+                l.crop[1] = std::clamp(l.crop[1] + (l.crop[3] - ch) / 2, 0.0f, std::max(0.0f, srcH - ch));
+                l.crop[3] = std::min(ch, (float)srcH);
+            }
+            MarkDirty();
+        }
+        Tip("Activado: el recuadro conserva la forma de la imagen y funciona como un zoom sin deformar. "
+            "Arrastra el recuadro o sus bordes sobre la imagen; clic fuera de él para dibujar uno nuevo.");
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight()));
+        if (IconButton("cropReset", ICON_RESET, "Completa", "Restablecer el recorte: vuelve a toda la imagen de la entrada")) {
+            if (l.cropMode == 2 && srcW > 0) { l.crop[0] = l.crop[1] = 0; l.crop[2] = (float)srcW; l.crop[3] = (float)srcH; }
+            else { l.cropMode = 1; l.crop[0] = l.crop[1] = 0; l.crop[2] = l.crop[3] = 1; }
+            MarkDirty();
+        }
+        ImGui::EndDisabled();
         if (g.selLayer < (int)L->layers.size() && L->layers[g.selLayer].cropMode != 0 && L->layers[g.selLayer].cropOn) CropEditor(L->layers[g.selLayer], refs);
         if (g.selLayer < (int)L->layers.size()) {
             ImGui::Spacing();
@@ -2995,7 +3012,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     ImFontConfig fc;
     static const ImWchar ranges[] = {0x0020, 0x00FF, 0x2010, 0x2027, 0x2190, 0x2193, 0};  // latín, guiones, flechas
     if (GetFileAttributesA("C:\\Windows\\Fonts\\segoeui.ttf") != INVALID_FILE_ATTRIBUTES) {
-        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 16.0f * g.dpi, &fc, ranges);
+        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 16.0f * kUiScale * g.dpi, &fc, ranges);
         const char* bold = GetFileAttributesA("C:\\Windows\\Fonts\\seguisb.ttf") != INVALID_FILE_ATTRIBUTES
                                ? "C:\\Windows\\Fonts\\seguisb.ttf" : "C:\\Windows\\Fonts\\segoeuib.ttf";
         // Iconos de Windows, fundidos con la fuente normal (Segoe Fluent Icons en Windows 11, MDL2 en 10)
@@ -3005,15 +3022,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             static const ImWchar iconRanges[] = {0xE700, 0xE900, 0};
             ImFontConfig ic;
             ic.MergeMode = true;
-            ic.GlyphOffset = ImVec2(0, 2.0f * g.dpi);
-            gIcons = io.Fonts->AddFontFromFileTTF(iconFont, 15.0f * g.dpi, &ic, iconRanges) != nullptr;
+            ic.GlyphOffset = ImVec2(0, 2.0f * kUiScale * g.dpi);
+            gIcons = io.Fonts->AddFontFromFileTTF(iconFont, 15.0f * kUiScale * g.dpi, &ic, iconRanges) != nullptr;
         }
         if (GetFileAttributesA(bold) != INVALID_FILE_ATTRIBUTES) {
-            gFontBold = io.Fonts->AddFontFromFileTTF(bold, 16.0f * g.dpi, &fc, ranges);
-            gFontHeader = io.Fonts->AddFontFromFileTTF(bold, 19.0f * g.dpi, &fc, ranges);
+            gFontBold = io.Fonts->AddFontFromFileTTF(bold, 16.0f * kUiScale * g.dpi, &fc, ranges);
+            gFontHeader = io.Fonts->AddFontFromFileTTF(bold, 19.0f * kUiScale * g.dpi, &fc, ranges);
         }
     } else {
-        io.FontGlobalScale = g.dpi;
+        io.FontGlobalScale = g.dpi * kUiScale;
     }
     ImGui_ImplWin32_Init(gHwnd);
     ImGui_ImplDX11_Init(g.comp.Device(), g.comp.Context());
@@ -3149,8 +3166,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
                          ImGuiWindowFlags_NoBringToFrontOnFocus);
         TopBar();
         float fullW = ImGui::GetContentRegionAvail().x;
-        float leftW = std::clamp(fullW * 0.2f, 240 * g.dpi, 330 * g.dpi);
-        float rightW = std::clamp(fullW * 0.25f, 300 * g.dpi, 400 * g.dpi);
+        float leftW = std::clamp(fullW * 0.2f, 240 * g.dpi * kUiScale, 330 * g.dpi * kUiScale);
+        float rightW = std::clamp(fullW * 0.25f, 300 * g.dpi * kUiScale, 400 * g.dpi * kUiScale);
         float bodyH = ImGui::GetContentRegionAvail().y - ImGui::GetTextLineHeightWithSpacing() - style.ItemSpacing.y;
         if (g.showLeft) {
             static bool leftScrolls = false;
