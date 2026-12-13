@@ -48,6 +48,8 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
             l.cropLock = false;
         } else if (tok == "cropoff") {
             l.cropOn = false;
+        } else if (tok.rfind("lut=", 0) == 0) {
+            l.lut = tok.substr(4);
         } else if (tok.rfind("scale=", 0) == 0) {
             l.scale = tok.substr(6);
         } else if (tok.rfind("scalecustom=", 0) == 0) {
@@ -93,6 +95,13 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             } else if (section == "input") {
                 if (sectionId < 0) { err = "línea " + std::to_string(lineNo) + ": [input N] necesita número"; return false; }
                 c.inputs[sectionId];
+            } else if (section == "lut") {  // [lut id]
+                std::istringstream ps(line.substr(1, line.size() - 2));
+                std::string s0, id;
+                ps >> s0 >> id;
+                LutEntry e2;
+                e2.id = Lower(id);
+                c.luts.push_back(e2);
             } else if (section == "scale_preset") {  // [scale_preset id]
                 std::istringstream ps(line.substr(1, line.size() - 2));
                 std::string s0, id;
@@ -142,6 +151,20 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
                 if (!ParseLayer(val, l, e)) { err = "línea " + std::to_string(lineNo) + ": " + e; return false; }
                 (key == "layer" ? L.layers : L.saved).push_back(l);
             }
+        } else if (section == "lut") {
+            if (key == "path" && !c.luts.empty()) {  // ';' y '#' van codificados (son comentarios en el .ini)
+                std::string p;
+                for (size_t i = 0; i < val.size(); ++i) {
+                    if (val[i] == '%' && i + 2 < val.size() && (val.compare(i, 3, "%3B") == 0 || val.compare(i, 3, "%23") == 0 ||
+                                                                val.compare(i, 3, "%25") == 0)) {
+                        p += val[i + 2] == 'B' ? ';' : val[i + 2] == '3' ? '#' : '%';
+                        i += 2;
+                    } else {
+                        p += val[i];
+                    }
+                }
+                c.luts.back().path = p;
+            }
         } else if (section == "scale_preset") {
             ScalePreset& p = c.scalePresets.back();
             if (key == "name") p.name = val;
@@ -170,6 +193,8 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
                                         [](const ScalePreset& p) { return p.id.empty(); }),
                          c.scalePresets.end());
     EnsureScalePresets(c);
+    c.luts.erase(std::remove_if(c.luts.begin(), c.luts.end(), [](const LutEntry& e2) { return e2.id.empty() || e2.path.empty(); }),
+                 c.luts.end());
     cfg = c;
     return true;
 }
@@ -248,6 +273,11 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     fprintf(f, "[output]\ndevice = %d\nconnector = %s\nmode = %s\npreroll = %d\nbits = %d\n\n",
             c.output.device, c.output.conn.c_str(), c.output.mode.c_str(), c.output.preroll, c.output.tenBit ? 10 : 8);
     auto scalerName = [](int s) { return s == 1 ? "pixel" : s == 2 ? "lanczos4" : "lanczos"; };
+    for (auto& e2 : c.luts) {
+        std::string p;
+        for (char ch : e2.path) p += ch == ';' ? "%3B" : ch == '#' ? "%23" : ch == '%' ? "%25" : std::string(1, ch);
+        fprintf(f, "[lut %s]\npath = %s\n\n", e2.id.c_str(), p.c_str());
+    }
     for (auto& p : c.scalePresets)
         fprintf(f, "[scale_preset %s]\nname = %s\nscaler = %s\nantiring = %.2f\nsharpen = %.3f\n\n", p.id.c_str(),
                 p.name.c_str(), scalerName(p.s.scaler), p.s.antiRing, p.s.sharpen);
@@ -266,6 +296,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (!l.cropLock) fprintf(f, " free");
         if (l.cropMode && !l.cropOn) fprintf(f, " cropoff");
         if (l.scale != "auto") fprintf(f, " scale=%s", l.scale.c_str());
+        if (!l.lut.empty()) fprintf(f, " lut=%s", l.lut.c_str());
         if (l.scaleCustom)
             fprintf(f, " scalecustom=%s,%.2f,%.3f", l.custom.scaler == 1 ? "pixel" : l.custom.scaler == 2 ? "lanczos4" : "lanczos",
                     l.custom.antiRing, l.custom.sharpen);
@@ -329,7 +360,7 @@ bool SameLayers(const std::vector<LayerConfig>& a, const std::vector<LayerConfig
     for (size_t i = 0; i < a.size(); ++i) {
         const LayerConfig &p = a[i], &q = b[i];
         if (p.input != q.input || p.rotation != q.rotation || p.fit != q.fit || p.cropMode != q.cropMode || p.cropOn != q.cropOn) return false;
-        if (p.scale != q.scale || p.scaleCustom != q.scaleCustom) return false;
+        if (p.scale != q.scale || p.scaleCustom != q.scaleCustom || p.lut != q.lut) return false;
         if (p.scaleCustom && (p.custom.scaler != q.custom.scaler || !eq(p.custom.antiRing, q.custom.antiRing, 1e-3f) ||
                               !eq(p.custom.sharpen, q.custom.sharpen, 1e-3f)))
             return false;

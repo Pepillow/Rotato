@@ -3,8 +3,12 @@
 #pragma once
 #include <d3d11.h>
 #include <cstdint>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
+
+struct Lut3D;
 
 struct LayerDraw {
     int slot;          // índice de textura de entrada
@@ -15,6 +19,7 @@ struct LayerDraw {
     int scaler = 0;        // 0 = Lanczos-3, 1 = píxel exacto, 2 = Lanczos-4
     float antiRing = 0.8f; // 0..1
     float sharpen = 0;     // nitidez de la capa (compensación del escalado), 0..1
+    int lut = -1;          // LUT 3D (de CreateLut), -1 = ninguno
 };
 
 struct RenderOptions {
@@ -35,6 +40,10 @@ public:
     bool UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, int fmt = 0,
                      bool fullLevels = false);
     bool HasInput(int slot) const;
+
+    // LUT 3D en la GPU. Devuelve un identificador (>= 0) para LayerDraw::lut, o -1 si falla.
+    int CreateLut(const Lut3D& lut, std::string& err);
+    void DestroyLut(int id);
     void InputSize(int slot, int& w, int& h) const;
 
     // Compone las capas y deja el resultado en UYVY en dst (rowBytes de la tarjeta).
@@ -82,6 +91,28 @@ private:
     ID3D11RasterizerState* rsNoScissor_ = nullptr;
 
     std::vector<InputTex> inputs_;
+
+    // LUTs: textura 3D (RGBA 32 bits por canal) y, por cada entrada que la usa, la imagen de la
+    // entrada ya con el LUT aplicado (se calcula una vez por fotograma aunque la usen varias capas).
+    struct LutTex {
+        ID3D11Texture3D* tex = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        int size = 0;
+        float dmin[3] = {0, 0, 0}, dmax[3] = {1, 1, 1};
+    };
+    struct Graded {
+        int w = 0, h = 0;
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        void Release();
+    };
+    std::map<int, LutTex> luts_;
+    int nextLut_ = 0;
+    std::map<std::pair<int, int>, Graded> graded_;  // (entrada, LUT) -> imagen con el LUT
+    ID3D11PixelShader* psLut_ = nullptr;
+    ID3D11Buffer* cbLut_ = nullptr;
+    ID3D11ShaderResourceView* GradedInput(int slot, int lut);
 
     int outW_ = 0, outH_ = 0;
     ID3D11Texture2D* comp_ = nullptr;               // RGBA16F

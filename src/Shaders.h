@@ -123,6 +123,40 @@ float4 PSDecodeR210(float4 pos : SV_Position) : SV_Target {
     return float4(c, 1);
 }
 
+// ---------------------------------------------------------------- LUT 3D
+// Se aplica a la imagen de la entrada, a su resolución y antes de escalar (como el LUT de un
+// monitor), con interpolación tetraédrica exacta (Load, sin el filtrado de 8 bits de la GPU).
+Texture2D<float4> gLutSrc : register(t0);
+Texture3D<float4> gLut : register(t1);
+cbuffer LutCB : register(b0) {
+    float3 gDomMin;
+    int    gLutSize;
+    float3 gDomMax;
+    float  gPad3;
+};
+
+float3 LutAt(int r, int g, int b) { return gLut.Load(int4(r, g, b, 0)).rgb; }
+
+float4 PSLut(float4 pos : SV_Position) : SV_Target {
+    float3 c = gLutSrc.Load(int3(int2(pos.xy), 0)).rgb;
+    float3 x = saturate((c - gDomMin) / (gDomMax - gDomMin)) * (gLutSize - 1);
+    int3 i0 = min(int3(x), int3(gLutSize - 2, gLutSize - 2, gLutSize - 2));
+    int3 i1 = i0 + 1;
+    float3 f = x - float3(i0);
+    float3 c000 = LutAt(i0.x, i0.y, i0.z), c111 = LutAt(i1.x, i1.y, i1.z);
+    float3 v;
+    if (f.x > f.y) {
+        if (f.y > f.z)      v = (1 - f.x) * c000 + (f.x - f.y) * LutAt(i1.x, i0.y, i0.z) + (f.y - f.z) * LutAt(i1.x, i1.y, i0.z) + f.z * c111;
+        else if (f.x > f.z) v = (1 - f.x) * c000 + (f.x - f.z) * LutAt(i1.x, i0.y, i0.z) + (f.z - f.y) * LutAt(i1.x, i0.y, i1.z) + f.y * c111;
+        else                v = (1 - f.z) * c000 + (f.z - f.x) * LutAt(i0.x, i0.y, i1.z) + (f.x - f.y) * LutAt(i1.x, i0.y, i1.z) + f.y * c111;
+    } else {
+        if (f.z > f.y)      v = (1 - f.z) * c000 + (f.z - f.y) * LutAt(i0.x, i0.y, i1.z) + (f.y - f.x) * LutAt(i0.x, i1.y, i1.z) + f.x * c111;
+        else if (f.z > f.x) v = (1 - f.y) * c000 + (f.y - f.z) * LutAt(i0.x, i1.y, i0.z) + (f.z - f.x) * LutAt(i0.x, i1.y, i1.z) + f.x * c111;
+        else                v = (1 - f.y) * c000 + (f.y - f.x) * LutAt(i0.x, i1.y, i0.z) + (f.x - f.z) * LutAt(i1.x, i1.y, i0.z) + f.z * c111;
+    }
+    return float4(v, 1);
+}
+
 // ---------------------------------------------------------------- capas
 // Cada capa se dibuja con scissor = su rectángulo destino. El shader calcula
 // qué punto de la fuente corresponde (rotación + recorte) y lo muestrea.

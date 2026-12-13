@@ -50,6 +50,13 @@ struct LayerConfig {
     std::string scale = "auto";
     bool scaleCustom = false;
     ScaleSettings custom;
+    std::string lut;               // LUT de la biblioteca ("l1"...), vacío = sin LUT
+};
+
+// LUT de la biblioteca: los .cube cargados alguna vez, para elegirlos rápido en cualquier capa.
+struct LutEntry {
+    std::string id;                // "l1", "l2"...
+    std::string path;              // ruta del .cube (UTF-8)
 };
 
 struct LayoutConfig {
@@ -79,6 +86,7 @@ struct AppConfig {
     bool autoPreview = true;       // capturar los conectores libres para ver su imagen
     std::vector<int> released;     // conectores que el usuario ha liberado
     std::vector<ScalePreset> scalePresets;  // de serie (quizá ajustados) y del usuario
+    std::vector<LutEntry> luts;             // biblioteca de LUTs
 };
 
 // Presets de escalado de serie, con sus valores de fábrica.

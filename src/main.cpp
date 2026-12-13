@@ -37,8 +37,12 @@
 #include "VideoIO.h"
 #include "Levels.h"
 #include "LevelTracker.h"
+#include "Lut.h"
+#include <commdlg.h>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+
+static HWND gHwnd;
 
 static std::string ExeDir() {
     char p[MAX_PATH];
@@ -121,6 +125,14 @@ struct App {
     int openQuality = -1;        // autoprueba: abrir/cerrar el apartado de calidad
     bool scaleEditOpen = false;  // apartado "Ajustar" del escalado de la capa
     bool scrollRightEnd = false; // autoprueba: panel derecho desplazado hasta el final
+    // LUTs cargados en la GPU, por id de la biblioteca (bajo 'gpu': el render los lee)
+    struct LutRuntime {
+        int handle = -1;         // en el Compositor
+        int size = 0;            // puntos por eje
+        bool from1D = false;
+        std::string err;         // si no se pudo leer
+    };
+    std::map<std::string, LutRuntime> lutRt;
     bool hasClip = false;        // capa copiada (Ctrl+C), con todo: entrada, posición, recorte, escalado...
     LayerConfig clip;
     int clipLayoutUid = -1;      // layout del que se copió
@@ -233,6 +245,10 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
             d.scaler = ss.scaler;
             d.antiRing = ss.antiRing;
             d.sharpen = ss.sharpen;
+            if (!l.lut.empty()) {
+                auto lr = g.lutRt.find(l.lut);
+                if (lr != g.lutRt.end()) d.lut = lr->second.handle;
+            }
             draws.push_back(d);
         }
         g.comp.Render(draws, opt, dst, rowBytes);
@@ -1386,6 +1402,146 @@ static void NewLayoutPopup() {
 
 static void ScaleSection(LayerConfig& l);
 
+// ---- LUTs
+// Lee (o vuelve a leer) un LUT de la biblioteca y lo sube a la GPU.
+static void LoadLutEntry(const LutEntry& e) {
+    Lut3D lut;
+    std::string err;
+    const bool ok = LoadCube(e.path, lut, err);
+    std::lock_guard<std::mutex> lk(g.gpu);
+    App::LutRuntime& rt = g.lutRt[e.id];
+    if (rt.handle >= 0) g.comp.DestroyLut(rt.handle);
+    rt = App::LutRuntime();
+    if (!ok) { rt.err = err; return; }
+    rt.handle = g.comp.CreateLut(lut, err);
+    if (rt.handle < 0) { rt.err = err; return; }
+    rt.size = lut.size;
+    rt.from1D = lut.from1D;
+}
+
+static const LutEntry* FindLut(const std::string& id) {
+    for (const LutEntry& e : g.ui.luts)
+        if (e.id == id) return &e;
+    return nullptr;
+}
+
+// Añade un .cube a la biblioteca (si ya estaba, lo reutiliza y lo vuelve a leer). Devuelve su id.
+static std::string AddLut(const std::string& path) {
+    for (const LutEntry& e : g.ui.luts)
+        if (e.path == path) { LoadLutEntry(e); return e.id; }
+    LutEntry e;
+    for (int n = 1;; ++n) {
+        e.id = "l" + std::to_string(n);
+        if (!FindLut(e.id)) break;
+    }
+    e.path = path;
+    g.ui.luts.push_back(e);
+    LoadLutEntry(e);
+    MarkDirty();
+    return e.id;
+}
+
+// Quita un LUT de la biblioteca: las capas que lo usaban se quedan sin LUT.
+static void RemoveLut(const std::string& id) {
+    {
+        std::lock_guard<std::mutex> lk(g.gpu);
+        auto it = g.lutRt.find(id);
+        if (it != g.lutRt.end()) {
+            if (it->second.handle >= 0) g.comp.DestroyLut(it->second.handle);
+            g.lutRt.erase(it);
+        }
+    }
+    auto& v = g.ui.luts;
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const LutEntry& e) { return e.id == id; }), v.end());
+    auto fix = [&](std::vector<LayerConfig>& ls) {
+        for (auto& l : ls)
+            if (l.lut == id) l.lut.clear();
+    };
+    for (auto& L : g.ui.layouts) { fix(L.layers); fix(L.saved); }
+    for (auto& L : g.ui.templates) { fix(L.layers); fix(L.saved); }
+    MarkDirty();
+}
+
+static std::string ChooseCubeFile() {
+    wchar_t file[1024] = L"";
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = gHwnd;
+    ofn.lpstrFilter = L"LUT 3D (*.cube)\0*.cube\0Todos los archivos\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = 1024;
+    ofn.lpstrTitle = L"Cargar LUT";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, file, -1, nullptr, 0, nullptr, nullptr);
+    std::string s(n > 1 ? n - 1 : 0, '\0');
+    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, file, -1, &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+static std::string LutLabel(const std::string& id) {
+    const LutEntry* e = FindLut(id);
+    if (!e) return "Sin LUT";
+    std::string s = LutFileName(e->path);
+    std::lock_guard<std::mutex> lk(g.gpu);
+    auto it = g.lutRt.find(id);
+    if (it == g.lutRt.end() || it->second.handle < 0) s += "  (no se puede leer)";
+    return s;
+}
+
+static void LutSection(LayerConfig& l) {
+    Field("LUT");
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::BeginCombo("##lut", l.lut.empty() ? "Sin LUT" : LutLabel(l.lut).c_str())) {
+        if (ImGui::Selectable("Sin LUT", l.lut.empty())) { l.lut.clear(); MarkDirty(); }
+        if (!g.ui.luts.empty()) ImGui::Separator();
+        std::string toRemove;
+        for (const LutEntry& e : g.ui.luts) {
+            ImGui::PushID(e.id.c_str());
+            const float xw = ImGui::GetFrameHeight();
+            if (ImGui::Selectable(LutLabel(e.id).c_str(), l.lut == e.id, 0, ImVec2(ImGui::GetContentRegionAvail().x - xw - 4, 0))) {
+                l.lut = e.id;
+                MarkDirty();
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", e.path.c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("x")) toRemove = e.id;
+            ImGui::PopID();
+        }
+        if (!toRemove.empty()) RemoveLut(toRemove);
+        ImGui::Separator();
+        if (ImGui::Selectable("Cargar .cube...")) {
+            std::string p = ChooseCubeFile();
+            if (!p.empty()) { l.lut = AddLut(p); MarkDirty(); }
+        }
+        ImGui::EndCombo();
+    }
+    Tip("LUT 3D .cube (17, 33 o 65 puntos) aplicado a esta capa. Va a la resolución de la entrada, antes de escalar, "
+        "con interpolación tetraédrica y sin retraso. Varias capas de la misma entrada pueden llevar LUTs distintos. "
+        "Los .cube suelen esperar la señal en rango completo (0-1): así trabaja Rotato una vez leída la entrada con su "
+        "ajuste de niveles.");
+    if (!l.lut.empty()) {
+        const LutEntry* e = FindLut(l.lut);
+        std::string info, err;
+        {
+            std::lock_guard<std::mutex> lk(g.gpu);
+            auto it = g.lutRt.find(l.lut);
+            if (it != g.lutRt.end()) {
+                err = it->second.err;
+                if (it->second.handle >= 0)
+                    info = it->second.from1D ? "LUT 1D (convertido a 3D)" : std::to_string(it->second.size) + " puntos";
+            }
+        }
+        if (!e) Wrapped(kAmber, "El LUT ya no está en la biblioteca.");
+        else if (!err.empty()) {
+            Wrapped(kRed, "No se puede leer %s: %s", LutFileName(e->path).c_str(), err.c_str());
+            if (ImGui::SmallButton("Reintentar")) LoadLutEntry(*e);
+        } else if (!info.empty()) {
+            Hint(info.c_str());
+        }
+    }
+}
+
 // ---- copiar, pegar y duplicar capas
 static void CopyLayer(const LayoutConfig& L, int idx) {
     if (idx < 0 || idx >= (int)L.layers.size()) return;
@@ -1617,6 +1773,8 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
             "de cámara o hacer zoom. Al desactivarlo se recuerda el recorte.");
         if (g.selLayer < (int)L->layers.size() && L->layers[g.selLayer].cropMode != 0 && L->layers[g.selLayer].cropOn) CropEditor(L->layers[g.selLayer], refs);
         if (g.selLayer < (int)L->layers.size()) {
+            ImGui::Spacing();
+            LutSection(L->layers[g.selLayer]);
             ImGui::Spacing();
             ScaleSection(L->layers[g.selLayer]);
         }
@@ -1955,7 +2113,6 @@ static void StatusBar() {
 }
 
 // ============================================================ ventana y D3D
-static HWND gHwnd;
 static IDXGISwapChain2* gSwap = nullptr;
 static ID3D11RenderTargetView* gRTV = nullptr;
 static HANDLE gWait = nullptr;
@@ -2350,6 +2507,132 @@ static void RunRenderChecks(SelfTest& st) {
         st.Check(same && differs, "huella de fotograma: igual si se repite, distinta si cambia");
     }
 
+    // LUT 3D por capa: lectura de .cube de disco (ruta con acentos), exactitud en la GPU, quad con
+    // cuatro LUTs sobre la misma entrada y que el layout los aplique.
+    {
+        auto cube = [](int n, auto f) {
+            std::string s = "TITLE \"prueba\"\nLUT_3D_SIZE " + std::to_string(n) + "\n";
+            char b[96];
+            for (int B = 0; B < n; ++B)
+                for (int G = 0; G < n; ++G)
+                    for (int R = 0; R < n; ++R) {
+                        float i[3] = {R / float(n - 1), G / float(n - 1), B / float(n - 1)}, o[3];
+                        f(i, o);
+                        snprintf(b, sizeof(b), "%.6f %.6f %.6f\n", o[0], o[1], o[2]);
+                        s += b;
+                    }
+            return s;
+        };
+        auto write = [&](const std::string& name, const std::string& text) {
+            std::string p = st.dir + "/" + name;
+            int n = MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, nullptr, 0);
+            std::wstring w(n, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, &w[0], n);
+            if (FILE* f = _wfopen(w.c_str(), L"wb")) { fwrite(text.data(), 1, text.size(), f); fclose(f); }
+            return p;
+        };
+        const std::string pId = write("LUT identidad 65 \xc3\xb1.cube", cube(65, [](const float* i, float* o) { for (int k = 0; k < 3; ++k) o[k] = i[k]; }));
+        const std::string pInv = write("invertir.cube", cube(17, [](const float* i, float* o) { for (int k = 0; k < 3; ++k) o[k] = 1 - i[k]; }));
+        const std::string pRed = write("solo rojo.cube", cube(33, [](const float* i, float* o) { o[0] = i[0]; o[1] = o[2] = 0; }));
+        const std::string pGray = write("gris.cube", cube(33, [](const float* i, float* o) {
+            float y = 0.2126f * i[0] + 0.7152f * i[1] + 0.0722f * i[2];
+            o[0] = o[1] = o[2] = y;
+        }));
+        const std::string pGam = write("gamma.cube", cube(65, [](const float* i, float* o) { for (int k = 0; k < 3; ++k) o[k] = std::pow(i[k], 1 / 2.4f); }));
+        const std::string idId = AddLut(pId), idInv = AddLut(pInv), idRed = AddLut(pRed), idGray = AddLut(pGray), idGam = AddLut(pGam);
+        auto handle = [&](const std::string& id) {
+            std::lock_guard<std::mutex> lk(g.gpu);
+            auto it = g.lutRt.find(id);
+            return it == g.lutRt.end() ? -1 : it->second.handle;
+        };
+        int sizeId = 0;
+        {
+            std::lock_guard<std::mutex> lk(g.gpu);
+            sizeId = g.lutRt[idId].size;
+        }
+        st.Check(handle(idId) >= 0 && handle(idInv) >= 0 && handle(idRed) >= 0 && handle(idGray) >= 0 && handle(idGam) >= 0 && sizeId == 65,
+                 "LUT: se leen de disco (17, 33 y 65 puntos, ruta con acentos) y se suben a la GPU");
+
+        // Color fijo en RGB 10 bits: R 0,8  G 0,3  B 0,1 (niveles de vídeo)
+        const int RBR = ((W + 63) / 64) * 256;
+        std::vector<uint8_t> in((size_t)RBR * H, 0);
+        auto fill = [&](auto rgbAt) {
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    float c[3];
+                    rgbAt(x, y, c);
+                    uint32_t R = (uint32_t)std::lround(64 + 876 * c[0]), G = (uint32_t)std::lround(64 + 876 * c[1]),
+                             B = (uint32_t)std::lround(64 + 876 * c[2]);
+                    uint32_t v = R << 20 | G << 10 | B;
+                    uint8_t* p = &in[(size_t)y * RBR + x * 4];
+                    p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
+                }
+        };
+        fill([](int, int, float* c) { c[0] = 0.8f; c[1] = 0.3f; c[2] = 0.1f; });
+        const int hs[4] = {handle(idId), handle(idInv), handle(idRed), handle(idGray)};
+        {
+            std::lock_guard<std::mutex> lk(g.gpu);
+            g.comp.UploadInput(15, in.data(), W, H, RBR, false, 2);
+            std::vector<LayerDraw> ds;
+            for (int q = 0; q < 4; ++q) {  // quad: la misma entrada con cuatro LUTs
+                LayerDraw d{15, {(float)(q % 2) * W / 2, (float)(q / 2) * H / 2, (float)W / 2, (float)H / 2}, {0, 0, 1, 1}, {2, 2}, 0};
+                d.lut = hs[q];
+                ds.push_back(d);
+            }
+            RenderOptions o;
+            g.comp.Render(ds, o, buf.data(), RB);
+        }
+        const float gy = 0.2126f * 0.8f + 0.7152f * 0.3f + 0.0722f * 0.1f;
+        bool quad = IsColor(buf.data(), RB, 480, 270, 0.8f, 0.3f, 0.1f) && IsColor(buf.data(), RB, 1440, 270, 0.2f, 0.7f, 0.9f) &&
+                    IsColor(buf.data(), RB, 480, 810, 0.8f, 0.0f, 0.0f) && IsColor(buf.data(), RB, 1440, 810, gy, gy, gy);
+        st.Check(quad, "LUT: quad con la misma entrada y cuatro LUTs (identidad, invertir, solo rojo, gris), cada cuarto el suyo");
+
+        // Exactitud: rampa de grises con un LUT de gamma de 65 puntos frente a la curva exacta.
+        fill([](int x, int, float* c) { c[0] = c[1] = c[2] = x / float(W - 1); });
+        {
+            std::lock_guard<std::mutex> lk(g.gpu);
+            g.comp.UploadInput(15, in.data(), W, H, RBR, false, 2);
+            LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
+            d.lut = handle(idGam);
+            RenderOptions o;
+            g.comp.Render({d}, o, buf.data(), RB);
+        }
+        double maxErr = 0;
+        for (int x = W / 20; x < W; x += 7) {
+            const double v = std::lround(876 * x / double(W - 1)) / 876.0;  // valor de entrada tras los 10 bits
+            const double want = 16 + 219 * std::pow(v, 1 / 2.4);
+            maxErr = std::max(maxErr, std::fabs(buf[(size_t)540 * RB + x * 2 + 1] - want));
+        }
+        char what[160];
+        snprintf(what, sizeof(what), "LUT: gamma con 65 puntos, error máximo %.2f códigos (8 bits) frente a la curva exacta", maxErr);
+        st.Check(maxErr <= 1.6, what);
+
+        // A través del layout (RenderFrame): una capa con el LUT de invertir cambia la imagen; sin él, no.
+        LayoutConfig lt = PresetLayout(4);  // pantalla completa
+        g.ui.layouts.push_back(lt);
+        renderLayout((int)g.ui.layouts.size() - 1);
+        std::vector<uint8_t> plain = buf;
+        for (auto& l : g.ui.layouts.back().layers) l.lut = idId;
+        renderLayout((int)g.ui.layouts.size() - 1);
+        double dId = 0;
+        for (size_t i = 0; i < buf.size(); ++i) dId = std::max(dId, std::fabs((double)buf[i] - plain[i]));
+        for (auto& l : g.ui.layouts.back().layers) l.lut = idInv;
+        renderLayout((int)g.ui.layouts.size() - 1);
+        double dInv = 0;
+        for (size_t i = 0; i < buf.size(); i += 2) dInv += std::fabs((double)buf[i + 1] - plain[i + 1]);
+        dInv /= buf.size() / 2;
+        g.ui.layouts.pop_back();
+        snprintf(what, sizeof(what), "LUT en el layout: identidad no cambia nada (máx. %.0f códigos); invertir sí (media %.0f)", dId, dInv);
+        st.Check(dId <= 2 && dInv > 30, what);
+
+        // Quitar un LUT de la biblioteca deja sin LUT a las capas que lo usaban.
+        g.ui.layouts[0].layers[0].lut = idRed;
+        RemoveLut(idRed);
+        st.Check(g.ui.layouts[0].layers[0].lut.empty() && !FindLut(idRed) && handle(idRed) < 0,
+                 "LUT: quitarlo de la biblioteca lo quita de las capas y de la GPU");
+        for (const std::string& id : {idId, idInv, idGray, idGam}) RemoveLut(id);
+    }
+
     // Buscar tarjetas sin drivers instalados (como en este equipo) no debe fallar.
     {
         ConnectorList none;
@@ -2695,6 +2978,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         }
     }
     RefreshInfo();
+    for (const LutEntry& e : g.ui.luts) LoadLutEntry(e);  // biblioteca de LUTs a la GPU
     // Los conectores se guardan por identificador estable: si cambia el orden (otra tarjeta, un
     // equipo Thunderbolt desconectado), cada entrada sigue apuntando a su toma. Configuraciones
     // antiguas, solo con índice, se traducen al identificador del conector que tenga ese índice.

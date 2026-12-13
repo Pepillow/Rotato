@@ -1,4 +1,5 @@
 #include "Compositor.h"
+#include "Lut.h"
 #include "Shaders.h"
 
 #include <d3dcompiler.h>
@@ -10,6 +11,7 @@ template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = n
 struct DecodeCB { int32_t size[2]; int32_t interlaced; int32_t words; int32_t full; int32_t dpx; int32_t pad[2]; };
 struct LayerCB { float dest[4]; float crop[4]; float size[2]; float kscale[2]; int32_t rotation; int32_t scaler; float antiRing; float sharpen; };
 struct EncodeCB { int32_t size[2]; float sharpen; float pad; };
+struct LutCB { float dmin[3]; int32_t size; float dmax[3]; float pad; };
 
 void Compositor::InputTex::Release() {
     SafeRelease(upload); SafeRelease(uploadSRV);
@@ -17,8 +19,16 @@ void Compositor::InputTex::Release() {
     w = h = 0;
 }
 
+void Compositor::Graded::Release() {
+    SafeRelease(tex); SafeRelease(rtv); SafeRelease(srv);
+    w = h = 0;
+}
+
 Compositor::~Compositor() {
     for (auto& t : inputs_) t.Release();
+    for (auto& [k, gr] : graded_) gr.Release();
+    for (auto& [k, l] : luts_) { SafeRelease(l.tex); SafeRelease(l.srv); }
+    SafeRelease(psLut_); SafeRelease(cbLut_);
     ReleaseOutput();
     SafeRelease(vs_); SafeRelease(psDecode_); SafeRelease(psLayer_); SafeRelease(psEncode_); SafeRelease(psPreview_); SafeRelease(psDecodeV210_); SafeRelease(psDecodeR210_); SafeRelease(psEncodeV210_);
     SafeRelease(cbDecode_); SafeRelease(cbLayer_); SafeRelease(cbEncode_);
@@ -89,6 +99,13 @@ bool Compositor::Init(std::string& err) {
     cbDecode_ = MakeCB(dev_, sizeof(DecodeCB));
     cbLayer_ = MakeCB(dev_, sizeof(LayerCB));
     cbEncode_ = MakeCB(dev_, sizeof(EncodeCB));
+    cbLut_ = MakeCB(dev_, sizeof(LutCB));
+    {
+        ID3DBlob* bl3 = nullptr;
+        if (!Compile("PSLut", "ps_5_0", &bl3, err)) return false;
+        dev_->CreatePixelShader(bl3->GetBufferPointer(), bl3->GetBufferSize(), nullptr, &psLut_);
+        SafeRelease(bl3);
+    }
 
     D3D11_RASTERIZER_DESC rd = {};
     rd.FillMode = D3D11_FILL_SOLID;
@@ -99,7 +116,7 @@ bool Compositor::Init(std::string& err) {
     dev_->CreateRasterizerState(&rd, &rsScissor_);
 
     if (!vs_ || !psDecode_ || !psLayer_ || !psEncode_ || !psPreview_ || !psDecodeV210_ || !psEncodeV210_ || !psDecodeR210_ || !cbDecode_ || !cbLayer_ || !cbEncode_ ||
-        !rsScissor_ || !rsNoScissor_) {
+        !rsScissor_ || !rsNoScissor_ || !psLut_ || !cbLut_) {
         err = "fallo creando recursos de GPU";
         return false;
     }
@@ -225,12 +242,93 @@ bool Compositor::UploadInput(int slot, const uint8_t* data, int w, int h, int ro
     return true;
 }
 
+int Compositor::CreateLut(const Lut3D& lut, std::string& err) {
+    const int n = lut.size;
+    if (n < 2 || lut.rgb.size() != (size_t)n * n * n * 3) { err = "LUT vacío"; return -1; }
+    std::vector<float> rgba((size_t)n * n * n * 4);
+    for (size_t i = 0, m = (size_t)n * n * n; i < m; ++i) {
+        rgba[i * 4 + 0] = lut.rgb[i * 3 + 0];
+        rgba[i * 4 + 1] = lut.rgb[i * 3 + 1];
+        rgba[i * 4 + 2] = lut.rgb[i * 3 + 2];
+        rgba[i * 4 + 3] = 1;
+    }
+    D3D11_TEXTURE3D_DESC d = {};
+    d.Width = d.Height = d.Depth = (UINT)n;
+    d.MipLevels = 1;
+    d.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    d.Usage = D3D11_USAGE_IMMUTABLE;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA sd = {rgba.data(), (UINT)(n * 16), (UINT)(n * n * 16)};
+    LutTex t;
+    if (FAILED(dev_->CreateTexture3D(&d, &sd, &t.tex)) || FAILED(dev_->CreateShaderResourceView(t.tex, nullptr, &t.srv))) {
+        SafeRelease(t.tex);
+        err = "la GPU no pudo crear el LUT";
+        return -1;
+    }
+    t.size = n;
+    for (int k = 0; k < 3; ++k) { t.dmin[k] = lut.domainMin[k]; t.dmax[k] = lut.domainMax[k]; }
+    const int id = nextLut_++;
+    luts_[id] = t;
+    return id;
+}
+
+void Compositor::DestroyLut(int id) {
+    auto it = luts_.find(id);
+    if (it == luts_.end()) return;
+    SafeRelease(it->second.tex);
+    SafeRelease(it->second.srv);
+    luts_.erase(it);
+    for (auto g = graded_.begin(); g != graded_.end();) {
+        if (g->first.second == id) { g->second.Release(); g = graded_.erase(g); }
+        else ++g;
+    }
+}
+
+// Imagen de la entrada 'slot' con el LUT aplicado (se recalcula en cada Render).
+ID3D11ShaderResourceView* Compositor::GradedInput(int slot, int lut) {
+    auto lt = luts_.find(lut);
+    if (lt == luts_.end() || !HasInput(slot)) return nullptr;
+    const InputTex& in = inputs_[slot];
+    Graded& gr = graded_[{slot, lut}];
+    if (gr.w != in.w || gr.h != in.h || !gr.tex) {
+        gr.Release();
+        gr.tex = MakeTex(dev_, in.w, in.h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
+                         D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
+        if (!gr.tex) return nullptr;
+        dev_->CreateRenderTargetView(gr.tex, nullptr, &gr.rtv);
+        dev_->CreateShaderResourceView(gr.tex, nullptr, &gr.srv);
+        gr.w = in.w;
+        gr.h = in.h;
+    }
+    LutCB cb = {};
+    for (int k = 0; k < 3; ++k) { cb.dmin[k] = lt->second.dmin[k]; cb.dmax[k] = lt->second.dmax[k]; }
+    cb.size = lt->second.size;
+    UpdateCB(cbLut_, cb);
+    ctx_->RSSetState(rsNoScissor_);
+    ctx_->OMSetRenderTargets(1, &gr.rtv, nullptr);
+    SetViewport(ctx_, in.w, in.h);
+    ctx_->PSSetShader(psLut_, nullptr, 0);
+    ctx_->PSSetConstantBuffers(0, 1, &cbLut_);
+    ID3D11ShaderResourceView* srvs[2] = {in.rgbSRV, lt->second.srv};
+    ctx_->PSSetShaderResources(0, 2, srvs);
+    ctx_->Draw(3, 0);
+    ID3D11ShaderResourceView* nulls[2] = {nullptr, nullptr};
+    ctx_->PSSetShaderResources(0, 2, nulls);
+    return gr.srv;
+}
+
 bool Compositor::Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes) {
     if (!comp_) return false;
     ID3D11ShaderResourceView* nullSRV = nullptr;
     const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};  // RGB 0 -> negro legal (código 16)
 
     ResetState();
+
+    // 0) LUTs: cada combinación entrada + LUT que se usa, una vez
+    std::map<std::pair<int, int>, ID3D11ShaderResourceView*> gradedSrv;
+    for (const LayerDraw& l : layers)
+        if (l.lut >= 0 && HasInput(l.slot) && !gradedSrv.count({l.slot, l.lut}))
+            gradedSrv[{l.slot, l.lut}] = GradedInput(l.slot, l.lut);
 
     // 1) composición
     ctx_->OMSetRenderTargets(1, &compRTV_, nullptr);
@@ -255,7 +353,12 @@ bool Compositor::Render(const std::vector<LayerDraw>& layers, const RenderOption
         D3D11_RECT r = {(LONG)l.dest[0], (LONG)l.dest[1], (LONG)(l.dest[0] + l.dest[2]),
                         (LONG)(l.dest[1] + l.dest[3])};
         ctx_->RSSetScissorRects(1, &r);
-        ctx_->PSSetShaderResources(0, 1, &t.rgbSRV);
+        ID3D11ShaderResourceView* src = t.rgbSRV;
+        if (l.lut >= 0) {
+            auto gs = gradedSrv.find({l.slot, l.lut});
+            if (gs != gradedSrv.end() && gs->second) src = gs->second;
+        }
+        ctx_->PSSetShaderResources(0, 1, &src);
         ctx_->Draw(3, 0);
     }
     ctx_->PSSetShaderResources(0, 1, &nullSRV);
