@@ -1,12 +1,13 @@
-// Rotato: multiview por software para tarjetas DeckLink.
+// Rotato: multiview por software para tarjetas Blackmagic DeckLink y AJA.
 // Interfaz gráfica (Dear ImGui + Direct3D 11) sobre el motor de captura,
 // composición en GPU y salida SDI.
 //
 // Modelo:
-//  - Conector: cada sub-dispositivo DeckLink (p. ej. "DeckLink Duo (2)").
+//  - Conector: cada toma de vídeo de una tarjeta (p. ej. "DeckLink Duo (2)" o "Kona 4 · SDI 2"),
+//    sea del fabricante que sea (ver VideoIO.h).
 //  - Entrada 1..8: entradas globales. Se asigna un conector a cada una, y las capas
 //    de todos los layouts hacen referencia a entradas, no a conectores.
-//  - Salida: un conector DeckLink libre.
+//  - Salida: un conector libre.
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
@@ -32,38 +33,10 @@
 
 #include "Compositor.h"
 #include "Config.h"
-#include "DeckLinkIO.h"
+#include "VideoIO.h"
 #include "Levels.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
-
-// ============================================================ formatos
-static const struct { const char* name; BMDDisplayMode mode; } kModes[] = {
-    {"1080p23.98", bmdModeHD1080p2398}, {"1080p24", bmdModeHD1080p24},
-    {"1080p25", bmdModeHD1080p25},      {"1080p29.97", bmdModeHD1080p2997},
-    {"1080p30", bmdModeHD1080p30},      {"1080p50", bmdModeHD1080p50},
-    {"1080p59.94", bmdModeHD1080p5994}, {"1080p60", bmdModeHD1080p6000},
-    {"1080i50", bmdModeHD1080i50},      {"1080i59.94", bmdModeHD1080i5994},
-    {"1080i60", bmdModeHD1080i6000},    {"2160p23.98", bmdMode4K2160p2398},
-    {"2160p24", bmdMode4K2160p24},      {"2160p25", bmdMode4K2160p25},
-    {"2160p29.97", bmdMode4K2160p2997}, {"2160p30", bmdMode4K2160p30},
-    {"2160p50", bmdMode4K2160p50},      {"2160p59.94", bmdMode4K2160p5994},
-    {"2160p60", bmdMode4K2160p60},
-};
-
-static BMDDisplayMode HdEquivalent(BMDDisplayMode m) {
-    switch (m) {
-        case bmdMode4K2160p2398: return bmdModeHD1080p2398;
-        case bmdMode4K2160p24: return bmdModeHD1080p24;
-        case bmdMode4K2160p25: return bmdModeHD1080p25;
-        case bmdMode4K2160p2997: return bmdModeHD1080p2997;
-        case bmdMode4K2160p30: return bmdModeHD1080p30;
-        case bmdMode4K2160p50: return bmdModeHD1080p50;
-        case bmdMode4K2160p5994: return bmdModeHD1080p5994;
-        case bmdMode4K2160p60: return bmdModeHD1080p6000;
-        default: return m;
-    }
-}
 
 static std::string ExeDir() {
     char p[MAX_PATH];
@@ -96,9 +69,10 @@ static ImTextureID Tex(ID3D11ShaderResourceView* srv) { return (ImTextureID)(int
 
 // ============================================================ estado
 struct Connector {
-    IDeckLink* dl = nullptr;    // nullptr en el modo demo
+    IConnector* dev = nullptr;  // nullptr en el modo demo (los posee App::devs)
+    std::string id;             // identificador estable (para la configuración)
     DeviceInfo info;
-    InputDevice* cap = nullptr; // captura activa (vista previa o entrada asignada)
+    ICapture* cap = nullptr;    // captura activa (vista previa o entrada asignada)
     std::string capErr;
     double capRetry = 0;        // no reintentar abrir antes de este instante
     int demoPattern = -1;       // demo: carta de prueba (-1 = sin señal)
@@ -114,7 +88,7 @@ struct App {
     std::mutex state, gpu;
     AppConfig cfg;                       // copia que usa el render
     int layout = 0;
-    std::map<int, InputDevice*> caps;    // conector -> captura (bajo 'state')
+    std::map<int, ICapture*> caps;       // conector -> captura (bajo 'state')
     std::map<int, uint64_t> seqs;        // bajo 'gpu'
 
     AppConfig ui;                        // copia que edita la interfaz
@@ -122,14 +96,16 @@ struct App {
     std::string cfgPath;
 
     Compositor comp;
+    ConnectorList devs;                  // conectores de todos los fabricantes
     std::vector<Connector> conns;
     double infoTime = 0;
-    std::string driverVer;
+    std::string driverVer;               // Desktop Video (Blackmagic)
+    std::string ajaVer;                  // driver AJA
 
-    OutputDevice* out = nullptr;
+    IPlayout* out = nullptr;
     bool demoOut = false;
     std::string outErr;
-    BMDDisplayMode outMode = bmdModeUnknown;
+    std::string outMode;                 // formato de salida ("1080p25"...), vacío si no hay
     std::string outModeName;
     double outFps = 0;
 
@@ -196,13 +172,13 @@ static std::vector<uint8_t> MakePattern(int idx, int W, int H) {
 // ============================================================ render
 // Lo llama el hilo de la tarjeta (con salida) o la interfaz (sin salida).
 static void RenderFrame(uint8_t* dst, int rowBytes) {
-    std::vector<std::pair<int, InputDevice*>> caps;
+    std::vector<std::pair<int, ICapture*>> caps;
     std::vector<LayerConfig> layers;
     std::map<int, InputConfig> slots;
     RenderOptions opt;
     {
         std::lock_guard<std::mutex> lk(g.state);
-        for (auto& [c, in] : g.caps) { in->AddRef(); caps.push_back({c, in}); }
+        for (auto& [c, in] : g.caps) { in->Retain(); caps.push_back({c, in}); }
         if (g.layout >= 0 && g.layout < (int)g.cfg.layouts.size()) layers = g.cfg.layouts[g.layout].layers;
         slots = g.cfg.inputs;
         opt.sharpen = g.cfg.output.sharpen;
@@ -251,7 +227,7 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
         }
         g.comp.Render(draws, opt, dst, rowBytes);
     }
-    for (auto& p : caps) p.second->Release();
+    for (auto& p : caps) p.second->Drop();
 }
 
 static void SyncToRender() {
@@ -266,7 +242,22 @@ static void MarkDirty() {
     SyncToRender();
 }
 
+static int ConnectorIndex(const std::string& id) {
+    for (int c = 0; c < (int)g.conns.size(); ++c)
+        if (g.conns[c].id == id) return c;
+    return -1;
+}
+
+// Identificador estable de cada conector elegido. Si una entrada apunta a un conector que no está
+// en esta sesión (equipo desconectado), lo conserva para cuando vuelva.
+static void SyncConnectorIds(int device, std::string& conn) {
+    if (device >= 0 && device < (int)g.conns.size()) conn = g.conns[device].id;
+    else if (ConnectorIndex(conn) >= 0) conn.clear();  // se quitó a propósito
+}
+
 static void Save() {
+    for (auto& [s, ic] : g.ui.inputs) SyncConnectorIds(ic.device, ic.conn);
+    SyncConnectorIds(g.ui.output.device, g.ui.output.conn);
     g.ui.startLayout = g.uiLayout;
     SaveConfig(g.cfgPath, g.ui);
     g.dirty = false;
@@ -293,13 +284,13 @@ static bool HalfDuplex(int c) { return g.conns[c].info.duplex == "half duplex"; 
 
 static void OpenCapture(int c) {
     Connector& k = g.conns[c];
-    if (k.cap || !k.dl) return;
-    auto* in = new InputDevice(c, k.dl, k.info.name, g.ui.output.tenBit);
+    if (k.cap || !k.dev) return;
+    ICapture* in = k.dev->CreateCapture(c, k.info.name, g.ui.output.tenBit);
     std::string err;
-    if (!in->Start(err)) {
-        k.capErr = err;
+    if (!in || !in->Start(err)) {
+        k.capErr = in ? err : "este conector no puede capturar";
         k.capRetry = Now() + 5;
-        in->Release();
+        if (in) { in->Stop(); in->Drop(); }
         return;
     }
     k.capErr.clear();
@@ -316,7 +307,7 @@ static void CloseCapture(int c) {
         g.caps.erase(c);
     }
     k.cap->Stop();
-    k.cap->Release();
+    k.cap->Drop();
     k.cap = nullptr;
 }
 
@@ -327,7 +318,7 @@ static void ManageCaptures() {
     double t = Now();
     for (int c = 0; c < (int)g.conns.size(); ++c) {
         Connector& k = g.conns[c];
-        if (!k.dl) continue;
+        if (!k.dev) continue;
         bool isOut = g.ui.output.device == c;
         bool want = SlotOfConnector(c) >= 0 && k.info.hasInput && k.info.active && !(isOut && HalfDuplex(c)) &&
                     !BusyByOther(c);
@@ -358,53 +349,46 @@ static void StopOutput() {
     g.demoOut = false;
     if (!g.out) return;
     g.out->Stop();
-    g.out->Release();
+    g.out->Drop();
     g.out = nullptr;
 }
 
-static BMDDisplayMode AutoMode() {
+static std::string AutoMode() {
     for (int s = 0; s < kMaxInputs; ++s) {  // la primera entrada con señal manda
         auto it = g.ui.inputs.find(s);
         if (it == g.ui.inputs.end() || it->second.device < 0) continue;
         Connector& k = g.conns[it->second.device];
         if (k.cap) {
             auto st = k.cap->GetStatus();
-            if (st.signal && st.mode != bmdModeUnknown) return st.mode;
+            if (st.signal && !st.modeKey.empty()) return st.modeKey;
         }
     }
-    return bmdModeHD1080p25;
+    return "1080p25";
 }
 
 static void StartOutput() {
     StopOutput();
     g.outErr.clear();
-    g.outMode = bmdModeUnknown;
+    g.outMode.clear();
     int c = g.ui.output.device;
     if (c < 0 || c >= (int)g.conns.size()) return;
     ManageCaptures();  // en half duplex, suelta antes la vista previa de ese conector
 
-    BMDDisplayMode mode = bmdModeUnknown;
-    if (g.ui.output.mode == "auto") mode = AutoMode();
-    else
-        for (auto& m : kModes)
-            if (g.ui.output.mode == m.name) mode = m.mode;
-    if (mode == bmdModeUnknown) mode = bmdModeHD1080p25;
+    std::string mode = g.ui.output.mode == "auto" ? AutoMode() : g.ui.output.mode;
+    const auto& keys = StandardModeKeys();
+    if (std::find(keys.begin(), keys.end(), mode) == keys.end()) mode = "1080p25";
 
-    if (!g.conns[c].dl) {  // demo: salida simulada
+    if (!g.conns[c].dev) {  // demo: salida simulada
         g.demoOut = true;
         g.outMode = mode;
-        for (auto& m : kModes)
-            if (m.mode == mode) g.outModeName = std::string(m.name) + " (simulada)";
+        g.outModeName = mode + " (simulada)";
         return;
     }
-    int w = 0, h = 0;
-    BMDTimeValue du = 0;
-    BMDTimeScale sc = 0;
-    std::string name;
-    IDeckLink* dl = g.conns[c].dl;
-    if (!ModeInfo(dl, true, mode, w, h, du, sc, name)) {
-        BMDDisplayMode hd = HdEquivalent(mode);  // p. ej. entrada 4K y salida 3G
-        if (hd == mode || !ModeInfo(dl, true, hd, w, h, du, sc, name)) {
+    IConnector* dev = g.conns[c].dev;
+    VideoMode vm;
+    if (!dev->OutputMode(mode, vm)) {
+        std::string hd = HdEquivalentKey(mode);  // p. ej. entrada 4K y salida 3G
+        if (hd == mode || !dev->OutputMode(hd, vm)) {
             g.outErr = "Este conector no admite el formato elegido.";
             return;
         }
@@ -413,25 +397,24 @@ static void StartOutput() {
     {
         std::lock_guard<std::mutex> lk(g.gpu);
         std::string e;
-        g.comp.SetOutputSize(w, h, g.ui.output.tenBit, e);
+        g.comp.SetOutputSize(vm.w, vm.h, g.ui.output.tenBit, e);
     }
-    auto* o = new OutputDevice(dl);
+    IPlayout* o = dev->CreatePlayout();
     std::string err;
-    if (!o->Start(mode, g.ui.output.preroll, g.ui.output.tenBit, RenderFrame, err)) {
-        o->Stop();
-        o->Release();
-        g.outErr = err;
+    if (!o || !o->Start(mode, g.ui.output.preroll, g.ui.output.tenBit, RenderFrame, err)) {
+        if (o) { o->Stop(); o->Drop(); }
+        g.outErr = o ? err : "Este conector no puede sacar señal.";
         return;
     }
     g.out = o;
     g.outMode = mode;
-    g.outModeName = name;
-    g.outFps = du ? (double)sc / du : 0;
+    g.outModeName = o->ModeName().empty() ? vm.name : o->ModeName();
+    g.outFps = vm.fps;
 }
 
 static void RefreshInfo() {
     for (auto& k : g.conns)
-        if (k.dl) k.info = QueryDeviceInfo(k.dl);
+        if (k.dev) k.info = k.dev->Query();
     g.infoTime = Now();
 }
 
@@ -849,9 +832,9 @@ static void OutputSection() {
             MarkDirty();
             g.pending.push_back([] { StartOutput(); });
         }
-        for (auto& m : kModes)
-            if (ImGui::Selectable(m.name, g.ui.output.mode == m.name)) {
-                g.ui.output.mode = m.name;
+        for (const std::string& m : StandardModeKeys())
+            if (ImGui::Selectable(m.c_str(), g.ui.output.mode == m)) {
+                g.ui.output.mode = m;
                 MarkDirty();
                 g.pending.push_back([] { StartOutput(); });
             }
@@ -2181,6 +2164,8 @@ static void SetupDemo() {
     for (int i = 0; i < 4; ++i) {
         Connector k;
         k.info.name = names[i];
+        k.id = std::string("demo:") + names[i];
+        k.info.vendor = "Blackmagic";
         k.info.model = "DeckLink Duo 2 (demo)";
         k.info.profile = "4 sub-dispositivos half duplex";
         k.info.duplex = "half duplex";
@@ -2282,22 +2267,30 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     // ---- conectores
     if (g.demo) SetupDemo();
     else {
-        IDeckLinkIterator* it = nullptr;
-        if (SUCCEEDED(CoCreateInstance(CLSID_CDeckLinkIterator, nullptr, CLSCTX_ALL, IID_IDeckLinkIterator, (void**)&it))) {
-            IDeckLink* dl = nullptr;
-            while (it->Next(&dl) == S_OK) {
-                Connector k;
-                k.dl = dl;
-                g.conns.push_back(k);
-            }
-            it->Release();
+        g.driverVer = EnumerateDeckLink(g.devs);
+        g.ajaVer = EnumerateAja(g.devs);
+        for (auto& d : g.devs) {
+            Connector k;
+            k.dev = d.get();
+            k.id = d->Id();
+            g.conns.push_back(k);
         }
-        g.driverVer = DriverVersion();
     }
     RefreshInfo();
-    for (auto& [s, ic] : g.ui.inputs)
-        if (ic.device >= (int)g.conns.size()) ic.device = -1;
-    if (g.ui.output.device >= (int)g.conns.size()) g.ui.output.device = -1;
+    // Los conectores se guardan por identificador estable: si cambia el orden (otra tarjeta, un
+    // equipo Thunderbolt desconectado), cada entrada sigue apuntando a su toma. Configuraciones
+    // antiguas, solo con índice, se traducen al identificador del conector que tenga ese índice.
+    auto resolve = [](int& device, std::string& conn) {
+        if (!conn.empty()) {
+            device = ConnectorIndex(conn);
+        } else if (device >= 0 && device < (int)g.conns.size()) {
+            conn = g.conns[device].id;
+        } else {
+            device = -1;
+        }
+    };
+    for (auto& [s, ic] : g.ui.inputs) resolve(ic.device, ic.conn);
+    resolve(g.ui.output.device, g.ui.output.conn);
     SyncToRender();
     ManageCaptures();
     StartOutput();
@@ -2357,8 +2350,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         if (t - lastManage > 0.5) { lastManage = t; ManageCaptures(); }
         if (g.out && g.ui.output.mode == "auto" && t - lastAutoCheck > 1.0) {
             lastAutoCheck = t;
-            BMDDisplayMode m = AutoMode();
-            if (m != g.outMode && HdEquivalent(m) != g.outMode) StartOutput();
+            std::string m = AutoMode();
+            if (m != g.outMode && HdEquivalentKey(m) != g.outMode) StartOutput();
         }
         // En la autoprueba (renderizador por software, lento) se compone justo antes de cada captura.
         if (!g.out && (st.log ? frameNo % 30 == 28 : t - lastPreview > 1.0 / 30)) {
@@ -2449,8 +2442,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     ImGui::DestroyContext();
     if (gRTV) gRTV->Release();
     if (gSwap) gSwap->Release();
-    for (auto& k : g.conns)
-        if (k.dl) k.dl->Release();
+    g.conns.clear();
+    g.devs.clear();
     DestroyWindow(gHwnd);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
     CoUninitialize();

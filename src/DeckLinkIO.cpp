@@ -97,6 +97,30 @@ std::string BstrToUtf8(BSTR s) {
     return out;
 }
 
+// Formatos estándar de Rotato <-> modos DeckLink
+static const struct { const char* key; BMDDisplayMode mode; } kDlModes[] = {
+    {"1080p23.98", bmdModeHD1080p2398}, {"1080p24", bmdModeHD1080p24},
+    {"1080p25", bmdModeHD1080p25},      {"1080p29.97", bmdModeHD1080p2997},
+    {"1080p30", bmdModeHD1080p30},      {"1080p50", bmdModeHD1080p50},
+    {"1080p59.94", bmdModeHD1080p5994}, {"1080p60", bmdModeHD1080p6000},
+    {"1080i50", bmdModeHD1080i50},      {"1080i59.94", bmdModeHD1080i5994},
+    {"1080i60", bmdModeHD1080i6000},    {"2160p23.98", bmdMode4K2160p2398},
+    {"2160p24", bmdMode4K2160p24},      {"2160p25", bmdMode4K2160p25},
+    {"2160p29.97", bmdMode4K2160p2997}, {"2160p30", bmdMode4K2160p30},
+    {"2160p50", bmdMode4K2160p50},      {"2160p59.94", bmdMode4K2160p5994},
+    {"2160p60", bmdMode4K2160p60},
+};
+static BMDDisplayMode ModeFromKey(const std::string& k) {
+    for (auto& m : kDlModes)
+        if (k == m.key) return m.mode;
+    return bmdModeUnknown;
+}
+static std::string KeyFromMode(BMDDisplayMode mode) {
+    for (auto& m : kDlModes)
+        if (m.mode == mode) return m.key;
+    return "";
+}
+
 static std::string ModeName(IDeckLinkDisplayMode* m) {
     BSTR b = nullptr;
     std::string s = "?";
@@ -137,6 +161,7 @@ bool ModeInfo(IDeckLink* dl, bool output, BMDDisplayMode mode, int& w, int& h,
 
 DeviceInfo QueryDeviceInfo(IDeckLink* dl) {
     DeviceInfo d;
+    d.vendor = "Blackmagic";
     BSTR b = nullptr;
     if (SUCCEEDED(dl->GetDisplayName(&b))) { d.name = BstrToUtf8(b); SysFreeString(b); }
     b = nullptr;
@@ -240,7 +265,7 @@ void InputDevice::SetMode(IDeckLinkDisplayMode* mode) {
     BMDTimeScale s = 0;
     mode->GetFrameRate(&d, &s);
     std::lock_guard<std::mutex> lk(mtx_);
-    status_.mode = mode->GetDisplayMode();
+    status_.modeKey = KeyFromMode(mode->GetDisplayMode());
     status_.modeName = ModeName(mode);
     status_.fps = d ? (double)s / (double)d : 0;
     status_.interlaced = IsInterlaced(mode);
@@ -337,8 +362,7 @@ InputDevice::Status InputDevice::GetStatus() {
     return status_;
 }
 
-uint64_t InputDevice::WithLatestFrame(uint64_t lastSeq,
-                                      const std::function<void(const uint8_t*, int, int, int, bool, int)>& f) {
+uint64_t InputDevice::WithLatestFrame(uint64_t lastSeq, const FrameFn& f) {
     std::lock_guard<std::mutex> lk(mtx_);
     if (seq_ != lastSeq && !buf_.empty()) f(buf_.data(), w_, h_, rowBytes_, interlaced_, fmt_);
     return seq_;
@@ -369,8 +393,9 @@ OutputDevice::~OutputDevice() {
     if (dl_) dl_->Release();
 }
 
-bool OutputDevice::Start(BMDDisplayMode mode, int preroll, bool tenBit, RenderFn render, std::string& err) {
+bool OutputDevice::Start(const std::string& modeKey, int preroll, bool tenBit, RenderFn render, std::string& err) {
     render_ = std::move(render);
+    const BMDDisplayMode mode = ModeFromKey(modeKey);
     if (FAILED(QI_OUTPUT(dl_, &out_))) {
         err = "el dispositivo no tiene salida de vídeo";
         return false;
@@ -469,4 +494,47 @@ ULONG OutputDevice::Release() {
     ULONG r = --ref_;
     if (r == 0) delete this;
     return r;
+}
+
+// =================================================================== conector
+namespace {
+class DeckLinkConnector final : public IConnector {
+public:
+    explicit DeckLinkConnector(IDeckLink* dl) : dl_(dl) {
+        BSTR b = nullptr;
+        if (SUCCEEDED(dl_->GetDisplayName(&b))) { name_ = BstrToUtf8(b); SysFreeString(b); }
+    }
+    ~DeckLinkConnector() override { dl_->Release(); }
+    std::string Id() const override { return "bmd:" + name_; }
+    DeviceInfo Query() override { return QueryDeviceInfo(dl_); }
+    ICapture* CreateCapture(int slot, const std::string& label, bool tenBit) override {
+        return new InputDevice(slot, dl_, label, tenBit);
+    }
+    IPlayout* CreatePlayout() override { return new OutputDevice(dl_); }
+    bool OutputMode(const std::string& key, VideoMode& out) override {
+        BMDDisplayMode m = ModeFromKey(key);
+        if (m == bmdModeUnknown) return false;
+        BMDTimeValue du = 0;
+        BMDTimeScale sc = 0;
+        if (!ModeInfo(dl_, true, m, out.w, out.h, du, sc, out.name)) return false;
+        out.key = key;
+        out.fps = du ? (double)sc / du : 0;
+        out.interlaced = key.find('i') != std::string::npos;
+        return true;
+    }
+
+private:
+    IDeckLink* dl_;
+    std::string name_;
+};
+}  // namespace
+
+std::string EnumerateDeckLink(ConnectorList& out) {
+    IDeckLinkIterator* it = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_CDeckLinkIterator, nullptr, CLSCTX_ALL, IID_IDeckLinkIterator, (void**)&it)))
+        return "";
+    IDeckLink* dl = nullptr;
+    while (it->Next(&dl) == S_OK) out.push_back(std::make_unique<DeckLinkConnector>(dl));
+    it->Release();
+    return DriverVersion();
 }

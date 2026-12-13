@@ -47,6 +47,7 @@ add_executable(rotato WIN32
     src/Config.cpp
     src/Compositor.cpp
     src/DeckLinkIO.cpp
+    src/VideoIO.cpp
     "${DL_GEN}/DeckLinkAPI_i.c"
     resources/rotato.rc
     ${IMGUI_SOURCES})

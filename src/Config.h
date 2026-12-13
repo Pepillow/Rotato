@@ -6,7 +6,8 @@
 #include <vector>
 
 struct InputConfig {
-    int device = -1;               // índice del dispositivo DeckLink
+    int device = -1;               // índice del conector en esta sesión
+    std::string conn;              // identificador estable del conector (ver IConnector::Id)
     std::string name;              // etiqueta (solo informativa por ahora)
     float crop[4] = {0, 0, 1, 1};  // x y w h normalizados: zoom para quitar menús de cámara
     bool fullLevels = false;       // entrada en niveles Full (0-1023) en vez de Vídeo (64-940); RGB o YUV
@@ -39,7 +40,8 @@ struct LayoutConfig {
 static const int kMaxInputs = 8;   // entradas globales: Entrada 1..8
 
 struct OutputConfig {
-    int device = -1;
+    int device = -1;               // índice del conector en esta sesión
+    std::string conn;              // identificador estable del conector
     std::string mode = "auto";     // "auto" = misma cadencia/formato que la primera entrada
     int preroll = 2;               // fotogramas en cola en la tarjeta (2 = baja latencia)
     float sharpen = 0.0f;          // pre-enfoque 0..2 (para monitores 4K que reciben 1080)

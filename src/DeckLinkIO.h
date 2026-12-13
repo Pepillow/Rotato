@@ -4,6 +4,7 @@
 #pragma once
 #include <windows.h>
 #include "DeckLinkAPI_h.h"
+#include "VideoIO.h"
 
 #include <atomic>
 #include <cstdint>
@@ -14,21 +15,6 @@
 
 std::string BstrToUtf8(BSTR s);
 
-// Información de un (sub)dispositivo DeckLink, consultable sin ocuparlo.
-struct DeviceInfo {
-    std::string name;            // p. ej. "DeckLink Duo (1)" (igual que en Desktop Video Setup)
-    std::string model;           // p. ej. "DeckLink Duo 2"
-    bool hasInput = false, hasOutput = false;
-    bool active = true;          // false si el perfil actual deja este sub-dispositivo inactivo
-    std::string duplex;          // "half duplex", "full duplex"...
-    std::string profile;         // perfil de la tarjeta
-    bool busyCapture = false;    // alguien (nosotros u otro programa) está capturando
-    bool busyPlayback = false;   // alguien está sacando señal
-    bool signalKnown = false;    // si la tarjeta informa de la señal sin capturar
-    bool signalLocked = false;
-    std::string detectedMode;    // formato detectado, si la tarjeta lo informa
-    bool statusOk = false;       // la tarjeta responde a consultas de estado
-};
 // Versión del driver Desktop Video instalado ("15.3.1"...), vacío si no se sabe.
 std::string DriverVersion();
 DeviceInfo QueryDeviceInfo(IDeckLink* dl);
@@ -36,37 +22,23 @@ bool ModeInfo(IDeckLink* dl, bool output, BMDDisplayMode mode, int& w, int& h,
               BMDTimeValue& duration, BMDTimeScale& scale, std::string& name);
 
 // ------------------------------------------------------------------ entrada
-class InputDevice final : public IDeckLinkInputCallback {
+class InputDevice final : public IDeckLinkInputCallback, public ICapture {
 public:
     InputDevice(int slot, IDeckLink* dl, std::string label, bool tenBit = true);
     ~InputDevice();
-    bool Start(std::string& err);
-    void Stop();
+    bool Start(std::string& err) override;
+    void Stop() override;
 
-    struct Status {
-        bool signal = false;
-        std::string modeName = "-";
-        BMDDisplayMode mode = bmdModeUnknown;
-        double fps = 0;
-        bool interlaced = false;
-        std::string timecode = "--:--:--:--";
-        uint64_t frames = 0;      // fotogramas con señal
-        uint64_t callbacks = 0;   // fotogramas recibidos en total (con o sin señal)
-        std::string note;         // aviso sobre la señal (p. ej. RGB 4:4:4)
-        std::string sampling;     // "YUV 4:2:2" o "RGB 4:4:4", si la tarjeta lo ha detectado
-        int signalBits = 0;       // profundidad que declara la señal (8/10/12), 0 = no informada
-        int contentBits = 0;      // profundidad real del contenido medida en la imagen (8 o 10), 0 = sin medir
-        bool looksFull = false; // valores fuera de 64-940: probablemente llega en Full (ver Levels.h)
-        bool looksLegal = false;// nada fuera de 64-940 y recorte justo en 940 o 64: probablemente Vídeo
-    };
-    Status GetStatus();
+    using Status = CaptureStatus;
+    Status GetStatus() override;
 
     // Llama a f(datos, ancho, alto, rowBytes, entrelazado, formato) si hay un fotograma
     // más nuevo que 'lastSeq'. formato: 0 = UYVY 8 bits, 1 = v210 (YUV 10 bits), 2 = r210 (RGB 10 bits).
     // Devuelve el número de secuencia actual.
-    uint64_t WithLatestFrame(uint64_t lastSeq,
-                             const std::function<void(const uint8_t*, int, int, int, bool, int)>& f);
-    bool TenBit() const { return ten_; }
+    uint64_t WithLatestFrame(uint64_t lastSeq, const FrameFn& f) override;
+    bool TenBit() const override { return ten_; }
+    void Retain() override { AddRef(); }
+    void Drop() override { Release(); }
 
     int Slot() const { return slot_; }
     const std::string& Label() const { return label_; }
@@ -106,19 +78,20 @@ private:
 };
 
 // ------------------------------------------------------------------ salida
-class OutputDevice final : public IDeckLinkVideoOutputCallback {
+class OutputDevice final : public IDeckLinkVideoOutputCallback, public IPlayout {
 public:
-    using RenderFn = std::function<void(uint8_t* dst, int rowBytes)>;
     OutputDevice(IDeckLink* dl);
     ~OutputDevice();
-    bool Start(BMDDisplayMode mode, int preroll, bool tenBit, RenderFn render, std::string& err);
-    void Stop();
-    int Width() const { return w_; }
-    int Height() const { return h_; }
-    std::string ModeName() const { return modeName_; }
-    uint64_t Late() const { return late_; }
-    uint64_t Dropped() const { return dropped_; }
-    double LastRenderMs() const { return lastRenderMs_; }
+    bool Start(const std::string& modeKey, int preroll, bool tenBit, RenderFn render, std::string& err) override;
+    void Stop() override;
+    int Width() const override { return w_; }
+    int Height() const override { return h_; }
+    std::string ModeName() const override { return modeName_; }
+    uint64_t Late() const override { return late_; }
+    uint64_t Dropped() const override { return dropped_; }
+    double LastRenderMs() const override { return lastRenderMs_; }
+    void Retain() override { AddRef(); }
+    void Drop() override { Release(); }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, LPVOID* ppv) override;
     ULONG STDMETHODCALLTYPE AddRef() override;

@@ -93,6 +93,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
         std::string e;
         if (section == "output") {
             if (key == "device") c.output.device = atoi(val.c_str());
+            else if (key == "connector") c.output.conn = val;
             else if (key == "mode") c.output.mode = Lower(val);
             else if (key == "preroll") c.output.preroll = std::max(1, atoi(val.c_str()));
             else if (key == "sharpen") c.output.sharpen = std::clamp((float)atof(val.c_str()), 0.0f, 2.0f);
@@ -108,6 +109,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
         } else if (section == "input") {
             InputConfig& in = c.inputs[sectionId];
             if (key == "device") in.device = atoi(val.c_str());
+            else if (key == "connector") in.conn = val;
             else if (key == "name") in.name = val;
             else if (key == "levels") in.fullLevels = Lower(val) == "full";
             else if (key == "crop") {
@@ -223,11 +225,12 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     for (int d : c.released) fprintf(f, " %d", d);
     fprintf(f, "\n\n");
     const char* scaler = c.output.scaler == 1 ? "pixel" : c.output.scaler == 2 ? "lanczos4" : "lanczos";
-    fprintf(f, "[output]\ndevice = %d\nmode = %s\npreroll = %d\nsharpen = %.2f\nscaler = %s\nantiring = %.2f\nbits = %d\n\n",
-            c.output.device, c.output.mode.c_str(), c.output.preroll, c.output.sharpen, scaler, c.output.antiRing,
+    fprintf(f, "[output]\ndevice = %d\nconnector = %s\nmode = %s\npreroll = %d\nsharpen = %.2f\nscaler = %s\nantiring = %.2f\nbits = %d\n\n",
+            c.output.device, c.output.conn.c_str(), c.output.mode.c_str(), c.output.preroll, c.output.sharpen, scaler, c.output.antiRing,
             c.output.tenBit ? 10 : 8);
     for (auto& [id, in] : c.inputs) {
         fprintf(f, "[input %d]\ndevice = %d\n", id, in.device);
+        if (!in.conn.empty()) fprintf(f, "connector = %s\n", in.conn.c_str());
         if (!in.name.empty()) fprintf(f, "name = %s\n", in.name.c_str());
         fprintf(f, "crop = %.5f %.5f %.5f %.5f\nlevels = %s\n\n", in.crop[0], in.crop[1], in.crop[2], in.crop[3],
                 in.fullLevels ? "full" : "video");
