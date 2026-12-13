@@ -446,7 +446,7 @@ static void ApplyStyle(float dpi) {
     c[ImGuiCol_Button] = frame;
     c[ImGuiCol_ButtonHovered] = frameH;
     c[ImGuiCol_ButtonActive] = ImVec4(.22f, .23f, .26f, 1);
-    c[ImGuiCol_Header] = ImVec4(kAccent.x, kAccent.y, kAccent.z, .22f);
+    c[ImGuiCol_Header] = ImVec4(kAccent.x, kAccent.y, kAccent.z, .16f);
     c[ImGuiCol_HeaderHovered] = ImVec4(1, 1, 1, .06f);
     c[ImGuiCol_HeaderActive] = ImVec4(kAccent.x, kAccent.y, kAccent.z, .32f);
     c[ImGuiCol_CheckMark] = kAccent;

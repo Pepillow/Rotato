@@ -14,35 +14,17 @@ Ejecuta `rotato.exe --demo` (desde una ventana de comandos, o creando un acceso 
 
 ## Uso
 
-La ventana tiene tres zonas.
-
-**Izquierda: entradas y salida** (como en Livegrade).
-- **Entradas:** con "Añadir entrada" creas una entrada por cámara o señal. Cada entrada tiene un nombre (Cam A…), un selector de conector y un recuadro de preview.
-  - El selector solo deja elegir los conectores disponibles. Los que usa otro programa o ya son otra entrada aparecen desactivados, con el motivo.
-  - Al elegir un conector, el recuadro muestra su imagen, el formato y el timecode, para que sepas qué señal estás metiendo.
-- **Las entradas son globales:** la Entrada 1 es la misma en todos los layouts.
-- **Salida:** eliges el conector de salida (solo los libres) y el formato. El recuadro muestra lo que sale.
-- **Sin señal:** si una entrada pierde la señal, se ve en negro con el aviso, nunca congelada. Si la captura se queda colgada (por ejemplo, cuando otro programa acaba de soltar el conector), Rotato la vuelve a abrir solo.
-
-**Centro: la salida en directo, que es también el editor.**
-- Haz clic en una capa para seleccionarla, arrástrala para moverla o tira de sus bordes y esquinas para cambiar su tamaño.
-- Las capas no pueden salir del lienzo.
-- "Imantar a rejilla" ajusta a mitades, tercios, cuartos y sextos.
-- Las teclas **1-9** cambian de layout en vivo.
-
-**Derecha: layouts, capas y salida.**
-- **Layouts:** "Nuevo..." parte de una plantilla (side by side, quad, 2 o 3 apiladas en vertical, pantalla completa) o de un layout vacío. "Restablecer" devuelve posición, tamaño y rotación a los de la plantilla, sin tocar entradas, recortes ni salida.
-- **Capa seleccionada:**
-  - **Entrada:** qué entrada muestra.
-  - **Rotación:** 0, 90, 180 o 270°.
-  - **Encaje:** entera, llenar o estirar.
-  - **Recortar una zona de la entrada:** aparece la imagen de esa entrada con un recuadro que puedes mover y redimensionar. Así se separan las cámaras de un multiview de Livegrade o se quitan los menús de cámara.
-- **Salida:**
-  - **Conector:** solo ofrece los conectores con salida que no están en uso.
-  - **Formato:** automático (sigue a la primera entrada con señal) o fijo.
-  - **Escalado:** Lanczos-3 o píxel exacto.
-  - **Pre-enfoque.**
-  - **Preroll:** latencia de la salida.
+- **Barra superior:** los layouts son pestañas (teclas 1-9). Con **+** creas uno nuevo desde una plantilla, desde una rejilla de columnas × filas (horizontal, o vertical para un monitor girado) o vacío. Los botones **Entradas** y **Capas** muestran u ocultan los paneles laterales.
+- **Panel izquierdo, Entradas:** con "+ Añadir entrada" creas una por cámara o señal y eliges su conector. Mientras eliges, ves un preview de la señal; al pulsar **Listo** queda en una línea con el conector y el formato. Las entradas son globales: la Entrada 1 es la misma en todos los layouts.
+- **Panel izquierdo, Salida:** conector de salida (solo los libres) y formato.
+- **Centro:** la salida en directo y el editor. Haz clic en una capa para seleccionarla, arrástrala o tira de sus bordes. **Supr** o **Retroceso** la borra.
+- **Panel derecho, Layout:** nombre, duplicar, restablecer y borrar.
+- **Panel derecho, Capas:** cada capa tiene número y color propios ("Capa 2 · Cam B"). La primera de la lista es la que queda delante; ↑ y ↓ cambian el orden.
+- **Panel derecho, Capa seleccionada:**
+  - Entrada, rotación, encaje y posición.
+  - **Dividir:** si la entrada trae varias cámaras juntas (multiview de Livegrade: 2 lado a lado, con o sin bandas negras, 2 arriba y abajo, o quad), crea una capa por cámara con su recorte. Las cámaras que no quieras se borran sin más: solo se dibuja lo que recorta cada capa.
+  - **Recortar:** recuadro sobre la imagen de la entrada.
+- **Calidad de la salida:** escalado, anti-ringing, pre-enfoque y preroll.
 
 Todo se guarda solo en `rotato.ini`, junto al programa.
 
