@@ -473,7 +473,7 @@ static ImU32 LayerColor(const LayerConfig& l) { return kLayerCol[(l.id + 7) % 8]
 static ImU32 Alpha(ImU32 c, int a) { return (c & 0x00FFFFFF) | ((ImU32)a << 24); }
 
 // Tamaño general de la interfaz (texto y controles, proporcional). 1,0 = 16 px a 100 %.
-static const float kUiScale = 1.125f;
+static const float kUiScale = 1.425f;
 
 static void ApplyStyle(float dpi) {
     ImGuiStyle& s = ImGui::GetStyle();
@@ -1770,7 +1770,6 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         Tip("Activado: el recuadro conserva la forma de la imagen y funciona como un zoom sin deformar. "
             "Arrastra el recuadro o sus bordes sobre la imagen; clic fuera de él para dibujar uno nuevo.");
         ImGui::SameLine();
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight()));
         if (IconButton("cropReset", ICON_RESET, "Completa", "Restablecer el recorte: vuelve a toda la imagen de la entrada")) {
             if (l.cropMode == 2 && srcW > 0) { l.crop[0] = l.crop[1] = 0; l.crop[2] = (float)srcW; l.crop[3] = (float)srcH; }
             else { l.cropMode = 1; l.crop[0] = l.crop[1] = 0; l.crop[2] = l.crop[3] = 1; }
