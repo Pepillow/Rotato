@@ -50,7 +50,9 @@ public:
         double fps = 0;
         bool interlaced = false;
         std::string timecode = "--:--:--:--";
-        uint64_t frames = 0;
+        uint64_t frames = 0;      // fotogramas con señal
+        uint64_t callbacks = 0;   // fotogramas recibidos en total (con o sin señal)
+        std::string note;         // aviso sobre la señal (p. ej. RGB 4:4:4)
     };
     Status GetStatus();
 

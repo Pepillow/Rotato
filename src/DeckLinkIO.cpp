@@ -248,8 +248,15 @@ void InputDevice::SetMode(IDeckLinkDisplayMode* mode) {
 
 HRESULT InputDevice::VideoInputFormatChanged(BMDVideoInputFormatChangedEvents events,
                                              IDeckLinkDisplayMode* mode,
-                                             BMDDetectedVideoInputFormatFlags) {
+                                             BMDDetectedVideoInputFormatFlags flags) {
     if (!mode || !in_) return S_OK;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        status_.note = (flags & bmdDetectedVideoInputRGB444)
+                           ? "La señal llega en RGB 4:4:4. Rotato espera YUV 4:2:2: cámbialo en el equipo de origen "
+                             "(en DaVinci, desactiva \"Use 4:4:4 SDI\")."
+                           : "";
+    }
     if (events & (bmdVideoInputDisplayModeChanged | bmdVideoInputFieldDominanceChanged |
                   bmdVideoInputColorspaceChanged)) {
         in_->PauseStreams();
@@ -264,6 +271,10 @@ HRESULT InputDevice::VideoInputFormatChanged(BMDVideoInputFormatChangedEvents ev
 
 HRESULT InputDevice::VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame, IDeckLinkAudioInputPacket*) {
     if (!frame) return S_OK;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        status_.callbacks++;
+    }
     if (frame->GetFlags() & bmdFrameHasNoInputSource) {
         std::lock_guard<std::mutex> lk(mtx_);
         status_.signal = false;

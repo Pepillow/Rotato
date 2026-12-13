@@ -16,13 +16,13 @@ Ejecuta `rotato.exe --demo` (desde una ventana de comandos, o creando un acceso 
 
 La ventana tiene tres zonas.
 
-**Izquierda: conectores.** Aparecen todos los conectores DeckLink:
-- **Con imagen:** los libres muestran su imagen en directo, con formato y timecode, o "Sin señal".
-- **Ocupados:** los que usa otro programa (por ejemplo Livegrade o DaVinci) salen en gris y Rotato no los toca.
-- **Asignar:** con "Asignar a una entrada…" eliges a qué entrada de Rotato va cada conector (Entrada 1, 2, 3…) y le pones un nombre (Cam A…).
-- **Liberar:** deja de capturar un conector para que lo pueda usar otro programa. Con "Vista previa automática" desactivada, solo se capturan los conectores asignados.
-
-**Las entradas son globales:** la Entrada 1 es la misma en todos los layouts. Si cambias el conector de la Entrada 1, cambia en todos.
+**Izquierda: entradas y salida** (como en Livegrade).
+- **Entradas:** con "Añadir entrada" creas una entrada por cámara o señal. Cada entrada tiene un nombre (Cam A…), un selector de conector y un recuadro de preview.
+  - El selector solo deja elegir los conectores disponibles. Los que usa otro programa o ya son otra entrada aparecen desactivados, con el motivo.
+  - Al elegir un conector, el recuadro muestra su imagen, el formato y el timecode, para que sepas qué señal estás metiendo.
+- **Las entradas son globales:** la Entrada 1 es la misma en todos los layouts.
+- **Salida:** eliges el conector de salida (solo los libres) y el formato. El recuadro muestra lo que sale.
+- **Sin señal:** si una entrada pierde la señal, se ve en negro con el aviso, nunca congelada. Si la captura se queda colgada (por ejemplo, cuando otro programa acaba de soltar el conector), Rotato la vuelve a abrir solo.
 
 **Centro: la salida en directo, que es también el editor.**
 - Haz clic en una capa para seleccionarla, arrástrala para moverla o tira de sus bordes y esquinas para cambiar su tamaño.

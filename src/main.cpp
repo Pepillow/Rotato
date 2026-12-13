@@ -87,6 +87,9 @@ struct Connector {
     double capRetry = 0;        // no reintentar abrir antes de este instante
     int demoPattern = -1;       // demo: carta de prueba (-1 = sin señal)
     bool demoBusy = false;      // demo: simula un conector usado por otro programa
+    // Vigilancia de la captura (reabrir si se queda colgada)
+    uint64_t lastCallbacks = 0;
+    double lastCbTime = 0, noSignalSince = 0, lastReopen = 0;
 };
 
 struct App {
@@ -200,8 +203,9 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
             auto it = slots.find(l.input);
             if (it == slots.end() || it->second.device < 0) continue;
             int c = it->second.device;
+            // Sin señal no se dibuja nada: nunca una imagen congelada que parezca buena.
             bool live = c < (int)g.conns.size() && g.conns[c].demoPattern >= 0;
-            for (auto& p : caps) live |= p.first == c;
+            for (auto& p : caps) live |= p.first == c && p.second->GetStatus().signal;
             int sw, sh;
             g.comp.InputSize(c, sw, sh);
             LayerPlacement pl;
@@ -245,10 +249,6 @@ static int SlotOfConnector(int c) {
     return -1;
 }
 
-static bool IsReleased(int c) {
-    return std::find(g.ui.released.begin(), g.ui.released.end(), c) != g.ui.released.end();
-}
-
 static bool Capturing(int c) { return g.conns[c].cap != nullptr || g.conns[c].demoPattern >= 0; }
 
 // Ocupado por OTRO programa (si lo estamos usando nosotros, no cuenta).
@@ -290,25 +290,38 @@ static void CloseCapture(int c) {
     k.cap = nullptr;
 }
 
-// Abre o cierra capturas según lo que se quiere ver. Sin bloqueos tomados.
+// Abre o cierra capturas: solo se capturan los conectores elegidos en una entrada.
+// Además vigila las capturas abiertas y las reabre si se quedan colgadas (p. ej.
+// cuando otro programa acaba de soltar el conector). Sin bloqueos tomados.
 static void ManageCaptures() {
     double t = Now();
     for (int c = 0; c < (int)g.conns.size(); ++c) {
         Connector& k = g.conns[c];
         if (!k.dl) continue;
         bool isOut = g.ui.output.device == c;
-        bool want = k.info.hasInput && k.info.active && !(isOut && HalfDuplex(c)) && !BusyByOther(c) &&
-                    !IsReleased(c) && (g.ui.autoPreview || SlotOfConnector(c) >= 0);
-        if (want && !k.cap && t >= k.capRetry) OpenCapture(c);
+        bool want = SlotOfConnector(c) >= 0 && k.info.hasInput && k.info.active && !(isOut && HalfDuplex(c)) &&
+                    !BusyByOther(c);
+        if (want && !k.cap && t >= k.capRetry) {
+            OpenCapture(c);
+            k.lastCbTime = k.noSignalSince = t;
+            k.lastCallbacks = 0;
+        }
         if (!want && k.cap) CloseCapture(c);
-    }
-}
+        if (!k.cap) continue;
 
-static void AssignConnector(int c, int slot) {
-    for (auto& [s, ic] : g.ui.inputs)
-        if (ic.device == c) ic.device = -1;
-    if (slot >= 0) g.ui.inputs[slot].device = c;
-    MarkDirty();
+        auto st = k.cap->GetStatus();
+        if (st.callbacks != k.lastCallbacks) { k.lastCallbacks = st.callbacks; k.lastCbTime = t; }
+        if (st.signal) k.noSignalSince = t;
+        bool stalled = t - k.lastCbTime > 2.0;                                  // no llegan fotogramas
+        bool stuck = t - k.noSignalSince > 3.0 && k.info.signalKnown && k.info.signalLocked;  // la tarjeta ve señal y la captura no
+        if ((stalled || stuck) && t - k.lastReopen > 5.0) {
+            k.lastReopen = t;
+            CloseCapture(c);
+            OpenCapture(c);
+            k.lastCbTime = k.noSignalSince = t;
+            k.lastCallbacks = 0;
+        }
+    }
 }
 
 static void StopOutput() {
@@ -487,121 +500,181 @@ static void PreviewBox(ID3D11ShaderResourceView* srv, int w, int h, const char* 
     ImGui::Dummy(ImVec2(tw, 0));
 }
 
-// ============================================================ panel de conectores
-static void ConnectorsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
-    ImGui::SeparatorText("Conectores");
+// ============================================================ panel izquierdo: entradas y salida
+// Conectores que se pueden elegir para la entrada 'slot'.
+static bool ConnectorAvailable(int c, int slot, std::string* why) {
+    const DeviceInfo& d = g.conns[c].info;
+    int owner = SlotOfConnector(c);
+    if (!d.hasInput || !d.active) { if (why) *why = "sin entrada"; return false; }
+    if (BusyByOther(c)) { if (why) *why = "en uso por otro programa"; return false; }
+    if (owner >= 0 && owner != slot) { if (why) *why = "ya es la " + SlotName(owner); return false; }
+    if (g.ui.output.device == c && HalfDuplex(c)) { if (why) *why = "es la salida"; return false; }
+    return true;
+}
+
+static void InputsPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
+    ImGui::SeparatorText("Entradas");
     if (!g.driverVer.empty()) {
         int a = 0, b = 0;
         sscanf(g.driverVer.c_str(), "%d.%d", &a, &b);
-        Hint(("Desktop Video " + g.driverVer).c_str());
-        if (a < 14 || (a == 14 && b < 3)) Wrapped(kRed, "Rotato necesita Desktop Video 14.3 o posterior.");
+        if (a < 14 || (a == 14 && b < 3)) Wrapped(kRed, "Rotato necesita Desktop Video 14.3 o posterior (tienes %s).", g.driverVer.c_str());
     }
-    if (g.conns.empty()) {
+    if (g.conns.empty())
         Wrapped(kAmber, "No se ha encontrado ninguna tarjeta DeckLink. Comprueba que los drivers Desktop Video están instalados.");
-        return;
-    }
-    std::string lastModel;
-    for (int c = 0; c < (int)g.conns.size(); ++c) {
-        Connector& k = g.conns[c];
-        const DeviceInfo& d = k.info;
-        ImGui::PushID(c);
-        if (d.model != lastModel) {
-            Hint((d.model + (d.profile.empty() ? "" : "  ·  " + d.profile)).c_str());
-            lastModel = d.model;
-        }
-        int slot = SlotOfConnector(c);
-        bool isOut = g.ui.output.device == c;
-        bool busy = BusyByOther(c);
-        bool released = IsReleased(c);
 
-        ImGui::TextUnformatted(d.name.c_str());
-        if (slot >= 0) {
-            ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kLayerCol[slot % 8]));
-            ImGui::TextUnformatted(("→ Entrada " + std::to_string(slot + 1)).c_str());
-            ImGui::PopStyleColor();
-        }
-
-        ImU32 border = slot >= 0 ? kLayerCol[slot % 8] : IM_COL32(70, 70, 75, 255);
-        if (!d.active) {
-            Hint("Inactivo con el perfil actual de la tarjeta.");
-        } else if (busy) {
-            PreviewBox(nullptr, 0, 0, "En uso por otro programa", IM_COL32(120, 90, 40, 255));
-            Wrapped(kAmber, "Lo está usando otro programa (%s). Rotato no lo toca.", d.busyCapture ? "captura" : "salida");
-        } else if (isOut && (HalfDuplex(c) || !d.hasInput)) {
-            PreviewBox(nullptr, 0, 0, "Salida de Rotato", IM_COL32(110, 200, 255, 255));
-            if (g.out || g.demoOut) Wrapped(kBlue, "Saliendo en %s", g.outModeName.c_str());
-            else if (!g.outErr.empty()) Wrapped(kRed, "%s", g.outErr.c_str());
-        } else if (!d.hasInput) {
-            Hint("Solo salida.");
-        } else if (released) {
-            PreviewBox(nullptr, 0, 0, "Liberado para otros programas", border);
-            if (ImGui::SmallButton("Volver a usar")) {
-                g.ui.released.erase(std::remove(g.ui.released.begin(), g.ui.released.end(), c), g.ui.released.end());
+    int removeSlot = -1;
+    for (auto& [s, ic] : g.ui.inputs) {
+        ImGui::PushID(s);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kLayerCol[s % 8]));
+        bool open = ImGui::CollapsingHeader((SlotName(s) + "###hdr").c_str(), ImGuiTreeNodeFlags_DefaultOpen);
+        ImGui::PopStyleColor();
+        if (open) {
+            ImGui::Indent(4 * g.dpi);
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%s", ic.name.c_str());
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::InputTextWithHint("##nombre", "Nombre, p. ej. Cam A", buf, sizeof(buf))) {
+                ic.name = buf;
+                SanitizeName(ic.name);
                 MarkDirty();
             }
-        } else if (Capturing(c)) {
-            int w = 0, h = 0;
-            ID3D11ShaderResourceView* srv = GrabSRV(c, w, h, refs);
-            bool signal = k.demoPattern >= 0;
-            InputDevice::Status st;
-            if (k.cap) { st = k.cap->GetStatus(); signal = st.signal; }
-            PreviewBox(signal ? srv : nullptr, w, h, "Sin señal", border);
-            if (k.cap && signal)
-                Wrapped(kGreen, "%s   TC %s%s", st.modeName.c_str(), st.timecode.c_str(), st.interlaced ? "  (entrelazado)" : "");
-            else if (!k.cap && signal)
-                Wrapped(kGreen, "1080p25 (carta de prueba)");
-            if (k.cap && signal && slot >= 0 && g.out && g.outFps > 0 && std::fabs(st.fps - g.outFps) > 0.01)
-                Wrapped(kAmber, "Cadencia distinta a la salida: se repiten o descartan fotogramas.");
-        } else if (!k.capErr.empty()) {
-            PreviewBox(nullptr, 0, 0, "No se pudo abrir", border);
-            Wrapped(kRed, "%s", k.capErr.c_str());
-        } else {
-            PreviewBox(nullptr, 0, 0, d.signalLocked ? "Con señal (sin vista previa)" : "Sin vista previa", border);
-        }
-
-        // Asignación a una entrada global
-        bool assignable = d.active && d.hasInput && !busy && !(isOut && HalfDuplex(c)) && !released;
-        if (assignable) {
+            int c = (ic.device >= 0 && ic.device < (int)g.conns.size()) ? ic.device : -1;
             ImGui::SetNextItemWidth(-1);
-            std::string cur = slot >= 0 ? SlotName(slot) : "Asignar a una entrada...";
-            if (ImGui::BeginCombo("##asignar", cur.c_str())) {
-                if (ImGui::Selectable("Ninguna", slot < 0)) AssignConnector(c, -1);
-                for (int s = 0; s < kMaxInputs; ++s) {
-                    std::string lab = SlotName(s);
-                    if (SlotHasConnector(s) && s != slot) lab += "   (ahora " + SlotSource(s) + ")";
-                    if (ImGui::Selectable(lab.c_str(), slot == s)) AssignConnector(c, s);
+            if (ImGui::BeginCombo("##conector", c >= 0 ? g.conns[c].info.name.c_str() : "Elegir conector...")) {
+                if (ImGui::Selectable("Ninguno", c < 0)) { ic.device = -1; MarkDirty(); }
+                for (int k = 0; k < (int)g.conns.size(); ++k) {
+                    if (!g.conns[k].info.hasInput) continue;
+                    std::string why;
+                    bool ok = ConnectorAvailable(k, s, &why);
+                    std::string lab = g.conns[k].info.name + (ok ? "" : "   (" + why + ")");
+                    ImGui::BeginDisabled(!ok);
+                    if (ImGui::Selectable(lab.c_str(), k == c)) { ic.device = k; MarkDirty(); }
+                    ImGui::EndDisabled();
                 }
                 ImGui::EndCombo();
             }
-            if (slot >= 0) {
-                InputConfig& ic = g.ui.inputs[slot];
-                char buf[64];
-                snprintf(buf, sizeof(buf), "%s", ic.name.c_str());
-                ImGui::SetNextItemWidth(-1);
-                if (ImGui::InputTextWithHint("##nombre", "Nombre, p. ej. Cam A", buf, sizeof(buf))) {
-                    ic.name = buf;
-                    SanitizeName(ic.name);
-                    MarkDirty();
+            // Preview de la entrada
+            ImU32 border = kLayerCol[s % 8];
+            if (c < 0) {
+                PreviewBox(nullptr, 0, 0, "Sin conector", IM_COL32(70, 70, 75, 255));
+            } else if (BusyByOther(c)) {
+                PreviewBox(nullptr, 0, 0, "En uso por otro programa", IM_COL32(150, 110, 40, 255));
+                Wrapped(kAmber, "Otro programa está usando %s. Ciérralo o elige otro conector.", g.conns[c].info.name.c_str());
+            } else if (Capturing(c)) {
+                Connector& k = g.conns[c];
+                int w = 0, h = 0;
+                ID3D11ShaderResourceView* srv = GrabSRV(c, w, h, refs);
+                bool signal = k.demoPattern >= 0;
+                InputDevice::Status st;
+                if (k.cap) { st = k.cap->GetStatus(); signal = st.signal; }
+                PreviewBox(signal ? srv : nullptr, w, h, "Sin señal", border);
+                if (k.cap) {
+                    if (signal)
+                        Wrapped(kGreen, "%s   TC %s%s", st.modeName.c_str(), st.timecode.c_str(), st.interlaced ? "  (entrelazado)" : "");
+                    if (!st.note.empty()) Wrapped(kAmber, "%s", st.note.c_str());
+                    if (signal && g.out && g.outFps > 0 && std::fabs(st.fps - g.outFps) > 0.01)
+                        Wrapped(kAmber, "Cadencia distinta a la salida: se repiten o descartan fotogramas.");
+                    char diag[96];
+                    snprintf(diag, sizeof(diag), "Fotogramas recibidos: %llu  ·  con señal: %llu",
+                             (unsigned long long)st.callbacks, (unsigned long long)st.frames);
+                    Hint(diag);
+                } else {
+                    Wrapped(kGreen, "1080p25 (carta de prueba)");
                 }
+            } else if (!g.conns[c].capErr.empty()) {
+                PreviewBox(nullptr, 0, 0, "No se pudo abrir", border);
+                Wrapped(kRed, "%s", g.conns[c].capErr.c_str());
+            } else {
+                PreviewBox(nullptr, 0, 0, "Abriendo...", border);
             }
-            if (k.dl && !isOut) {
-                if (ImGui::SmallButton("Liberar")) {
-                    if (slot >= 0) AssignConnector(c, -1);
-                    g.ui.released.push_back(c);
-                    MarkDirty();
-                }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Deja de capturar este conector para que lo pueda usar otro programa.");
-            }
+            if (ImGui::SmallButton("Quitar entrada")) removeSlot = s;
+            ImGui::Unindent(4 * g.dpi);
+            ImGui::Spacing();
         }
-        ImGui::Spacing();
-        ImGui::Separator();
         ImGui::PopID();
     }
-    if (ImGui::Checkbox("Vista previa automática", &g.ui.autoPreview)) MarkDirty();
-    Hint(g.ui.autoPreview
-             ? "Rotato captura los conectores libres para enseñar su imagen. Los que usa otro programa no se tocan."
-             : "Solo se capturan los conectores asignados a una entrada.");
+    if (removeSlot >= 0) {
+        g.ui.inputs.erase(removeSlot);
+        MarkDirty();
+    }
+    if ((int)g.ui.inputs.size() < kMaxInputs) {
+        if (ImGui::Button("+  Añadir entrada", ImVec2(-1, 0))) {
+            int s = 0;
+            while (g.ui.inputs.count(s)) ++s;
+            g.ui.inputs[s] = InputConfig();
+            MarkDirty();
+        }
+    }
+    if (g.ui.inputs.empty()) Hint("Añade una entrada por cada cámara o señal que quieras usar y elige su conector.");
+}
+
+static void OutputSection(std::vector<ID3D11ShaderResourceView*>& refs) {
+    ImGui::Spacing();
+    ImGui::SeparatorText("Salida");
+    int c = (g.ui.output.device >= 0 && g.ui.output.device < (int)g.conns.size()) ? g.ui.output.device : -1;
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::BeginCombo("##salida", c >= 0 ? g.conns[c].info.name.c_str() : "Elegir conector de salida...")) {
+        if (ImGui::Selectable("Ninguno", c < 0)) {
+            g.ui.output.device = -1;
+            MarkDirty();
+            g.pending.push_back([] { StopOutput(); });
+        }
+        for (int k = 0; k < (int)g.conns.size(); ++k) {
+            const DeviceInfo& d = g.conns[k].info;
+            if (!d.hasOutput || !d.active) continue;
+            std::string why;
+            int slot = SlotOfConnector(k);
+            if (BusyByOther(k)) why = "en uso por otro programa";
+            else if (slot >= 0 && HalfDuplex(k)) why = "es la " + SlotName(slot);
+            std::string lab = d.name + (why.empty() ? "" : "   (" + why + ")");
+            ImGui::BeginDisabled(!why.empty());
+            if (ImGui::Selectable(lab.c_str(), k == c)) {
+                g.ui.output.device = k;
+                MarkDirty();
+                g.pending.push_back([] { StartOutput(); });
+            }
+            ImGui::EndDisabled();
+        }
+        ImGui::EndCombo();
+    }
+    ID3D11ShaderResourceView* srv = nullptr;
+    int ow = 0, oh = 0;
+    {
+        std::lock_guard<std::mutex> lk(g.gpu);
+        srv = g.comp.OutputSRV();
+        if (srv) { srv->AddRef(); refs.push_back(srv); }
+        ow = g.comp.OutputWidth();
+        oh = g.comp.OutputHeight();
+    }
+    bool live = g.out || g.demoOut;
+    PreviewBox(live ? srv : nullptr, ow, oh, c < 0 ? "Sin salida" : (g.outErr.empty() ? "Arrancando..." : "Error"),
+               live ? IM_COL32(110, 200, 255, 255) : IM_COL32(70, 70, 75, 255));
+    if (live) Wrapped(kBlue, "Saliendo por %s en %s", g.conns[c].info.name.c_str(), g.outModeName.c_str());
+    else if (c >= 0 && !g.outErr.empty()) Wrapped(kRed, "%s", g.outErr.c_str());
+    else if (c < 0) Hint("Solo se ofrecen los conectores con salida que no están en uso.");
+
+    const char* cur = g.ui.output.mode == "auto" ? "Automático" : g.ui.output.mode.c_str();
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::BeginCombo("##formato", (std::string("Formato: ") + cur).c_str())) {
+        if (ImGui::Selectable("Automático (como la primera entrada con señal)", g.ui.output.mode == "auto")) {
+            g.ui.output.mode = "auto";
+            MarkDirty();
+            g.pending.push_back([] { StartOutput(); });
+        }
+        for (auto& m : kModes)
+            if (ImGui::Selectable(m.name, g.ui.output.mode == m.name)) {
+                g.ui.output.mode = m.name;
+                MarkDirty();
+                g.pending.push_back([] { StartOutput(); });
+            }
+        ImGui::EndCombo();
+    }
+    if (!g.driverVer.empty()) Hint(("Desktop Video " + g.driverVer).c_str());
+}
+
+static void LeftPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
+    InputsPanel(refs);
+    OutputSection(refs);
 }
 
 // ============================================================ editor (centro)
@@ -982,15 +1055,17 @@ static void SidePanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) {
         LayerConfig& l = L->layers[g.selLayer];
         ImGui::SeparatorText(("Capa " + std::to_string(g.selLayer + 1)).c_str());
-        if (ImGui::BeginCombo("Entrada", SlotName(l.input).c_str())) {
-            for (int s = 0; s < kMaxInputs; ++s)
+        std::string curIn = g.ui.inputs.count(l.input) ? SlotName(l.input) : SlotName(l.input) + " (no existe)";
+        if (ImGui::BeginCombo("Entrada", curIn.c_str())) {
+            for (auto& [s, ic] : g.ui.inputs)
                 if (ImGui::Selectable((SlotName(s) + "   (" + SlotSource(s) + ")").c_str(), s == l.input)) {
                     l.input = s;
                     MarkDirty();
                 }
+            if (g.ui.inputs.empty()) ImGui::TextDisabled("Añade entradas en el panel izquierdo.");
             ImGui::EndCombo();
         }
-        Hint("Las entradas son las mismas en todos los layouts. El conector de cada una se elige en el panel de la izquierda.");
+        Hint("Las entradas son las mismas en todos los layouts. Se crean y se conectan en el panel izquierdo.");
         ImGui::TextUnformatted("Rotación");
         for (int r : {0, 90, 180, 270}) {
             ImGui::SameLine();
@@ -1017,53 +1092,8 @@ static void SidePanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         if (l.cropMode != 0) CropEditor(l, refs);
     }
 
-    // ---- salida
-    ImGui::SeparatorText("Salida");
-    std::string curOut = "Ninguno";
-    if (g.ui.output.device >= 0 && g.ui.output.device < (int)g.conns.size()) curOut = g.conns[g.ui.output.device].info.name;
-    if (ImGui::BeginCombo("Conector", curOut.c_str())) {
-        if (ImGui::Selectable("Ninguno", g.ui.output.device < 0)) {
-            g.ui.output.device = -1;
-            MarkDirty();
-            g.pending.push_back([] { StopOutput(); });
-        }
-        for (int c = 0; c < (int)g.conns.size(); ++c) {
-            const DeviceInfo& d = g.conns[c].info;
-            if (!d.hasOutput || !d.active) continue;
-            bool busy = BusyByOther(c);
-            int slot = SlotOfConnector(c);
-            bool blocked = busy || (slot >= 0 && HalfDuplex(c));
-            std::string lab = d.name;
-            if (busy) lab += "   (en uso por otro programa)";
-            else if (slot >= 0 && HalfDuplex(c)) lab += "   (es la " + SlotName(slot) + ")";
-            ImGui::BeginDisabled(blocked);
-            if (ImGui::Selectable(lab.c_str(), g.ui.output.device == c)) {
-                g.ui.output.device = c;
-                MarkDirty();
-                g.pending.push_back([] { StartOutput(); });
-            }
-            ImGui::EndDisabled();
-        }
-        ImGui::EndCombo();
-    }
-    if (g.ui.output.device < 0) Hint("Solo aparecen los conectores con salida que no están en uso.");
-    if (g.ui.output.device >= 0 && !g.outErr.empty()) Wrapped(kRed, "%s", g.outErr.c_str());
-    const char* autoName = "Automático";
-    const char* cur = g.ui.output.mode == "auto" ? autoName : g.ui.output.mode.c_str();
-    if (ImGui::BeginCombo("Formato", cur)) {
-        if (ImGui::Selectable("Automático (como la primera entrada con señal)", g.ui.output.mode == "auto")) {
-            g.ui.output.mode = "auto";
-            MarkDirty();
-            g.pending.push_back([] { StartOutput(); });
-        }
-        for (auto& m : kModes)
-            if (ImGui::Selectable(m.name, g.ui.output.mode == m.name)) {
-                g.ui.output.mode = m.name;
-                MarkDirty();
-                g.pending.push_back([] { StartOutput(); });
-            }
-        ImGui::EndCombo();
-    }
+    // ---- calidad de salida
+    ImGui::SeparatorText("Calidad de la salida");
     int scaler = g.ui.output.scaler;
     const char* scalers[] = {"Lanczos-3 (calidad)", "Píxel exacto (×2 sin interpolar)"};
     if (ImGui::Combo("Escalado", &scaler, scalers, 2)) { g.ui.output.scaler = scaler; MarkDirty(); }
@@ -1089,7 +1119,7 @@ static void StatusBar() {
     } else if (g.demoOut) {
         left = "Salida " + g.outModeName;
     } else {
-        left = "Sin salida: elige un conector en Salida (panel derecho). La vista previa funciona igualmente.";
+        left = "Sin salida: elige un conector en Salida (panel izquierdo). La vista previa funciona igualmente.";
     }
     const char* right = g.dirty ? "Guardando..." : "Configuración guardada";
     float rw = ImGui::CalcTextSize(right).x;
@@ -1513,7 +1543,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         float rightW = std::clamp(fullW * 0.27f, 300 * g.dpi, 420 * g.dpi);
         float bodyH = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() - style.ItemSpacing.y;
         ImGui::BeginChild("izq", ImVec2(leftW, bodyH), ImGuiChildFlags_Borders);
-        ConnectorsPanel(refs);
+        LeftPanel(refs);
         ImGui::EndChild();
         ImGui::SameLine();
         ImGui::BeginChild("centro", ImVec2(ImGui::GetContentRegionAvail().x - rightW - style.ItemSpacing.x, bodyH),
