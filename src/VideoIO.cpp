@@ -15,4 +15,6 @@ std::string HdEquivalentKey(const std::string& key) {
 
 #ifndef ROTATO_WITH_AJA
 std::string EnumerateAja(ConnectorList&) { return ""; }
+int CleanStaleAja() { return 0; }
+bool AjaRegistryTest() { return true; }
 #endif

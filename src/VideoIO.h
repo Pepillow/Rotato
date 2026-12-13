@@ -112,3 +112,7 @@ using ConnectorList = std::vector<std::unique_ptr<IConnector>>;
 // Añaden los conectores de cada fabricante y devuelven la versión del driver ("" si no hay).
 std::string EnumerateDeckLink(ConnectorList& out);
 std::string EnumerateAja(ConnectorList& out);
+// Para los canales AJA que dejó en marcha una copia de Rotato que ya no existe (matada o caída):
+// salida a negro y canales libres. Devuelve cuántos ha parado.
+int CleanStaleAja();
+bool AjaRegistryTest();

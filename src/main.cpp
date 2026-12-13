@@ -2752,6 +2752,7 @@ static void RunRenderChecks(SelfTest& st) {
                  (int)none.size(), bmd.c_str(), aja.c_str());
         st.Check(true, what);
     }
+    st.Check(AjaRegistryTest(), "AJA: los canales que deja una copia de Rotato muerta se liberan; los de una viva, no");
 
     // RGB 10 bits DPX (AJA): R G B en los 30 bits altos, big-endian. Rojo/verde y gris medio.
     {
@@ -2991,7 +2992,34 @@ static void SetupDemo() {
     g.conns[3].demoPattern = 2;
 }
 
+// Vigilante: una segunda copia de Rotato, sin ventana, que espera a que la principal termine. Si
+// termina sin parar las salidas (Administrador de tareas, fallo), deja la salida en negro y los
+// canales libres, en vez de un fotograma congelado y canales "en uso por otro programa".
+static int RunGuardian(DWORD pid) {
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!h) return 0;
+    WaitForSingleObject(h, INFINITE);
+    CloseHandle(h);
+    CleanStaleAja();  // si cerró bien no queda nada suyo y no hace nada
+    return 0;
+}
+
+static void StartGuardian() {
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --vigilante " + std::to_wstring(GetCurrentProcessId());
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
+    for (int i = 1; i + 1 < __argc; ++i)
+        if (std::string(__argv[i]) == "--vigilante") return RunGuardian((DWORD)strtoul(__argv[i + 1], nullptr, 10));
     SetUnhandledExceptionFilter(CrashHandler);
     ImGui_ImplWin32_EnableDpiAwareness();
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 1;
@@ -3002,6 +3030,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         if (a == "--demo") g.demo = true;
         if (a == "--selftest" && i + 1 < __argc) { st.dir = __argv[++i]; g.demo = true; }
     }
+    if (st.dir.empty() && !g.demo) StartGuardian();
     if (!st.dir.empty()) {
         CreateDirectoryA(st.dir.c_str(), nullptr);
         st.log = fopen((st.dir + "/resultado.txt").c_str(), "w");

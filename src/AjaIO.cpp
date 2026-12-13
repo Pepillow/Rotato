@@ -28,6 +28,13 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <sys/stat.h>
+#endif
 
 namespace {
 
@@ -97,6 +104,110 @@ std::string FormatName(NTV2VideoFormat f) {
     return k;
 }
 
+// ------------------------------------------------------------------ registro de canales
+// Qué frame stores tiene en marcha cada copia de Rotato, en un archivo que comparten todas. Si
+// Rotato muere sin pararlos (Administrador de tareas, fallo), la tarjeta los deja en marcha: la
+// salida repitiendo el último fotograma y esos canales "en uso por otro programa". El vigilante
+// (al morir Rotato) y el siguiente arranque los paran: salida a negro, canales libres.
+// Cada línea: pid serie frame_store toma salida(0/1) modo_servicios. frame_store -1: línea del
+// modo de servicios que Rotato cambió y hay que devolver.
+struct RegLine {
+    long pid = 0;
+    std::string serial;
+    int fs = -1, spigot = -1, out = 0, tasks = -1;
+};
+
+std::string RegPath() {
+#ifdef _WIN32
+    const char* a = getenv("APPDATA");
+    std::string d = a ? std::string(a) + "\\Rotato" : std::string(".");
+    CreateDirectoryA(d.c_str(), nullptr);
+    return d + "\\aja_canales.txt";
+#else
+    const char* h = getenv("HOME");
+    std::string d = h ? std::string(h) + "/.rotato" : std::string(".");
+    mkdir(d.c_str(), 0755);
+    return d + "/aja_canales.txt";
+#endif
+}
+
+struct RegLock {  // entre procesos
+#ifdef _WIN32
+    HANDLE h = nullptr;
+    RegLock() {
+        h = CreateMutexA(nullptr, FALSE, "Local\\RotatoAjaCanales");
+        if (h) WaitForSingleObject(h, 3000);
+    }
+    ~RegLock() {
+        if (h) { ReleaseMutex(h); CloseHandle(h); }
+    }
+#else
+    ~RegLock() {}
+#endif
+};
+
+std::vector<RegLine> RegRead() {
+    std::vector<RegLine> v;
+    FILE* f = fopen(RegPath().c_str(), "r");
+    if (!f) return v;
+    char s[128];
+    RegLine l;
+    while (fscanf(f, "%ld %127s %d %d %d %d", &l.pid, s, &l.fs, &l.spigot, &l.out, &l.tasks) == 6) {
+        l.serial = s;
+        v.push_back(l);
+    }
+    fclose(f);
+    return v;
+}
+
+void RegWrite(const std::vector<RegLine>& v) {
+    const std::string p = RegPath(), t = p + ".tmp";
+    FILE* f = fopen(t.c_str(), "w");
+    if (!f) return;
+    for (const RegLine& l : v) fprintf(f, "%ld %s %d %d %d %d\n", l.pid, l.serial.c_str(), l.fs, l.spigot, l.out, l.tasks);
+    fclose(f);
+#ifdef _WIN32
+    MoveFileExA(t.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING);
+#else
+    rename(t.c_str(), p.c_str());
+#endif
+}
+
+long MyPid() { return (long)AJAProcess::GetPid(); }
+
+bool PidAlive(long pid) {
+#ifdef _WIN32
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED;  // existe, pero no nos deja mirar
+    DWORD code = 0;
+    const bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+#else
+    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+#endif
+}
+
+void RegAdd(const RegLine& add) {
+    RegLock k;
+    auto v = RegRead();
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const RegLine& l) {
+                return l.pid == add.pid && l.serial == add.serial && l.fs == add.fs;
+            }), v.end());
+    v.push_back(add);
+    RegWrite(v);
+}
+
+void RegRemove(const std::string& serial, int fs) {
+    RegLock k;
+    auto v = RegRead();
+    const long me = MyPid();
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const RegLine& l) {
+                return l.pid == me && l.serial == serial && l.fs == fs;
+            }), v.end());
+    RegWrite(v);
+}
+
 // ------------------------------------------------------------------ dispositivo
 // Estado compartido de una tarjeta AJA. La tarjeta no se reserva: varios programas pueden usarla
 // a la vez, cada uno con sus frame stores y sus tomas (modo multiformato).
@@ -141,6 +252,9 @@ struct AjaDevice {
             if (card.GetTaskMode(savedTasks) && savedTasks == NTV2_STANDARD_TASKS) {
                 card.SetTaskMode(NTV2_OEM_TASKS);
                 changedTasks = true;
+                RegLine l;
+                l.pid = MyPid(); l.serial = serial; l.tasks = (int)savedTasks;
+                RegAdd(l);
             }
             if (multiFormat) card.SetMultiFormatMode(true);
         }
@@ -157,24 +271,32 @@ struct AjaDevice {
         auto foreign = ForeignFrameStores();
         if (std::find(foreign.begin(), foreign.end(), true) == foreign.end()) card.SetTaskMode(savedTasks);
         changedTasks = false;
+        RegRemove(serial, -1);
     }
 
     // Frame store libre (ni nuestro ni de otro programa), a ser posible el del mismo número que
     // la toma. 'exact': solo ese (el 4K por 12G necesita el frame store de su toma).
-    int AllocFrameStore(int preferred, bool exact = false) {
+    int AllocFrameStore(int preferred, bool exact, bool output) {
         std::lock_guard<std::mutex> lk(mtx);
         auto foreign = ForeignFrameStores();
         auto free = [&](int i) { return i >= 0 && i < (int)fsUsed.size() && !fsUsed[i] && !foreign[i]; };
-        if (free(preferred)) { fsUsed[preferred] = true; return preferred; }
-        if (exact) return -1;
-        for (int i = 0; i < (int)fsUsed.size(); ++i)
-            if (free(i)) { fsUsed[i] = true; return i; }
-        return -1;
+        int got = -1;
+        if (free(preferred)) got = preferred;
+        else if (!exact)
+            for (int i = 0; i < (int)fsUsed.size() && got < 0; ++i)
+                if (free(i)) got = i;
+        if (got < 0) return -1;
+        fsUsed[got] = true;
+        RegLine l;
+        l.pid = MyPid(); l.serial = serial; l.fs = got; l.spigot = preferred; l.out = output ? 1 : 0;
+        RegAdd(l);
+        return got;
     }
 
     void FreeFrameStore(int fs) {
         std::lock_guard<std::mutex> lk(mtx);
         if (fs >= 0 && fs < (int)fsUsed.size()) fsUsed[fs] = false;
+        RegRemove(serial, fs);
     }
 };
 
@@ -193,7 +315,7 @@ public:
     bool Start(std::string& err) override {
         if (!dev_->Use(err)) return false;
         acquired_ = true;
-        fs_ = dev_->AllocFrameStore(spigot_);
+        fs_ = dev_->AllocFrameStore(spigot_, false, false);
         if (fs_ < 0) {
             err = "no quedan canales libres en la tarjeta AJA (los usan otros programas)";
             return false;
@@ -453,7 +575,7 @@ public:
         acquired_ = true;
         if (!OpenCard(*dev_, card_)) { err = "no se pudo abrir la tarjeta AJA"; return false; }
         if (!card_.features().CanDoVideoFormat(vf)) { err = "la salida AJA no admite ese formato"; return false; }
-        fs_ = dev_->AllocFrameStore(spigot_, uhd);
+        fs_ = dev_->AllocFrameStore(spigot_, uhd, true);
         if (fs_ < 0) {
             err = uhd ? "el canal 4K de esta toma lo está usando otro programa"
                       : "no quedan canales libres en la tarjeta AJA (los usan otros programas)";
@@ -685,7 +807,71 @@ private:
 
 }  // namespace
 
+// Para los canales que dejó en marcha una copia de Rotato que ya no existe: salida a negro
+// (se desconecta de la toma), captura parada, canal libre, y el modo de servicios como estaba.
+int CleanStaleAja() {
+    RegLock k;
+    auto v = RegRead();
+    if (v.empty()) return 0;
+    std::vector<RegLine> keep;
+    std::map<std::string, std::vector<RegLine>> dead;
+    for (const RegLine& l : v) {
+        if (PidAlive(l.pid)) keep.push_back(l);
+        else dead[l.serial].push_back(l);
+    }
+    if (dead.empty()) return 0;
+    int n = 0;
+    for (ULWord i = 0; i < 16 && !dead.empty(); ++i) {
+        CNTV2Card c;
+        if (!CNTV2DeviceScanner::GetDeviceAtIndex(i, c)) break;
+        std::string s;
+        if (!c.GetSerialNumberString(s) || s.empty()) s = "idx" + std::to_string(i);
+        auto it = dead.find(s);
+        if (it == dead.end()) continue;
+        int tasks = -1;
+        for (const RegLine& l : it->second) {
+            if (l.fs < 0) { tasks = l.tasks; continue; }
+            const NTV2Channel fs = NTV2Channel(l.fs);
+            c.AutoCirculateStop(fs);
+            if (l.out) c.Disconnect(::GetSDIOutputInputXpt(NTV2Channel(l.spigot), false));
+            else c.Disconnect(::GetFrameStoreInputXptFromChannel(fs));
+            c.DisableChannel(fs);
+            ++n;
+        }
+        if (tasks >= 0) {
+            bool running = false;
+            for (UWord ch = 0; ch < (UWord)c.features().GetNumFrameStores(); ++ch) {
+                AUTOCIRCULATE_STATUS st;
+                if (c.AutoCirculateGetStatus(NTV2Channel(ch), st) && !st.IsStopped()) running = true;
+            }
+            if (!running) c.SetTaskMode(NTV2TaskMode(tasks));
+        }
+        dead.erase(it);
+    }
+    RegWrite(keep);  // lo de tarjetas que ya no están también se olvida
+    return n;
+}
+
+// Autoprueba sin tarjeta: una línea de un proceso que no existe se borra; la nuestra se queda.
+bool AjaRegistryTest() {
+    RegLine dead, mine;
+    dead.pid = 0x7FFFFFF0; dead.serial = "autoprueba"; dead.fs = 2; dead.spigot = 2; dead.out = 1;
+    mine.pid = MyPid(); mine.serial = "autoprueba"; mine.fs = 3; mine.spigot = 3;
+    RegAdd(dead);
+    RegAdd(mine);
+    CleanStaleAja();
+    bool hasDead = false, hasMine = false;
+    for (const RegLine& l : RegRead()) {
+        if (l.serial != "autoprueba") continue;
+        hasDead |= l.pid == dead.pid;
+        hasMine |= l.pid == mine.pid && l.fs == 3;
+    }
+    RegRemove("autoprueba", 3);
+    return !hasDead && hasMine;
+}
+
 std::string EnumerateAja(ConnectorList& out) {
+    CleanStaleAja();  // lo que dejó en marcha una copia de Rotato que murió sin pararlo
     std::string version;
     std::map<std::string, int> sameModel;
     for (ULWord i = 0; i < 16; ++i) {
