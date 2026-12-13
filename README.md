@@ -29,7 +29,10 @@ Ejecuta `Rotato.exe --demo` (desde una ventana de comandos, o creando un acceso 
   - Entrada, rotación, encaje y posición.
   - **Dividir:** si la entrada es una señal multiview (2 lado a lado, con o sin bandas negras, 2 arriba y abajo, o quad), crea una capa por cámara con su recorte. Las cámaras que no quieras se borran sin más: solo se dibuja lo que recorta cada capa.
   - **Recortar:** recuadro sobre la imagen de la entrada. Con **Mantener proporción** (activado por defecto) conserva la forma de la imagen y funciona como un zoom sin deformar. Al desactivar "Recortar" el recuadro se recuerda.
-- **Calidad de la salida** (panel izquierdo, bajo Salida): escalado (Lanczos-3, Lanczos-4 o píxel exacto), anti-ringing, pre-enfoque, profundidad (10 bits por defecto, en entrada y salida) y preroll. La Lupa solo se ve en la pantalla del ordenador, nunca en la salida SDI. La vista previa muestra la salida tal como sale, con el pre-enfoque, pero reducida. Para ver el detalle fino activa **Lupa** bajo el lienzo (200 % junto al ratón). El anti-ringing solo actúa al ampliar.
+- **Escalado de cada capa** (panel derecho, en la capa): un preset elige el filtro, la nitidez y el anti-ringing. **Automático** usa *Neutro* cuando la capa sale 1:1, *Reducción* al reducir y *Ampliación* al ampliar; la capa muestra cuánto se escala ("ampliada ×2,00"). Los presets están enlazados: si cambias uno, cambian todas las capas que lo usan en todos los layouts. En **Ajustar...** se tocan los valores de una capa ("modificado"), se guardan en el preset o como preset nuevo. Los valores de serie están medidos: al ampliar, Lanczos pierde detalle solo en el tramo más fino (queda en 0,79 al 80 % del límite de la fuente) y una nitidez de 0,20 lo deja plano sin pasarse; al reducir basta 0,10; a 1:1 no se pierde nada y la nitidez va a 0. Por encima de eso la imagen sale realzada y puede engañar al juzgar el foco (Rotato lo avisa).
+- **LUT de cada capa:** un .cube de 17, 33 o 65 puntos (también LUT 1D). Se aplica a la imagen de la entrada antes de escalar, con interpolación tetraédrica y sin retraso; varias capas de la misma entrada pueden llevar LUTs distintos (por ejemplo, un quad con cuatro looks). Los LUT cargados quedan en una lista para usarlos en otras capas.
+- **Copiar y pegar capas:** Ctrl+C / Ctrl+V (Cmd en Mac) copian una capa con todo (entrada, posición, recorte, escalado, LUT). Pegada en el mismo layout aparece un poco desplazada; en otro layout, en la misma posición. Ctrl+D o el botón **Duplicar** la duplican.
+- **Ajustes de la tarjeta** (panel izquierdo, bajo Salida): profundidad (10 bits por defecto, en entrada y salida) y preroll. La vista previa muestra la salida tal como sale, pero reducida; para ver el detalle fino activa **Lupa** bajo el lienzo (200 % junto al ratón). La Lupa nunca sale por la tarjeta.
 
 Todo se guarda solo en `%APPDATA%\Rotato\rotato.ini` (la carpeta de ajustes de tu usuario; para abrirla, escribe `%APPDATA%\Rotato` en la barra del Explorador). Si tenías un `rotato.ini` junto al programa de una versión anterior, se traslada allí automáticamente.
 
@@ -50,8 +53,7 @@ Necesitas Visual Studio Community (2022 o posterior) con "Desarrollo para el esc
 ## Siguientes pasos
 
 1. Varias salidas con layouts distintos.
-2. LUT 3D .cube de 65 puntos por entrada.
-3. Etiquetas y timecode sobre la imagen; marcos de tally.
+2. Etiquetas y timecode sobre la imagen; marcos de tally.
 4. Modo "alineado por timecode".
 5. AJA: 4K por cuatro cables (quad link) y salida HDMI.
 6. Versión nativa macOS (Metal + SwiftUI).
@@ -63,4 +65,5 @@ Necesitas Visual Studio Community (2022 o posterior) con "Desarrollo para el esc
 - `src/VideoIO.h`: conectores, captura y salida independientes del fabricante. El resto del programa solo usa esto.
 - `src/DeckLinkIO.*`: Blackmagic DeckLink. La API es casi idéntica en macOS.
 - `src/AjaIO.cpp`: AJA (Kona, Corvid, Io) con libajantv2, que también funciona en macOS.
-- `src/Compositor.*` y `src/Shaders.h`: composición en GPU (Direct3D 11 y HLSL). Es la parte que se reescribe en Metal.
+- `src/Compositor.*` y `src/Shaders.h`: composición en GPU (Direct3D 11 y HLSL): escalado con nitidez integrada, LUTs. Es la parte que se reescribe en Metal.
+- `src/Lut.*`: lector de .cube e interpolación tetraédrica (portable).
