@@ -9,7 +9,7 @@ Cada vez que se sube código, GitHub compila Rotato automáticamente. En el repo
 Solo necesitas los drivers de tu tarjeta:
 
 - **Blackmagic** (DeckLink, UltraStudio): **Desktop Video** 14.3 o posterior. No hace falta configurar la tarjeta: Rotato lee el perfil que tenga activo.
-- **AJA** (Kona, Corvid, Io por Thunderbolt...): **AJA Desktop Software** (el driver NTV2), versión 17 o posterior. Las tomas SDI bidireccionales (Kona 4, Kona 5, Corvid 44, Io 4K Plus...) aparecen una vez, como entrada o salida según las uses; las que son solo de entrada o solo de salida aparecen como "SDI In" y "SDI Out". Las entradas HDMI de los equipos que las tienen también se pueden usar.
+- **AJA** (Kona, Corvid, Io por Thunderbolt...): **AJA Desktop Software** (el driver NTV2). Rotato usa el SDK 18.0, así que lo ideal es la versión 18.x del driver; con versiones anteriores suele funcionar, pero AJA no lo garantiza. Las tomas SDI bidireccionales (Kona 4, Kona 5, Corvid 44, Io 4K Plus...) aparecen una vez, como entrada o salida según las uses; las que son solo de entrada o solo de salida aparecen como "SDI In" y "SDI Out". Las entradas HDMI de los equipos que las tienen también se pueden usar.
 
 Puedes tener tarjetas de las dos marcas a la vez. Cada entrada recuerda su conector aunque cambie el orden de las tarjetas o desconectes un equipo Thunderbolt.
 
