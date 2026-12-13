@@ -1751,11 +1751,12 @@ static void RunRenderChecks(SelfTest& st) {
     {
         LayoutConfig L = GridLayout(2, 1, false, {0, 1});
         L.saved = L.layers;
+        std::vector<LayerConfig> original = L.layers;
         L.layers[0].cell[0] = 0.3f;
         L.layers[1].rotation = 180;
         bool modBefore = Modified(L);
         ResetLayout(L);
-        st.Check(modBefore && !Modified(L) && std::fabs(L.layers[0].cell[0]) < 1e-4f && L.layers[1].rotation == 0,
+        st.Check(modBefore && !Modified(L) && SameLayers(L.layers, original),
                  "layout propio: modificar, restablecer y volver a lo guardado");
         LayoutConfig E;  // propio nunca guardado: no se puede restablecer
         st.Check(!CanReset(E), "layout vacío sin guardar no ofrece restablecer");
