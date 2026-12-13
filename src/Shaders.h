@@ -70,17 +70,18 @@ cbuffer LayerCB : register(b0) {
     float2 gSize;     // tamaño de la fuente en píxeles
     float2 gKScale;   // ensanchamiento del núcleo en ejes s,t
     int    gRotation; // 0 / 90 / 180 / 270 (horario)
-    int    gScaler;   // 0 = Lanczos-3 + anti-ringing, 1 = píxel exacto
+    int    gScaler;   // 0 = Lanczos-3, 1 = píxel exacto, 2 = Lanczos-4
     float  gAntiRing; // 0..1
     float  gPad1;
 };
 
-float Lanczos3(float x) {
+// Sinc con ventana de Lanczos de orden a (a = 3: 6 taps por eje; a = 4: 8 taps).
+float Lanczos(float x, float a) {
     x = abs(x);
     if (x < 1e-5) return 1.0;
-    if (x >= 3.0) return 0.0;
+    if (x >= a) return 0.0;
     float px = 3.14159265 * x;
-    return 3.0 * sin(px) * sin(px / 3.0) / (px * px);
+    return a * sin(px) * sin(px / a) / (px * px);
 }
 
 float4 PSLayer(float4 pos : SV_Position) : SV_Target {
@@ -100,18 +101,19 @@ float4 PSLayer(float4 pos : SV_Position) : SV_Target {
         return float4(gSrc.Load(int3(p, 0)).rgb, 1);
     }
 
-    float2 r = 3.0 * gKScale;
+    float A = gScaler == 2 ? 4.0 : 3.0;
+    float2 r = A * gKScale;
     int2 lo = int2(floor(sp - r));
-    int2 hi = min(int2(ceil(sp + r)), lo + 47);          // tope de seguridad
+    int2 hi = min(int2(ceil(sp + r)), lo + 63);          // tope de seguridad
 
     float3 acc = 0;
     float wsum = 0;
     [loop] for (int y = lo.y; y <= hi.y; ++y) {
-        float wy = Lanczos3((y + 0.5 - sp.y) / gKScale.y);
+        float wy = Lanczos((y + 0.5 - sp.y) / gKScale.y, A);
         if (wy == 0.0) continue;
         int yy = clamp(y, lim0.y, lim1.y);
         [loop] for (int x = lo.x; x <= hi.x; ++x) {
-            float w = wy * Lanczos3((x + 0.5 - sp.x) / gKScale.x);
+            float w = wy * Lanczos((x + 0.5 - sp.x) / gKScale.x, A);
             int xx = clamp(x, lim0.x, lim1.x);
             acc += w * gSrc.Load(int3(xx, yy, 0)).rgb;
             wsum += w;

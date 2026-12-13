@@ -95,7 +95,8 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
                 std::string v = Lower(val);
                 if (v == "lanczos") c.output.scaler = 0;
                 else if (v == "pixel") c.output.scaler = 1;
-                else { err = "línea " + std::to_string(lineNo) + ": scaler debe ser lanczos o pixel"; return false; }
+                else if (v == "lanczos4") c.output.scaler = 2;
+                else { err = "línea " + std::to_string(lineNo) + ": scaler debe ser lanczos, lanczos4 o pixel"; return false; }
             }
         } else if (section == "input") {
             InputConfig& in = c.inputs[sectionId];
@@ -212,7 +213,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     fprintf(f, "[general]\nstart_layout = %d\nautopreview = %d\nreleased =", c.startLayout + 1, c.autoPreview ? 1 : 0);
     for (int d : c.released) fprintf(f, " %d", d);
     fprintf(f, "\n\n");
-    const char* scaler = c.output.scaler == 1 ? "pixel" : "lanczos";
+    const char* scaler = c.output.scaler == 1 ? "pixel" : c.output.scaler == 2 ? "lanczos4" : "lanczos";
     fprintf(f, "[output]\ndevice = %d\nmode = %s\npreroll = %d\nsharpen = %.2f\nscaler = %s\nantiring = %.2f\n\n",
             c.output.device, c.output.mode.c_str(), c.output.preroll, c.output.sharpen, scaler, c.output.antiRing);
     for (auto& [id, in] : c.inputs) {
@@ -275,6 +276,7 @@ LayoutConfig PresetLayout(int k) {
         default: v.layers = {L(0, 0, 0, 1, 1)}; break;
     }
     for (size_t i = 0; i < v.layers.size(); ++i) v.layers[i].id = (int)i + 1;
+    std::reverse(v.layers.begin(), v.layers.end());  // la Capa 1 queda delante (primera de la lista)
     return v;
 }
 
@@ -317,6 +319,7 @@ LayoutConfig GridLayout(int cols, int rows, bool vertical, const std::vector<int
         }
         v.layers.push_back(l);
     }
+    std::reverse(v.layers.begin(), v.layers.end());  // la Capa 1 queda delante (primera de la lista)
     return v;
 }
 

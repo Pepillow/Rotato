@@ -124,6 +124,7 @@ struct App {
     int selLayer = -1;
     bool snap = true;
     bool loupe = false;
+    int openQuality = -1;        // autoprueba: abrir/cerrar el apartado de calidad
     bool showLeft = true, showRight = true;
     std::set<int> editing;       // entradas desplegadas para elegir conector
     int forceTab = 0;            // pestaña de layout a seleccionar en el próximo fotograma
@@ -510,17 +511,6 @@ static void Hint(const char* text) {
     ImGui::PopStyleColor();
 }
 
-static void HelpMarker(const char* text) {
-    ImGui::SameLine();
-    ImGui::TextDisabled("(?)");
-    if (ImGui::BeginItemTooltip()) {
-        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24);
-        ImGui::TextUnformatted(text);
-        ImGui::PopTextWrapPos();
-        ImGui::EndTooltip();
-    }
-}
-
 static void Section(const char* title) {
     ImGui::Spacing();
     if (gFontBold) ImGui::PushFont(gFontBold);
@@ -794,6 +784,41 @@ static void OutputSection() {
     if (g.out || g.demoOut) Wrapped(kBlue, "Saliendo en %s", g.outModeName.c_str());
     else if (c >= 0 && !g.outErr.empty()) Wrapped(kRed, "%s", g.outErr.c_str());
     else if (c < 0) Hint("Sin salida. Solo se ofrecen conectores libres.");
+    // Calidad: afecta a toda la salida, no a una capa
+    ImGui::Spacing();
+    if (g.openQuality >= 0) { ImGui::SetNextItemOpen(g.openQuality == 1); g.openQuality = -1; }
+    if (ImGui::CollapsingHeader("Calidad de la salida")) {
+        ImGui::PushItemWidth(-1);
+        const char* names[] = {"Escalado: Lanczos-3 (6 taps)", "Escalado: Lanczos-4 (8 taps, más nítido)", "Escalado: Píxel exacto"};
+        const int map[] = {0, 2, 1};  // orden en la lista -> valor guardado
+        int curIdx = g.ui.output.scaler == 2 ? 1 : g.ui.output.scaler == 1 ? 2 : 0;
+        if (ImGui::Combo("##escalado", &curIdx, names, 3)) { g.ui.output.scaler = map[curIdx]; MarkDirty(); }
+        Hint(g.ui.output.scaler == 1
+                 ? "Sin interpolar: cada píxel se repite. Ideal para ampliar x2 exacto (1080 a 2160) y juzgar el foco."
+                 : "Filtro sinc multi-tap: al reducir conserva el detalle sin aliasing; al ampliar, transiciones limpias.");
+        ImGui::Spacing();
+        ImGui::TextUnformatted("Anti-ringing");
+        ImGui::BeginDisabled(g.ui.output.scaler == 1);
+        if (ImGui::SliderFloat("##antiring", &g.ui.output.antiRing, 0, 1, "%.2f")) MarkDirty();
+        ImGui::EndDisabled();
+        Hint(g.ui.output.scaler == 1 ? "No aplica con píxel exacto (no hay interpolación ni halos)."
+                                     : "Solo actúa al AMPLIAR (1080 en salida 4K, recortes con zoom): quita el halo fino que el filtro "
+                                       "deja junto a los bordes de mucho contraste. Se aprecia con la Lupa.");
+        ImGui::Spacing();
+        ImGui::TextUnformatted("Pre-enfoque");
+        if (ImGui::SliderFloat("##preenfoque", &g.ui.output.sharpen, 0, 2, "%.2f")) MarkDirty();
+        Hint("Enfoca la salida para compensar el reescalado de un monitor 4K que recibe 1080. Se ve con la Lupa.");
+        ImGui::Spacing();
+        ImGui::TextUnformatted("Preroll (latencia)");
+        int pr = g.ui.output.preroll;
+        if (ImGui::SliderInt("##preroll", &pr, 1, 4)) {
+            g.ui.output.preroll = pr;
+            MarkDirty();
+            g.pending.push_back([] { StartOutput(); });
+        }
+        Hint("Fotogramas en cola en la tarjeta. 2 = baja latencia; súbelo a 3 si aparecen fotogramas tardíos.");
+        ImGui::PopItemWidth();
+    }
     if (!g.driverVer.empty()) {
         ImGui::Spacing();
         Hint(("Desktop Video " + g.driverVer).c_str());
@@ -966,10 +991,9 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + size.y + ImGui::GetStyle().ItemSpacing.y));
     ImGui::Checkbox("Imantar a rejilla", &g.snap);
     ImGui::SameLine();
-    ImGui::Checkbox("Lupa", &g.loupe);
-    ImGui::SetItemTooltip("Muestra la salida al 200 %% junto al ratón para ver el detalle fino (foco, escalado, pre-enfoque).");
-    HelpMarker("Clic en una capa para seleccionarla. Arrástrala para moverla; tira de bordes y esquinas para "
-               "cambiar su tamaño. Supr o Retroceso borra la capa seleccionada. Las teclas 1-9 cambian de layout.");
+    ImGui::Checkbox("Lupa 200 %", &g.loupe);
+    ImGui::SameLine();
+    ImGui::TextDisabled("  Clic: seleccionar  ·  Arrastrar: mover  ·  Bordes: tamaño  ·  Supr: borrar  ·  1-9: layout");
     std::string info = std::to_string(ow) + "×" + std::to_string(oh);
     float iw = ImGui::CalcTextSize(info.c_str()).x;
     ImGui::SameLine(p0.x + size.x - ImGui::GetWindowPos().x - iw);
@@ -1061,8 +1085,8 @@ static void CropEditor(LayerConfig& l, std::vector<ID3D11ShaderResourceView*>& r
             MarkDirty();
         }
     }
+    Hint("Arrastra el recuadro o sus bordes sobre la imagen. Clic fuera de él para dibujar uno nuevo.");
     if (ImGui::DragFloat4("Recorte px", l.crop, 1.0f, 0, 8192, "%.0f")) MarkDirty();
-    HelpMarker("Arrastra el recuadro o sus bordes sobre la imagen. Clic fuera de él para dibujar uno nuevo.");
     if (ImGui::SmallButton("Imagen completa")) {
         l.crop[0] = l.crop[1] = 0; l.crop[2] = (float)w; l.crop[3] = (float)h;
         MarkDirty();
@@ -1077,12 +1101,13 @@ static void ResetLayout(LayoutConfig& L) {
     }
     if (L.preset >= 0) {  // plantilla: geometría original, conservando entradas, recortes e id
         std::vector<LayerConfig> layers = PresetLayout(L.preset).layers;
-        for (size_t i = 0; i < layers.size() && i < L.layers.size(); ++i) {
-            layers[i].input = L.layers[i].input;
-            layers[i].cropMode = L.layers[i].cropMode;
-            layers[i].id = L.layers[i].id;
-            memcpy(layers[i].crop, L.layers[i].crop, sizeof(layers[i].crop));
-        }
+        for (auto& p : layers)  // la capa con el mismo número conserva su entrada y su recorte
+            for (auto& cur : L.layers)
+                if (cur.id == p.id) {
+                    p.input = cur.input;
+                    p.cropMode = cur.cropMode;
+                    memcpy(p.crop, cur.crop, sizeof(p.crop));
+                }
         L.layers = layers;
     }
 }
@@ -1348,15 +1373,13 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         const char* fits[] = {"Encajar entera", "Llenar (recorta)", "Estirar"};
         if (ImGui::Combo("Encaje", &fit, fits, 3)) { l.fit = (FitMode)fit; MarkDirty(); }
         float pct[4] = {l.cell[0] * 100, l.cell[1] * 100, l.cell[2] * 100, l.cell[3] * 100};
-        if (ImGui::DragFloat4("Posición %", pct, 0.1f, 0, 100, "%.1f")) {
+        if (ImGui::DragFloat4("X Y An Al %", pct, 0.1f, 0, 100, "%.1f")) {
             for (int k = 0; k < 4; ++k) l.cell[k] = pct[k] / 100;
             ClampCell(l.cell);
             MarkDirty();
         }
-        ImGui::SetItemTooltip("X, Y, ancho y alto en %% de la salida");
 
         if (ImGui::Button("Dividir...", ImVec2(b3, 0))) ImGui::OpenPopup("dividir");
-        ImGui::SetItemTooltip("Separar en varias capas las cámaras que vienen juntas en esta entrada (p. ej. un multiview de Livegrade)");
         if (ImGui::BeginPopup("dividir")) {
             ImGui::TextDisabled("La entrada trae...");
             const char* opts[] = {"2 cámaras lado a lado", "2 lado a lado con bandas negras (16:9)", "2 cámaras arriba y abajo",
@@ -1375,31 +1398,11 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
             else { l.cropMode = 1; l.crop[0] = l.crop[1] = 0; l.crop[2] = l.crop[3] = 1; }
             MarkDirty();
         }
-        HelpMarker("Elige qué zona de la entrada muestra esta capa: para separar cámaras de un multiview o quitar los menús de cámara.");
+        Hint("Dividir: separa en capas las cámaras que vienen juntas en esta entrada (p. ej. un multiview de Livegrade). "
+             "Recortar: elige qué zona de la entrada muestra esta capa, por ejemplo para quitar los menús de cámara.");
         if (g.selLayer < (int)L->layers.size() && L->layers[g.selLayer].cropMode != 0) CropEditor(L->layers[g.selLayer], refs);
     }
 
-    // ---- calidad de salida
-    ImGui::Spacing();
-    if (ImGui::CollapsingHeader("Calidad de la salida")) {
-        int scaler = g.ui.output.scaler;
-        const char* scalers[] = {"Lanczos-3", "Píxel exacto"};
-        if (ImGui::Combo("Escalado", &scaler, scalers, 2)) { g.ui.output.scaler = scaler; MarkDirty(); }
-        ImGui::SameLine();
-        ImGui::TextDisabled("(?)");
-        ImGui::SetItemTooltip("Lanczos-3: máxima calidad sin halos.\nPíxel exacto: sin interpolar, ideal para x2 (1080 -> 2160).");
-        if (ImGui::SliderFloat("Anti-ringing", &g.ui.output.antiRing, 0, 1, "%.2f")) MarkDirty();
-        ImGui::SetItemTooltip("Solo actúa al AMPLIAR una imagen (p. ej. 1080 en una salida 4K o un recorte con zoom).\nEvita halos en los bordes. Al reducir no hace nada.");
-        if (ImGui::SliderFloat("Pre-enfoque", &g.ui.output.sharpen, 0, 2, "%.2f")) MarkDirty();
-        ImGui::SetItemTooltip("Enfoca la imagen de salida para compensar el reescalado de un monitor 4K que recibe 1080.\nLa vista previa lo muestra tal como sale.");
-        int pr = g.ui.output.preroll;
-        if (ImGui::SliderInt("Preroll", &pr, 1, 4)) {
-            g.ui.output.preroll = pr;
-            MarkDirty();
-            g.pending.push_back([] { StartOutput(); });
-        }
-        ImGui::SetItemTooltip("Fotogramas en cola en la tarjeta. 2 = baja latencia; 3 si hay fotogramas tardíos.");
-    }
 }
 
 // ============================================================ barra superior e inferior
@@ -1696,6 +1699,34 @@ static void RunRenderChecks(SelfTest& st) {
     st.Check(c[1] > c[0] && c[1] > c[2], "reasignar la Entrada 1 cambia la imagen en el layout");
     g.ui.inputs[0].device = prev;
 
+    // Anti-ringing: ampliando un borde de mucho contraste (esquina del bloque rojo) debe cambiar la imagen.
+    {
+        LayoutConfig z;
+        z.name = "prueba anti-ringing";
+        LayerConfig l;
+        l.input = 0;
+        l.cropMode = 2;
+        l.crop[0] = 344; l.crop[1] = 186; l.crop[2] = 80; l.crop[3] = 45;  // zoom x24
+        z.layers.push_back(l);
+        g.ui.layouts.push_back(z);
+        double maxd[2] = {0, 0};
+        for (int sc : {0, 2}) {  // Lanczos-3 y Lanczos-4
+            g.ui.output.scaler = sc;
+            g.ui.output.antiRing = 0;
+            renderLayout((int)g.ui.layouts.size() - 1);
+            std::vector<uint8_t> a = buf;
+            g.ui.output.antiRing = 1;
+            renderLayout((int)g.ui.layouts.size() - 1);
+            for (size_t i = 0; i < buf.size(); ++i) maxd[sc / 2] = std::max(maxd[sc / 2], std::fabs((double)buf[i] - a[i]));
+        }
+        g.ui.layouts.pop_back();
+        g.ui.output.scaler = 0;
+        g.ui.output.antiRing = 0.8f;
+        char what[128];
+        snprintf(what, sizeof(what), "anti-ringing quita el halo al ampliar (máx. %.0f códigos Lanczos-3, %.0f Lanczos-4)", maxd[0], maxd[1]);
+        st.Check(maxd[0] >= 3 && maxd[1] >= 3, what);
+    }
+
     // Pre-enfoque: tiene que cambiar la señal de salida.
     {
         g.ui.output.sharpen = 0;
@@ -1735,12 +1766,15 @@ static void RunRenderChecks(SelfTest& st) {
     st.Check(cell[0] >= 0 && cell[0] + cell[2] <= 1.0001f && cell[1] >= 0, "capa fuera del lienzo vuelve dentro");
 
     LayoutConfig r = PresetLayout(2);
-    r.layers[0].input = 5;
-    r.layers[0].cell[0] = 0.1f;
-    r.layers[0].rotation = 0;
+    auto capa1 = [&]() -> LayerConfig& { for (auto& x : r.layers) if (x.id == 1) return x; return r.layers[0]; };
+    capa1().input = 5;
+    capa1().cell[0] = 0.1f;
+    capa1().rotation = 0;
     ResetLayout(r);
-    st.Check(r.layers[0].input == 5 && r.layers[0].rotation == 90 && std::fabs(r.layers[0].cell[0] - 0.5f) < 1e-4f,
+    st.Check(capa1().input == 5 && capa1().rotation == 90 && std::fabs(capa1().cell[0] - 0.5f) < 1e-4f,
              "restablecer conserva la entrada y recupera tamaño y rotación");
+    st.Check(PresetLayout(1).layers.back().id == 1 && GridLayout(2, 2, false, {}).layers.back().id == 1,
+             "plantillas y rejillas: la Capa 1 queda delante (primera de la lista)");
     renderLayout(2);
 }
 
@@ -1776,6 +1810,7 @@ static const Scene kScenes[] = {
     {1600, 900, 3, -1, false, -1, false, false, -1, "d_sin_paneles.ppm"},
     {1000, 640, 1, 2, false, -1, true, true, -1, "e_ventana_minima.ppm"},
     {1280, 720, 0, -1, false, -1, true, true, -2, "f_renombrar.ppm"},
+    {1280, 720, 3, 0, false, 3, true, true, -3, "g_calidad_salida.ppm"},
 };
 static const int kSceneCount = (int)(sizeof(kScenes) / sizeof(kScenes[0]));
 
@@ -1938,6 +1973,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             g.editing.clear();
             if (sc.edit >= 0) g.editing.insert(sc.edit);
             if (sc.edit == -2) g.renameIdx = sc.layout;  // diálogo de renombrar
+            g.openQuality = sc.edit == -3 ? 1 : 0;       // apartado de calidad de salida
             if (sc.crop) {  // la capa de delante del side by side, recortando su mitad izquierda
                 LayerConfig& l = g.ui.layouts[sc.layout].layers[sc.sel];
                 l.cropMode = 2;

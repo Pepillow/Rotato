@@ -40,7 +40,7 @@ struct OutputConfig {
     std::string mode = "auto";     // "auto" = misma cadencia/formato que la primera entrada
     int preroll = 2;               // fotogramas en cola en la tarjeta (2 = baja latencia)
     float sharpen = 0.0f;          // pre-enfoque 0..2 (para monitores 4K que reciben 1080)
-    int scaler = 0;                // 0 = lanczos (Lanczos-3 + anti-ringing), 1 = pixel (píxel exacto)
+    int scaler = 0;                // 0 = Lanczos-3, 1 = píxel exacto, 2 = Lanczos-4
     float antiRing = 0.8f;         // 0..1
 };
 
