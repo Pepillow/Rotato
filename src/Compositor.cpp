@@ -8,7 +8,7 @@
 template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
 struct DecodeCB { int32_t size[2]; int32_t interlaced; int32_t words; int32_t full; int32_t dpx; int32_t pad[2]; };
-struct LayerCB { float dest[4]; float crop[4]; float size[2]; float kscale[2]; int32_t rotation; int32_t scaler; float antiRing; float pad; };
+struct LayerCB { float dest[4]; float crop[4]; float size[2]; float kscale[2]; int32_t rotation; int32_t scaler; float antiRing; float sharpen; };
 struct EncodeCB { int32_t size[2]; float sharpen; float pad; };
 
 void Compositor::InputTex::Release() {
@@ -248,8 +248,9 @@ bool Compositor::Render(const std::vector<LayerDraw>& layers, const RenderOption
         cb.size[0] = (float)t.w; cb.size[1] = (float)t.h;
         cb.kscale[0] = l.kscale[0]; cb.kscale[1] = l.kscale[1];
         cb.rotation = l.rotation;
-        cb.scaler = opt.scaler;
-        cb.antiRing = opt.antiRing;
+        cb.scaler = l.scaler;
+        cb.antiRing = l.antiRing;
+        cb.sharpen = l.scaler == 1 ? 0.0f : l.sharpen;
         UpdateCB(cbLayer_, cb);
         D3D11_RECT r = {(LONG)l.dest[0], (LONG)l.dest[1], (LONG)(l.dest[0] + l.dest[2]),
                         (LONG)(l.dest[1] + l.dest[3])};

@@ -119,6 +119,7 @@ struct App {
     bool snap = true;
     bool loupe = false;
     int openQuality = -1;        // autoprueba: abrir/cerrar el apartado de calidad
+    bool scaleEditOpen = false;  // apartado "Ajustar" del escalado de la capa
     bool showLeft = true, showRight = true;
     std::set<int> editing;       // entradas desplegadas para elegir conector
     int forceTab = 0;            // pestaña de layout a seleccionar en el próximo fotograma
@@ -177,15 +178,14 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
     std::vector<std::pair<int, ICapture*>> caps;
     std::vector<LayerConfig> layers;
     std::map<int, InputConfig> slots;
+    AppConfig presets;  // solo los presets de escalado
     RenderOptions opt;
     {
         std::lock_guard<std::mutex> lk(g.state);
         for (auto& [c, in] : g.caps) { in->Retain(); caps.push_back({c, in}); }
         if (g.layout >= 0 && g.layout < (int)g.cfg.layouts.size()) layers = g.cfg.layouts[g.layout].layers;
         slots = g.cfg.inputs;
-        opt.sharpen = g.cfg.output.sharpen;
-        opt.scaler = g.cfg.output.scaler;
-        opt.antiRing = g.cfg.output.antiRing;
+        presets.scalePresets = g.cfg.scalePresets;
     }
     {
         std::lock_guard<std::mutex> lk(g.gpu);
@@ -225,6 +225,10 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
             d.kscale[0] = pl.kscale[0];
             d.kscale[1] = pl.kscale[1];
             d.rotation = pl.rotation;
+            const ScaleSettings ss = ResolveScale(presets, l, pl.zoom);
+            d.scaler = ss.scaler;
+            d.antiRing = ss.antiRing;
+            d.sharpen = ss.sharpen;
             draws.push_back(d);
         }
         g.comp.Render(draws, opt, dst, rowBytes);
@@ -877,30 +881,12 @@ static void OutputSection() {
         const ImVec2 pad = ImGui::GetStyle().FramePadding;
         ImGui::RenderArrow(dl, ImVec2(p.x + pad.x + 2, p.y + pad.y), ImGui::GetColorU32(ImGuiCol_Text),
                            qualityOpen ? ImGuiDir_Down : ImGuiDir_Right, 0.7f);
-        dl->AddText(ImVec2(p.x + pad.x + fs + 8, p.y + pad.y), ImGui::GetColorU32(ImGuiCol_Text), "Calidad de la salida");
+        dl->AddText(ImVec2(p.x + pad.x + fs + 8, p.y + pad.y), ImGui::GetColorU32(ImGuiCol_Text), "Ajustes de la tarjeta");
         ImGui::PopStyleColor(3);
         ImGui::PopStyleVar();
     }
     if (qualityOpen) {
         ImGui::PushItemWidth(-1);
-        Field("Escalado");
-        const char* names[] = {"Lanczos-3 (6 taps)", "Lanczos-4 (8 taps, más nítido)", "Píxel exacto"};
-        const int map[] = {0, 2, 1};  // orden en la lista -> valor guardado
-        int curIdx = g.ui.output.scaler == 2 ? 1 : g.ui.output.scaler == 1 ? 2 : 0;
-        if (ImGui::Combo("##escalado", &curIdx, names, 3)) { g.ui.output.scaler = map[curIdx]; MarkDirty(); }
-        Tip(g.ui.output.scaler == 1
-                 ? "Sin interpolar: cada píxel se repite. Ideal para ampliar x2 exacto (1080 a 2160) y juzgar el foco."
-                 : "Filtro sinc multi-tap: al reducir conserva el detalle sin aliasing; al ampliar, transiciones limpias.");
-        Field("Anti-ringing");
-        ImGui::BeginDisabled(g.ui.output.scaler == 1);
-        if (ImGui::SliderFloat("##antiring", &g.ui.output.antiRing, 0, 1, "%.2f")) MarkDirty();
-        ImGui::EndDisabled();
-        Tip(g.ui.output.scaler == 1 ? "No aplica con píxel exacto (no hay interpolación ni halos)."
-                                     : "Solo actúa al AMPLIAR (1080 en salida 4K, recortes con zoom): quita el halo fino que el filtro "
-                                       "deja junto a los bordes de mucho contraste. Se aprecia con la Lupa.");
-        Field("Pre-enfoque");
-        if (ImGui::SliderFloat("##preenfoque", &g.ui.output.sharpen, 0, 2, "%.2f")) MarkDirty();
-        Tip("Enfoca la salida para compensar el reescalado de un monitor 4K que recibe 1080. Se ve con la Lupa.");
         Field("Profundidad");
         int bits = g.ui.output.tenBit ? 0 : 1;
         const char* bitNames[] = {"10 bits", "8 bits"};
@@ -1092,7 +1078,7 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     }
     dl->PopClipRect();
 
-    // Lupa: la salida al 200 % alrededor del ratón, para juzgar foco, escalado y pre-enfoque
+    // Lupa: la salida al 200 % alrededor del ratón, para juzgar foco, escalado y nitidez
     // (la vista del lienzo está reducida y esos detalles no se ven).
     if (g.loupe && hovered) {
         ImVec2 m = ImGui::GetMousePos();
@@ -1117,7 +1103,7 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     Tip("Al mover o redimensionar, las capas se ajustan a mitades, tercios, cuartos y sextos.");
     ImGui::SameLine();
     ImGui::Checkbox("Lupa 200 %", &g.loupe);
-    Tip("Muestra la salida al 200 % junto al ratón para ver el detalle fino (foco, escalado, pre-enfoque). "
+    Tip("Muestra la salida al 200 % junto al ratón para ver el detalle fino (foco, escalado, nitidez). "
         "Solo se ve en esta pantalla, nunca en la salida SDI.");
     std::string info = std::to_string(ow) + "×" + std::to_string(oh);
     float iw = ImGui::CalcTextSize(info.c_str()).x;
@@ -1394,6 +1380,8 @@ static void NewLayoutPopup() {
     ImGui::EndPopup();
 }
 
+static void ScaleSection(LayerConfig& l);
+
 static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     ImGui::PushItemWidth(-ImGui::GetFontSize() * 6.0f);
     struct PopW { ~PopW() { ImGui::PopItemWidth(); } } popw;
@@ -1577,8 +1565,197 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
         Tip("Elige qué zona de la entrada muestra esta capa: para separar cámaras de un multiview, quitar los menús "
             "de cámara o hacer zoom. Al desactivarlo se recuerda el recorte.");
         if (g.selLayer < (int)L->layers.size() && L->layers[g.selLayer].cropMode != 0 && L->layers[g.selLayer].cropOn) CropEditor(L->layers[g.selLayer], refs);
+        if (g.selLayer < (int)L->layers.size()) {
+            ImGui::Spacing();
+            ScaleSection(L->layers[g.selLayer]);
+        }
     }
 
+}
+
+// ============================================================ escalado por capa
+// Cuánto se amplía (>1) o reduce (<1) una capa con la señal que llega ahora. false si no se sabe.
+static bool LayerZoom(const LayerConfig& l, float& zoom) {
+    auto it = g.ui.inputs.find(l.input);
+    if (it == g.ui.inputs.end() || it->second.device < 0) return false;
+    int sw = 0, sh = 0, ow = 0, oh = 0;
+    {
+        std::lock_guard<std::mutex> lk(g.gpu);
+        g.comp.InputSize(it->second.device, sw, sh);
+        ow = g.comp.OutputWidth();
+        oh = g.comp.OutputHeight();
+    }
+    LayerPlacement pl;
+    if (!sw || !ow || !PlaceLayer(l, it->second, sw, sh, ow, oh, pl)) return false;
+    zoom = pl.zoom;
+    return true;
+}
+
+static std::string ScalePresetName(const std::string& id) {
+    const ScalePreset* p = FindScalePreset(g.ui, id);
+    return p ? p->name : id;
+}
+
+static std::string ZoomText(float z) {
+    char b[48];
+    if (z > 1.03f) snprintf(b, sizeof(b), "ampliada ×%.2f", z);
+    else if (z < 0.97f) snprintf(b, sizeof(b), "reducida ×%.2f", z);
+    else snprintf(b, sizeof(b), "1:1");
+    std::string s = b;
+    for (auto& ch : s) if (ch == '.') ch = ',';
+    return s;
+}
+
+// Quita un preset del usuario: las capas que lo usaban pasan a Automático.
+static void DeleteScalePreset(const std::string& id) {
+    auto& v = g.ui.scalePresets;
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const ScalePreset& p) { return p.id == id && !p.builtin; }), v.end());
+    auto fix = [&](std::vector<LayerConfig>& ls) {
+        for (auto& l : ls)
+            if (l.scale == id) l.scale = "auto";
+    };
+    for (auto& L : g.ui.layouts) { fix(L.layers); fix(L.saved); }
+    for (auto& L : g.ui.templates) { fix(L.layers); fix(L.saved); }
+    MarkDirty();
+}
+
+static std::string NewScalePresetId() {
+    for (int n = 1;; ++n) {
+        std::string id = "u" + std::to_string(n);
+        if (!FindScalePreset(g.ui, id)) return id;
+    }
+}
+
+static bool SameScale(const ScaleSettings& a, const ScaleSettings& b) {
+    return a.scaler == b.scaler && std::fabs(a.antiRing - b.antiRing) < 1e-3f && std::fabs(a.sharpen - b.sharpen) < 1e-3f;
+}
+
+static void ScaleSection(LayerConfig& l) {
+    bool& editOpen = g.scaleEditOpen;
+    static char newName[64] = "";
+    float zoom = 1;
+    const bool known = LayerZoom(l, zoom);
+    std::string usedId;
+    ScaleSettings cur = ResolveScale(g.ui, l, known ? zoom : 1.0f, &usedId);
+    const std::string baseId = l.scale == "auto" ? (known ? AutoScalePresetId(zoom) : "neutro") : l.scale;
+
+    Field("Escalado");
+    std::string label;
+    if (l.scale == "auto") label = "Automático → " + ScalePresetName(baseId);
+    else label = ScalePresetName(l.scale);
+    if (l.scaleCustom) label += " (modificado)";
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::BeginCombo("##escaladoCapa", label.c_str())) {
+        if (ImGui::Selectable("Automático (según la escala de la capa)", l.scale == "auto" && !l.scaleCustom)) {
+            l.scale = "auto";
+            l.scaleCustom = false;
+            MarkDirty();
+        }
+        ImGui::Separator();
+        std::string toDelete;
+        for (const ScalePreset& p : g.ui.scalePresets) {
+            ImGui::PushID(p.id.c_str());
+            const float xw = p.builtin ? 0 : ImGui::GetFrameHeight();
+            if (ImGui::Selectable(p.name.c_str(), l.scale == p.id && !l.scaleCustom, 0,
+                                  ImVec2(ImGui::GetContentRegionAvail().x - xw - (xw > 0 ? 4 : 0), 0))) {
+                l.scale = p.id;
+                l.scaleCustom = false;
+                MarkDirty();
+            }
+            if (!p.builtin) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("x")) toDelete = p.id;
+                Tip("Borrar este preset (las capas que lo usan pasan a Automático)");
+            }
+            ImGui::PopID();
+        }
+        if (!toDelete.empty()) DeleteScalePreset(toDelete);
+        ImGui::EndCombo();
+    }
+    Tip("Automático elige según cuánto se escala la capa: Neutro a 1:1, Reducción al reducir y Ampliación al ampliar. "
+        "Los presets están enlazados: si cambias uno, cambian todas las capas que lo usan, en todos los layouts.");
+    Hint(known ? ("Esta capa: " + ZoomText(zoom)).c_str() : "Esta capa: escala desconocida (sin señal)");
+
+    // Ajustes: tocarlos deja esta capa con valores propios ("modificado").
+    if (ImGui::SmallButton(editOpen ? "Ocultar ajustes" : "Ajustar...")) editOpen = !editOpen;
+    if (!editOpen) return;
+    ImGui::PushItemWidth(-1);
+    ScaleSettings v = cur;
+    bool changed = false;
+    Field("Filtro");
+    const char* names[] = {"Lanczos-3", "Lanczos-4 (más nítido)", "Píxel exacto"};
+    const int map[] = {0, 2, 1};
+    int idx = v.scaler == 2 ? 1 : v.scaler == 1 ? 2 : 0;
+    if (ImGui::Combo("##filtro", &idx, names, 3)) { v.scaler = map[idx]; changed = true; }
+    Tip(v.scaler == 1 ? "Sin interpolar: cada píxel se repite. Para ampliaciones exactas (×2) cuando quieres ver el píxel real."
+                      : "Filtro sinc multi-tap: al reducir conserva el detalle sin aliasing; al ampliar, transiciones limpias.");
+    ImGui::BeginDisabled(v.scaler == 1);
+    Field("Nitidez");
+    if (ImGui::SliderFloat("##nitidez", &v.sharpen, 0, 1, "%.2f")) changed = true;
+    Tip("Compensa el detalle fino que pierde el propio escalado. Medido: 0,20 al ampliar y 0,10 al reducir dejan la "
+        "imagen como el original. Por encima, realza: más nítido que la fuente, y puede engañar al juzgar el foco.");
+    Field("Anti-ringing");
+    if (ImGui::SliderFloat("##antiring", &v.antiRing, 0, 1, "%.2f")) changed = true;
+    Tip("Solo actúa al ampliar: evita el halo junto a los bordes de mucho contraste. Con 0,8 el halo se queda en un 2 %.");
+    ImGui::EndDisabled();
+    if (v.scaler != 1 && known) {
+        const float fair = zoom > 1.03f ? 0.2f : zoom < 0.97f ? 0.1f : 0.0f;
+        if (v.sharpen > fair + 0.12f)
+            Wrapped(kAmber, fair == 0 ? "A 1:1 el escalado no pierde detalle: esta nitidez realza la imagen."
+                                      : "Más nitidez de la que pierde el escalado: la imagen sale realzada.");
+    }
+    ImGui::PopItemWidth();
+    if (changed) {
+        l.scaleCustom = true;
+        l.custom = v;
+        MarkDirty();
+    }
+
+    const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
+    if (l.scaleCustom) {
+        if (ImGui::Button("Volver al preset", ImVec2(bw, 0))) { l.scaleCustom = false; MarkDirty(); }
+        ImGui::SameLine();
+        std::string save = "Guardar en «" + ScalePresetName(baseId) + "»";
+        if (ImGui::Button(save.c_str(), ImVec2(bw, 0))) {
+            for (auto& p : g.ui.scalePresets)
+                if (p.id == baseId) p.s = l.custom;
+            l.scaleCustom = false;
+            MarkDirty();
+        }
+        Tip("Cambia el preset: se aplica a todas las capas que lo usan, en todos los layouts.");
+    } else if (const ScalePreset* p = FindScalePreset(g.ui, baseId); p && p->builtin) {
+        for (const ScalePreset& f : BuiltinScalePresets())
+            if (f.id == p->id && !SameScale(f.s, p->s)) {
+                std::string lab = "Valores de fábrica de «" + p->name + "»";
+                if (ImGui::Button(lab.c_str(), ImVec2(-1, 0))) {
+                    for (auto& q : g.ui.scalePresets)
+                        if (q.id == f.id) q.s = f.s;
+                    MarkDirty();
+                }
+            }
+    }
+    if (ImGui::Button("Guardar como preset nuevo...", ImVec2(-1, 0))) {
+        newName[0] = 0;
+        ImGui::OpenPopup("nuevoPreset");
+    }
+    if (ImGui::BeginPopup("nuevoPreset")) {
+        ImGui::TextDisabled("Nombre del preset");
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+        bool enter = ImGui::InputText("##nombrePreset", newName, sizeof(newName), ImGuiInputTextFlags_EnterReturnsTrue);
+        if ((ImGui::Button("Guardar") || enter) && newName[0]) {
+            ScalePreset p;
+            p.id = NewScalePresetId();
+            p.name = newName;
+            p.s = l.scaleCustom ? l.custom : cur;
+            g.ui.scalePresets.push_back(p);
+            l.scale = p.id;
+            l.scaleCustom = false;
+            MarkDirty();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
 }
 
 // ============================================================ barra superior e inferior
@@ -1848,8 +2025,12 @@ static void RunRenderChecks(SelfTest& st) {
     st.Check(IsColor(buf.data(), RB, 784 - 50, 1000, 0.1f, 0.9f, 0.1f), "Entrada 2 girada: verde abajo a la derecha");
 
     auto pat = MakePattern(0, W, H);  // Entrada 1 = carta 0
+    auto setScale = [&](std::vector<LayerConfig>& ls, int scaler, float ar, float sh) {
+        for (auto& l : ls) { l.scaleCustom = true; l.custom.scaler = scaler; l.custom.antiRing = ar; l.custom.sharpen = sh; }
+    };
+    auto autoScale = [&](std::vector<LayerConfig>& ls) { for (auto& l : ls) l.scaleCustom = false; };
     for (int sc = 0; sc < 2; ++sc) {
-        g.ui.output.scaler = sc;
+        setScale(g.ui.layouts[4].layers, sc, 0.8f, 0);
         renderLayout(4);
         double diff = 0, maxd = 0;
         for (size_t i = 0; i < buf.size(); ++i) {
@@ -1863,7 +2044,16 @@ static void RunRenderChecks(SelfTest& st) {
                  sc ? "píxel exacto" : "Lanczos-3", diff, maxd);
         st.Check(diff < 0.6, what);
     }
-    g.ui.output.scaler = 0;
+    autoScale(g.ui.layouts[4].layers);
+    {   // Automático a 1:1 = Neutro: la imagen sale idéntica
+        renderLayout(4);
+        double diff = 0;
+        for (size_t i = 0; i < buf.size(); ++i) diff += std::fabs((double)buf[i] - pat[i]);
+        diff /= buf.size();
+        char what[128];
+        snprintf(what, sizeof(what), "escalado Automático a 1:1 usa Neutro: diferencia media %.3f códigos", diff);
+        st.Check(diff < 0.6, what);
+    }
 
     LayoutConfig lc;
     lc.name = "prueba recorte";
@@ -1900,40 +2090,74 @@ static void RunRenderChecks(SelfTest& st) {
         g.ui.layouts.push_back(z);
         double maxd[2] = {0, 0};
         for (int sc : {0, 2}) {  // Lanczos-3 y Lanczos-4
-            g.ui.output.scaler = sc;
-            g.ui.output.antiRing = 0;
+            setScale(g.ui.layouts.back().layers, sc, 0, 0);
             renderLayout((int)g.ui.layouts.size() - 1);
             std::vector<uint8_t> a = buf;
-            g.ui.output.antiRing = 1;
+            setScale(g.ui.layouts.back().layers, sc, 1, 0);
             renderLayout((int)g.ui.layouts.size() - 1);
             for (size_t i = 0; i < buf.size(); ++i) maxd[sc / 2] = std::max(maxd[sc / 2], std::fabs((double)buf[i] - a[i]));
         }
         g.ui.layouts.pop_back();
-        g.ui.output.scaler = 0;
-        g.ui.output.antiRing = 0.8f;
         char what[128];
         snprintf(what, sizeof(what), "anti-ringing quita el halo al ampliar (máx. %.0f códigos Lanczos-3, %.0f Lanczos-4)", maxd[0], maxd[1]);
         st.Check(maxd[0] >= 3 && maxd[1] >= 3, what);
     }
 
-    // Pre-enfoque: tiene que cambiar la señal de salida.
+    // Nitidez por capa, medida en la GPU: unas barras sinusoidales al 80 % del límite de la fuente,
+    // ampliadas x2. Sin nitidez Lanczos las deja en ~0,79 de su amplitud; con el preset
+    // Ampliación (nitidez 0,2) deben volver a ~1 sin pasarse. A 1:1 sin nitidez, intactas.
     {
-        g.ui.output.sharpen = 0;
-        renderLayout(4);
-        std::vector<uint8_t> a = buf;
-        g.ui.output.sharpen = 1;
-        renderLayout(4);
-        double maxd = 0;
-        size_t changed = 0;
-        for (size_t i = 0; i < buf.size(); ++i) {
-            double d = std::fabs((double)buf[i] - a[i]);
-            maxd = std::max(maxd, d);
-            changed += d >= 2;
-        }
-        g.ui.output.sharpen = 0;
-        char what[128];
-        snprintf(what, sizeof(what), "pre-enfoque cambia la salida en los bordes (máx. %.0f códigos, %zu muestras)", maxd, changed);
-        st.Check(maxd >= 8 && changed > 1000, what);
+        const float f = 0.4f;  // ciclos por píxel de la fuente
+        std::vector<uint8_t> src((size_t)W * 2 * H);
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                uint8_t* p = &src[(size_t)y * W * 2 + x * 2];
+                p[0] = 128;
+                p[1] = (uint8_t)std::lround(126 + 60 * std::sin(2 * 3.14159265 * f * (x + 0.5)));
+            }
+        auto amplitude = [&](float zoom, int scaler, float sharpen) {
+            {
+                std::lock_guard<std::mutex> lk(g.gpu);
+                g.comp.UploadInput(15, src.data(), W, H, W * 2, false, 0);
+                LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1.0f / zoom, 1.0f / zoom}, {1, 1}, 0};
+                d.scaler = scaler;
+                d.antiRing = 0.8f;
+                d.sharpen = sharpen;
+                RenderOptions o;
+                g.comp.Render({d}, o, buf.data(), RB);
+            }
+            const double fo = f / zoom;  // ciclos por píxel de salida
+            double ss = 0, sc = 0, cc = 0, ys = 0, yc = 0, s1 = 0, c1 = 0, y1 = 0;
+            int n = 0;
+            for (int row : {300, 500, 700})
+                for (int x = 100; x < W - 100; ++x) {
+                    double ph = 2 * 3.14159265 * fo * (x + 0.5), s = std::sin(ph), c = std::cos(ph);
+                    double v = buf[(size_t)row * RB + x * 2 + 1];
+                    ss += s * s; sc += s * c; cc += c * c; ys += v * s; yc += v * c; s1 += s; c1 += c; y1 += v; ++n;
+                }
+            // mínimos cuadrados v = a sin + b cos + k (3x3)
+            double M[3][4] = {{ss, sc, s1, ys}, {sc, cc, c1, yc}, {s1, c1, (double)n, y1}};
+            for (int i = 0; i < 3; ++i)
+                for (int j = i + 1; j < 3; ++j) {
+                    double r = M[j][i] / M[i][i];
+                    for (int k = i; k < 4; ++k) M[j][k] -= r * M[i][k];
+                }
+            double z[3];
+            for (int i = 2; i >= 0; --i) {
+                z[i] = M[i][3];
+                for (int k = i + 1; k < 3; ++k) z[i] -= M[i][k] * z[k];
+                z[i] /= M[i][i];
+            }
+            return std::hypot(z[0], z[1]) / 60.0;
+        };
+        const double a11 = amplitude(1, 0, 0), aL3 = amplitude(2, 0, 0), aL3s = amplitude(2, 0, 0.2f),
+                     aL4s = amplitude(2, 2, 0.2f), aOver = amplitude(2, 0, 1.0f);
+        char what[220];
+        snprintf(what, sizeof(what), "nitidez medida en GPU (80 %% del límite, x2): 1:1 %.2f; Lanczos-3 %.2f; con 0,2 %.2f; "
+                 "Lanczos-4 con 0,2 %.2f; con 1,0 %.2f (realce)", a11, aL3, aL3s, aL4s, aOver);
+        st.Check(std::fabs(a11 - 1) < 0.04 && aL3 < 0.86 && aL3s > 0.92 && aL3s < 1.06 && aL4s > 0.94 && aL4s < 1.08 &&
+                     aOver > 1.15,
+                 what);
     }
 
     // Guardar y restablecer un layout propio
@@ -2194,12 +2418,27 @@ static void RunRenderChecks(SelfTest& st) {
         a.templates.push_back(GridLayout(2, 2, true, {0, 1}));
         a.layouts[0].saved = a.layouts[0].layers;
         a.layouts[1].layers[0].cropLock = false;
+        // presets de escalado: uno propio, uno de serie retocado, una capa con valores propios
+        ScalePreset up;
+        up.id = "u1"; up.name = "Zoom foco B-Cam"; up.s.scaler = 2; up.s.antiRing = 0.6f; up.s.sharpen = 0.35f;
+        a.scalePresets.push_back(up);
+        for (auto& p2 : a.scalePresets)
+            if (p2.id == "ampliacion") p2.s.sharpen = 0.25f;
+        a.layouts[0].layers[0].scale = "u1";
+        a.layouts[1].layers[0].scaleCustom = true;
+        a.layouts[1].layers[0].custom.scaler = 1;
+        a.layouts[1].layers[0].custom.sharpen = 0.15f;
         std::string err2;
         bool ok = SaveConfig(p, a) && LoadConfig(p, b, err2);
+        const ScalePreset* bu = ok ? FindScalePreset(b, "u1") : nullptr;
+        const ScalePreset* ba = ok ? FindScalePreset(b, "ampliacion") : nullptr;
         bool same = ok && b.layouts.size() == a.layouts.size() && b.templates.size() == a.templates.size() &&
-                    !b.layouts[1].layers[0].cropLock && b.layouts[0].saved.size() == a.layouts[0].saved.size();
+                    !b.layouts[1].layers[0].cropLock && b.layouts[0].saved.size() == a.layouts[0].saved.size() &&
+                    bu && bu->name == "Zoom foco B-Cam" && bu->s.scaler == 2 && std::fabs(bu->s.sharpen - 0.35f) < 1e-3f &&
+                    ba && ba->builtin && std::fabs(ba->s.sharpen - 0.25f) < 1e-3f && b.scalePresets.size() == a.scalePresets.size();
         for (size_t i = 0; same && i < a.layouts.size(); ++i) same = SameLayers(a.layouts[i].layers, b.layouts[i].layers);
-        st.Check(same, ok ? "configuración: guardar y leer conserva layouts, plantillas y recortes" : ("configuración: error al leer: " + err2).c_str());
+        st.Check(same, ok ? "configuración: guardar y leer conserva layouts, plantillas, recortes y presets de escalado"
+                          : ("configuración: error al leer: " + err2).c_str());
     }
 
     float cell[4] = {1.4f, -0.3f, 0.5f, 0.5f};
@@ -2252,6 +2491,7 @@ static const Scene kScenes[] = {
     {1000, 640, 1, 2, false, -1, true, true, -1, "e_ventana_minima.ppm"},
     {1280, 720, 3, 0, false, 3, true, true, -3, "f_calidad_salida.ppm"},
     {1280, 720, 0, 1, false, -1, true, true, -4, "h_tres_entradas_abiertas.ppm"},
+    {1280, 900, 0, 1, true, -1, true, true, -5, "i_escalado_capa.ppm"},
     {1280, 720, 0, -1, false, -1, true, true, -2, "g_renombrar.ppm"},
 };
 static const int kSceneCount = (int)(sizeof(kScenes) / sizeof(kScenes[0]));
@@ -2302,6 +2542,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     if (!LoadConfig(g.cfgPath, g.ui, err) || !st.dir.empty()) {
         g.ui = AppConfig();
         g.ui.layouts = DefaultLayouts();
+        EnsureScalePresets(g.ui);
         if (!g.demo) {  // de inicio, una entrada lista para elegir su conector
             g.ui.inputs[0] = InputConfig();
             g.editing.insert(0);
@@ -2433,10 +2674,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
                 for (auto& [s, ic] : g.ui.inputs) g.editing.insert(s);
             if (sc.edit == -2) g.renameIdx = sc.layout;  // diálogo de renombrar
             g.openQuality = sc.edit == -3 ? 1 : 0;       // apartado de calidad de salida
+            g.scaleEditOpen = sc.edit == -5;              // ajustes de escalado de la capa
             if (sc.crop) {  // la capa de delante del side by side, recortando su mitad izquierda
                 LayerConfig& l = g.ui.layouts[sc.layout].layers[sc.sel];
                 l.cropMode = 2;
                 l.crop[0] = 0; l.crop[1] = 0; l.crop[2] = 960; l.crop[3] = 1080;
+                if (sc.edit == -5) { l.crop[0] = 120; l.crop[1] = 120; l.crop[2] = 480; l.crop[3] = 270; }  // zoom x2
             }
             if (sc.out != g.ui.output.device) {
                 g.ui.output.device = sc.out;

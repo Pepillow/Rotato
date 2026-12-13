@@ -48,6 +48,16 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
             l.cropLock = false;
         } else if (tok == "cropoff") {
             l.cropOn = false;
+        } else if (tok.rfind("scale=", 0) == 0) {
+            l.scale = tok.substr(6);
+        } else if (tok.rfind("scalecustom=", 0) == 0) {
+            std::string v2 = tok.substr(12);
+            for (auto& ch : v2) if (ch == ',') ch = ' ';
+            std::istringstream cs(v2);
+            std::string sc;
+            if (!(cs >> sc >> l.custom.antiRing >> l.custom.sharpen)) { err = "escalado mal formado: " + tok; return false; }
+            l.custom.scaler = sc == "pixel" ? 1 : sc == "lanczos4" ? 2 : 0;
+            l.scaleCustom = true;
         } else if (tok == "fit") l.fit = FitMode::Fit;
         else if (tok == "fill") l.fit = FitMode::Fill;
         else if (tok == "stretch") l.fit = FitMode::Stretch;
@@ -83,6 +93,13 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             } else if (section == "input") {
                 if (sectionId < 0) { err = "línea " + std::to_string(lineNo) + ": [input N] necesita número"; return false; }
                 c.inputs[sectionId];
+            } else if (section == "scale_preset") {  // [scale_preset id]
+                std::istringstream ps(line.substr(1, line.size() - 2));
+                std::string s0, id;
+                ps >> s0 >> id;
+                ScalePreset p;
+                p.id = Lower(id);
+                c.scalePresets.push_back(p);
             }
             continue;
         }
@@ -96,16 +113,8 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             else if (key == "connector") c.output.conn = val;
             else if (key == "mode") c.output.mode = Lower(val);
             else if (key == "preroll") c.output.preroll = std::max(1, atoi(val.c_str()));
-            else if (key == "sharpen") c.output.sharpen = std::clamp((float)atof(val.c_str()), 0.0f, 2.0f);
             else if (key == "bits") c.output.tenBit = atoi(val.c_str()) != 8;
-            else if (key == "antiring") c.output.antiRing = std::clamp((float)atof(val.c_str()), 0.0f, 1.0f);
-            else if (key == "scaler") {
-                std::string v = Lower(val);
-                if (v == "lanczos") c.output.scaler = 0;
-                else if (v == "pixel") c.output.scaler = 1;
-                else if (v == "lanczos4") c.output.scaler = 2;
-                else { err = "línea " + std::to_string(lineNo) + ": scaler debe ser lanczos, lanczos4 o pixel"; return false; }
-            }
+            // sharpen / antiring / scaler: de versiones anteriores (ahora van por capa); se ignoran
         } else if (section == "input") {
             InputConfig& in = c.inputs[sectionId];
             if (key == "device") in.device = atoi(val.c_str());
@@ -133,6 +142,12 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
                 if (!ParseLayer(val, l, e)) { err = "línea " + std::to_string(lineNo) + ": " + e; return false; }
                 (key == "layer" ? L.layers : L.saved).push_back(l);
             }
+        } else if (section == "scale_preset") {
+            ScalePreset& p = c.scalePresets.back();
+            if (key == "name") p.name = val;
+            else if (key == "scaler") { std::string v = Lower(val); p.s.scaler = v == "pixel" ? 1 : v == "lanczos4" ? 2 : 0; }
+            else if (key == "antiring") p.s.antiRing = std::clamp((float)atof(val.c_str()), 0.0f, 1.0f);
+            else if (key == "sharpen") p.s.sharpen = std::clamp((float)atof(val.c_str()), 0.0f, 1.0f);
         } else if (section == "general") {
             if (key == "start_layout") c.startLayout = std::max(0, atoi(val.c_str()) - 1);
             else if (key == "autopreview") c.autoPreview = atoi(val.c_str()) != 0;
@@ -150,6 +165,11 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             if (l.id <= 0) l.id = NextLayerId(L);
     }
     if (c.startLayout >= (int)c.layouts.size()) c.startLayout = 0;
+    // Presets de escalado: se descartan los mal formados y se añaden los de serie que falten.
+    c.scalePresets.erase(std::remove_if(c.scalePresets.begin(), c.scalePresets.end(),
+                                        [](const ScalePreset& p) { return p.id.empty(); }),
+                         c.scalePresets.end());
+    EnsureScalePresets(c);
     cfg = c;
     return true;
 }
@@ -209,6 +229,7 @@ bool PlaceLayer(const LayerConfig& layer, const InputConfig& input,
     float destT = swap ? o.dest[2] : o.dest[3];
     o.kscale[0] = std::max(1.0f, crop[2] * srcW / destS);
     o.kscale[1] = std::max(1.0f, crop[3] * srcH / destT);
+    o.zoom = 0.5f * (destS / (crop[2] * srcW) + destT / (crop[3] * srcH));
     return true;
 }
 
@@ -224,10 +245,12 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     fprintf(f, "[general]\nstart_layout = %d\nautopreview = %d\nreleased =", c.startLayout + 1, c.autoPreview ? 1 : 0);
     for (int d : c.released) fprintf(f, " %d", d);
     fprintf(f, "\n\n");
-    const char* scaler = c.output.scaler == 1 ? "pixel" : c.output.scaler == 2 ? "lanczos4" : "lanczos";
-    fprintf(f, "[output]\ndevice = %d\nconnector = %s\nmode = %s\npreroll = %d\nsharpen = %.2f\nscaler = %s\nantiring = %.2f\nbits = %d\n\n",
-            c.output.device, c.output.conn.c_str(), c.output.mode.c_str(), c.output.preroll, c.output.sharpen, scaler, c.output.antiRing,
-            c.output.tenBit ? 10 : 8);
+    fprintf(f, "[output]\ndevice = %d\nconnector = %s\nmode = %s\npreroll = %d\nbits = %d\n\n",
+            c.output.device, c.output.conn.c_str(), c.output.mode.c_str(), c.output.preroll, c.output.tenBit ? 10 : 8);
+    auto scalerName = [](int s) { return s == 1 ? "pixel" : s == 2 ? "lanczos4" : "lanczos"; };
+    for (auto& p : c.scalePresets)
+        fprintf(f, "[scale_preset %s]\nname = %s\nscaler = %s\nantiring = %.2f\nsharpen = %.3f\n\n", p.id.c_str(),
+                p.name.c_str(), scalerName(p.s.scaler), p.s.antiRing, p.s.sharpen);
     for (auto& [id, in] : c.inputs) {
         fprintf(f, "[input %d]\ndevice = %d\n", id, in.device);
         if (!in.conn.empty()) fprintf(f, "connector = %s\n", in.conn.c_str());
@@ -242,6 +265,10 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (l.cropMode == 2) fprintf(f, " croppx=%.1f,%.1f,%.1f,%.1f", l.crop[0], l.crop[1], l.crop[2], l.crop[3]);
         if (!l.cropLock) fprintf(f, " free");
         if (l.cropMode && !l.cropOn) fprintf(f, " cropoff");
+        if (l.scale != "auto") fprintf(f, " scale=%s", l.scale.c_str());
+        if (l.scaleCustom)
+            fprintf(f, " scalecustom=%s,%.2f,%.3f", l.custom.scaler == 1 ? "pixel" : l.custom.scaler == 2 ? "lanczos4" : "lanczos",
+                    l.custom.antiRing, l.custom.sharpen);
         fprintf(f, "\n");
     };
     auto writeLayout = [&](const char* section, const LayoutConfig& L) {
@@ -302,6 +329,10 @@ bool SameLayers(const std::vector<LayerConfig>& a, const std::vector<LayerConfig
     for (size_t i = 0; i < a.size(); ++i) {
         const LayerConfig &p = a[i], &q = b[i];
         if (p.input != q.input || p.rotation != q.rotation || p.fit != q.fit || p.cropMode != q.cropMode || p.cropOn != q.cropOn) return false;
+        if (p.scale != q.scale || p.scaleCustom != q.scaleCustom) return false;
+        if (p.scaleCustom && (p.custom.scaler != q.custom.scaler || !eq(p.custom.antiRing, q.custom.antiRing, 1e-3f) ||
+                              !eq(p.custom.sharpen, q.custom.sharpen, 1e-3f)))
+            return false;
         for (int k = 0; k < 4; ++k) {
             if (!eq(p.cell[k], q.cell[k], 1e-4f)) return false;
             if (p.cropMode && !eq(p.crop[k], q.crop[k], p.cropMode == 2 ? 0.5f : 1e-4f)) return false;
@@ -355,4 +386,79 @@ std::vector<LayoutConfig> DefaultLayouts() {
     std::vector<LayoutConfig> v;
     for (int k = 0; k < PresetCount(); ++k) v.push_back(PresetLayout(k));
     return v;
+}
+
+// ---------------------------------------------------------------- presets de escalado
+// Valores medidos simulando el filtro de Rotato (respuesta en frecuencia de senos a distintas
+// frecuencias, ampliando y reduciendo de x0,5 a x3):
+//  - Al ampliar, Lanczos pierde detalle solo en el tramo más fino (al 80 % del límite de la
+//    fuente queda en 0,79). Nitidez 0,2 la deja plana (0,97-1,03) sin pasarse; Lanczos-4
+//    llega un poco más arriba (1,01 al 80 %).
+//  - Al reducir, el filtro antialiasing pierde algo en el último tramo: 0,1 lo compensa.
+//  - A 1:1 no se pierde nada: cualquier nitidez exagera (hasta 1,2), así que va a cero.
+//  - El anti-ringing deja el halo de un borde fuerte en un 2 % (sin él, un 9 %).
+std::vector<ScalePreset> BuiltinScalePresets() {
+    std::vector<ScalePreset> v;
+    auto add = [&](const char* id, const char* name, int scaler, float ar, float sh) {
+        ScalePreset p;
+        p.id = id;
+        p.name = name;
+        p.s.scaler = scaler;
+        p.s.antiRing = ar;
+        p.s.sharpen = sh;
+        p.builtin = true;
+        v.push_back(p);
+    };
+    add("neutro", "Neutro (1:1)", 0, 0.8f, 0.0f);
+    add("reduccion", "Reducción", 0, 0.8f, 0.1f);
+    add("ampliacion", "Ampliación", 2, 0.8f, 0.2f);
+    add("pixel", "Píxel exacto", 1, 0.0f, 0.0f);
+    return v;
+}
+
+void EnsureScalePresets(AppConfig& c) {
+    std::vector<ScalePreset> out;
+    for (const ScalePreset& b : BuiltinScalePresets()) {
+        ScalePreset p = b;
+        for (const ScalePreset& q : c.scalePresets)
+            if (q.id == b.id) { p.s = q.s; break; }  // de serie, con los ajustes del usuario
+        out.push_back(p);
+    }
+    for (const ScalePreset& q : c.scalePresets) {
+        bool builtin = false;
+        for (const ScalePreset& b : out)
+            if (b.id == q.id) builtin = true;
+        if (!builtin) {
+            ScalePreset p = q;
+            p.builtin = false;
+            if (p.name.empty()) p.name = p.id;
+            out.push_back(p);
+        }
+    }
+    c.scalePresets = out;
+}
+
+const ScalePreset* FindScalePreset(const AppConfig& c, const std::string& id) {
+    for (const ScalePreset& p : c.scalePresets)
+        if (p.id == id) return &p;
+    return nullptr;
+}
+
+const char* AutoScalePresetId(float zoom) {
+    if (zoom > 1.03f) return "ampliacion";
+    if (zoom < 0.97f) return "reduccion";
+    return "neutro";
+}
+
+ScaleSettings ResolveScale(const AppConfig& c, const LayerConfig& l, float zoom, std::string* usedId) {
+    if (l.scaleCustom) {
+        if (usedId) usedId->clear();
+        return l.custom;
+    }
+    std::string id = l.scale == "auto" || !FindScalePreset(c, l.scale) ? AutoScalePresetId(zoom) : l.scale;
+    if (usedId) *usedId = id;
+    if (const ScalePreset* p = FindScalePreset(c, id)) return p->s;
+    for (const ScalePreset& b : BuiltinScalePresets())
+        if (b.id == id) return b.s;
+    return ScaleSettings();
 }

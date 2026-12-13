@@ -131,6 +131,9 @@ float4 PSDecodeR210(float4 pos : SV_Position) : SV_Target {
 //    halos en bordes de alto contraste sin inventar detalle.
 //  - Píxel exacto: vecino más próximo. Ideal para factores enteros (1080->2160):
 //    cada píxel se convierte en un bloque 2x2, sin interpolación.
+//  - Nitidez (por capa): compensa la pérdida de detalle del propio escalado, integrada en el
+//    núcleo: K(u) = (1+s1-s2) L(u) - s1/2 (L(u-1)+L(u+1)) + s2/2 (L(u-2)+L(u+2)), con s2 = 0,4 s1,
+//    en unidades del núcleo. Sube sobre todo el tramo más fino, que es donde Lanczos pierde.
 Texture2D<float4> gSrc : register(t0);
 cbuffer LayerCB : register(b0) {
     float4 gDest;     // x y w h en píxeles de salida
@@ -140,7 +143,7 @@ cbuffer LayerCB : register(b0) {
     int    gRotation; // 0 / 90 / 180 / 270 (horario)
     int    gScaler;   // 0 = Lanczos-3, 1 = píxel exacto, 2 = Lanczos-4
     float  gAntiRing; // 0..1
-    float  gPad1;
+    float  gSharpen;  // 0..1, nitidez de la capa (s1)
 };
 
 // Sinc con ventana de Lanczos de orden a (a = 3: 6 taps por eje; a = 4: 8 taps).
@@ -150,6 +153,15 @@ float Lanczos(float x, float a) {
     if (x >= a) return 0.0;
     float px = 3.14159265 * x;
     return a * sin(px) * sin(px / a) / (px * px);
+}
+
+// Núcleo con la nitidez integrada (ver arriba). Suma 1 igual que Lanczos.
+float Kernel(float u, float a, float s1) {
+    float k = Lanczos(u, a);
+    if (s1 <= 0.0) return k;
+    float s2 = 0.4 * s1;
+    return (1.0 + s1 - s2) * k - 0.5 * s1 * (Lanczos(u - 1.0, a) + Lanczos(u + 1.0, a)) +
+           0.5 * s2 * (Lanczos(u - 2.0, a) + Lanczos(u + 2.0, a));
 }
 
 float4 PSLayer(float4 pos : SV_Position) : SV_Target {
@@ -170,18 +182,18 @@ float4 PSLayer(float4 pos : SV_Position) : SV_Target {
     }
 
     float A = gScaler == 2 ? 4.0 : 3.0;
-    float2 r = A * gKScale;
+    float2 r = (A + (gSharpen > 0.0 ? 2.0 : 0.0)) * gKScale;
     int2 lo = int2(floor(sp - r));
     int2 hi = min(int2(ceil(sp + r)), lo + 63);          // tope de seguridad
 
     float3 acc = 0;
     float wsum = 0;
     [loop] for (int y = lo.y; y <= hi.y; ++y) {
-        float wy = Lanczos((y + 0.5 - sp.y) / gKScale.y, A);
+        float wy = Kernel((y + 0.5 - sp.y) / gKScale.y, A, gSharpen);
         if (wy == 0.0) continue;
         int yy = clamp(y, lim0.y, lim1.y);
         [loop] for (int x = lo.x; x <= hi.x; ++x) {
-            float w = wy * Lanczos((x + 0.5 - sp.x) / gKScale.x, A);
+            float w = wy * Kernel((x + 0.5 - sp.x) / gKScale.x, A, gSharpen);
             int xx = clamp(x, lim0.x, lim1.x);
             acc += w * gSrc.Load(int3(xx, yy, 0)).rgb;
             wsum += w;
@@ -189,7 +201,9 @@ float4 PSLayer(float4 pos : SV_Position) : SV_Target {
     }
     float3 c = acc / max(wsum, 1e-5);
 
-    // Anti-ringing (solo al ampliar): limita al rango de los 4 píxeles vecinos.
+    // Anti-ringing (solo al ampliar): limita al rango de los 4 píxeles vecinos, con un margen
+    // proporcional a la nitidez para no deshacerla (el realce de una textura es pequeño frente
+    // al contraste local; el halo de un borde fuerte sigue limitado).
     if (gAntiRing > 0.0 && gKScale.x <= 1.0 && gKScale.y <= 1.0) {
         int2 b = int2(floor(sp - 0.5));
         float3 n0 = gSrc.Load(int3(clamp(b,              lim0, lim1), 0)).rgb;
@@ -198,13 +212,14 @@ float4 PSLayer(float4 pos : SV_Position) : SV_Target {
         float3 n3 = gSrc.Load(int3(clamp(b + int2(1, 1), lim0, lim1), 0)).rgb;
         float3 mn = min(min(n0, n1), min(n2, n3));
         float3 mx = max(max(n0, n1), max(n2, n3));
-        c = lerp(c, clamp(c, mn, mx), gAntiRing);
+        float3 e = 0.5 * gSharpen * (mx - mn);
+        c = lerp(c, clamp(c, mn - e, mx + e), gAntiRing);
     }
     return float4(c, 1);
 }
 
 // ---------------------------------------------------------------- codificar
-// Composición RGB -> UYVY 8 bits Rec.709 rango legal, con pre-enfoque opcional.
+// Composición RGB -> UYVY 8 bits Rec.709 rango legal (gSharpen: realce global, hoy sin uso: 0).
 Texture2D<float4> gComp : register(t0);
 cbuffer EncodeCB : register(b0) {
     int2  gOutSize;
@@ -270,7 +285,7 @@ float4 PSEncodeV210(float4 pos : SV_Position) : SV_Target {
     return float4(round(v) / 1023.0, 0);
 }
 
-// Vista previa para la interfaz: exactamente lo que sale (con el pre-enfoque), en RGB.
+// Vista previa para la interfaz: exactamente lo que sale, en RGB.
 float4 PSPreview(float4 pos : SV_Position) : SV_Target {
     return float4(saturate(Sharpened(int2(pos.xy))), 1);
 }

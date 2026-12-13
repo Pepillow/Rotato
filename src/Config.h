@@ -15,6 +15,24 @@ struct InputConfig {
 
 enum class FitMode { Fit, Fill, Stretch };
 
+// Escalado de una capa: filtro, anti-ringing y nitidez.
+//  scaler: 0 = Lanczos-3, 1 = píxel exacto, 2 = Lanczos-4.
+//  sharpen: compensación de la pérdida de detalle del escalado, integrada en el filtro
+//  (0 = ninguna; 0,2 deja plana la respuesta al ampliar, medido; más allá, realza).
+struct ScaleSettings {
+    int scaler = 0;
+    float antiRing = 0.8f;
+    float sharpen = 0.0f;
+};
+
+// Preset de escalado. Los de serie tienen id fijo; los del usuario, "u1", "u2"...
+// Las capas guardan el id: si se cambia un preset, cambian todas las capas que lo usan.
+struct ScalePreset {
+    std::string id, name;
+    ScaleSettings s;
+    bool builtin = false;
+};
+
 struct LayerConfig {
     int input = 0;                 // id de la entrada ([input N])
     float cell[4] = {0, 0, 1, 1};  // celda en coordenadas normalizadas de la salida
@@ -27,6 +45,11 @@ struct LayerConfig {
     int id = 0;                    // número fijo de la capa dentro del layout ("Capa 3"), da su color
     bool cropLock = true;          // el recorte mantiene la proporción de la imagen (zoom sin deformar)
     bool cropOn = true;            // recorte activo (al desactivarlo se recuerda para volver a activarlo)
+    // Escalado: preset ("auto" = según cuánto se amplía o reduce la capa) y, si se ha tocado a
+    // mano, valores propios de esta capa.
+    std::string scale = "auto";
+    bool scaleCustom = false;
+    ScaleSettings custom;
 };
 
 struct LayoutConfig {
@@ -44,9 +67,6 @@ struct OutputConfig {
     std::string conn;              // identificador estable del conector
     std::string mode = "auto";     // "auto" = misma cadencia/formato que la primera entrada
     int preroll = 2;               // fotogramas en cola en la tarjeta (2 = baja latencia)
-    float sharpen = 0.0f;          // pre-enfoque 0..2 (para monitores 4K que reciben 1080)
-    int scaler = 0;                // 0 = Lanczos-3, 1 = píxel exacto, 2 = Lanczos-4
-    float antiRing = 0.8f;         // 0..1
     bool tenBit = true;            // entrada y salida en 10 bits (v210)
 };
 
@@ -58,7 +78,18 @@ struct AppConfig {
     int startLayout = 0;
     bool autoPreview = true;       // capturar los conectores libres para ver su imagen
     std::vector<int> released;     // conectores que el usuario ha liberado
+    std::vector<ScalePreset> scalePresets;  // de serie (quizá ajustados) y del usuario
 };
+
+// Presets de escalado de serie, con sus valores de fábrica.
+std::vector<ScalePreset> BuiltinScalePresets();
+// Añade los presets de serie que falten (configuración nueva o antigua).
+void EnsureScalePresets(AppConfig& c);
+const ScalePreset* FindScalePreset(const AppConfig& c, const std::string& id);
+// Id del preset que usa "Automático" para una capa ampliada o reducida 'zoom' veces.
+const char* AutoScalePresetId(float zoom);
+// Ajustes efectivos de una capa; 'usedId' recibe el preset aplicado ("" si son propios).
+ScaleSettings ResolveScale(const AppConfig& c, const LayerConfig& l, float zoom, std::string* usedId = nullptr);
 
 // Geometría de la plantilla k aplicada a 'n' capas (para crear y para restablecer).
 LayoutConfig PresetLayout(int k);
@@ -86,6 +117,7 @@ struct LayerPlacement {
     float dest[4];   // x y w h en píxeles de salida (enteros)
     float crop[4];   // recorte normalizado final de la fuente
     float kscale[2]; // píxeles de fuente por píxel de destino en ejes s,t (>=1 cuando se reduce)
+    float zoom;      // cuánto se amplía (>1) o reduce (<1) la imagen, media de los dos ejes
     int rotation;
 };
 

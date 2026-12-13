@@ -12,12 +12,13 @@ struct LayerDraw {
     float crop[4];
     float kscale[2];
     int rotation;
+    int scaler = 0;        // 0 = Lanczos-3, 1 = píxel exacto, 2 = Lanczos-4
+    float antiRing = 0.8f; // 0..1
+    float sharpen = 0;     // nitidez de la capa (compensación del escalado), 0..1
 };
 
 struct RenderOptions {
-    float sharpen = 0;   // pre-enfoque 0..2
-    int scaler = 0;      // 0 = Lanczos-3 + anti-ringing, 1 = píxel exacto
-    float antiRing = 0.8f;
+    float sharpen = 0;   // realce global de la salida (sin uso: la nitidez va por capa)
 };
 
 class Compositor {
@@ -42,7 +43,7 @@ public:
 
     ID3D11Device* Device() const { return dev_; }
     ID3D11DeviceContext* Context() const { return ctx_; }
-    ID3D11ShaderResourceView* OutputSRV() const { return previewSRV_; }  // con pre-enfoque, como sale
+    ID3D11ShaderResourceView* OutputSRV() const { return previewSRV_; }  // como sale
     ID3D11ShaderResourceView* InputSRV(int slot) const { return HasInput(slot) ? inputs_[slot].rgbSRV : nullptr; }
     int OutputWidth() const { return outW_; }
     int OutputHeight() const { return outH_; }
