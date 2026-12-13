@@ -968,7 +968,7 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
                 cellRect(l, a, b);
                 if (!SlotHasConnector(l.input)) {
                     dl->AddRectFilled(a, b, Alpha(col, 24));
-                    const char* t = g.ui.inputs.count(l.input) ? "sin conector" : "entrada no creada";
+                    const char* t = g.ui.inputs.count(l.input) ? "sin conector" : "sin entrada";
                     ImVec2 ts = ImGui::CalcTextSize(t);
                     dl->AddText(ImVec2((a.x + b.x - ts.x) / 2, (a.y + b.y - ts.y) / 2), Alpha(col, 170), t);
                 }
@@ -2072,6 +2072,21 @@ static void RunRenderChecks(SelfTest& st) {
         snprintf(what, sizeof(what), "niveles YUV: Vídeo con recorte=%d (-1), Full con negros=%d (+1), "
                  "cámara con superblancos=%d (nunca +1), Full con negros levantados=%d (nunca -1)", v, f, cam, fl);
         st.Check(v == -1 && f == 1 && cam != 1 && fl != -1, what);
+
+        // Profundidad del contenido: degradado de 10 bits -> 10; el mismo en 8 bits metido en 10
+        // (con ceros o escalado x1023/255) -> 8.
+        auto ramp = [&](int mode) {
+            fill([&](int x, int y) {
+                double val = 64 + 876.0 * x / (W - 1) * (0.6 + 0.4 * y / H);
+                if (mode == 0) return (int)std::lround(val);
+                int v8 = (int)std::lround(val / 4.0);
+                return mode == 1 ? v8 << 2 : (int)std::lround(v8 * 1023.0 / 255.0);
+            });
+            return AnalyzeFrame(in.data(), W, H, RB10, 1).bits;
+        };
+        int b10 = ramp(0), b8z = ramp(1), b8s = ramp(2);
+        snprintf(what, sizeof(what), "profundidad del contenido YUV: 10 bits=%d, 8 bits con ceros=%d, 8 bits escalado=%d", b10, b8z, b8s);
+        st.Check(b10 == 10 && b8z == 8 && b8s == 8, what);
 
         g.comp.SetOutputSize(W, H, false, e);
         auto white = [&](int code, bool full) {

@@ -303,31 +303,18 @@ HRESULT InputDevice::VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame, IDe
     FrameAccess acc(frame, false);
     if (!acc.Bytes()) return S_OK;
 
-    // Profundidad real del contenido: un origen de 8 bits llega por SDI con los dos bits
-    // bajos de cada muestra a cero. Se mide de vez en cuando sobre unas cuantas líneas.
-    int measured = 0;
-    if (fmt == 1 && (status_.frames % 25) == 0) {
-        const uint8_t* p = acc.Bytes();
-        size_t lsb = 0, total = 0;
-        for (int y = 0; y < h; y += 32) {
-            const uint32_t* row = (const uint32_t*)(p + (size_t)y * rb);
-            for (int i = 0; i < rb / 4; ++i) {
-                uint32_t v = row[i];
-                lsb += ((v & 3) != 0) + (((v >> 10) & 3) != 0) + (((v >> 20) & 3) != 0);
-                total += 3;
-            }
-        }
-        if (total) measured = (lsb * 1000 / total) >= 5 ? 10 : 8;  // >0,5 % de muestras con bits bajos
+    // Profundidad real del contenido y niveles Full/Vídeo (ver Levels.h). Se mide de vez en cuando.
+    int guess = 2, measured = 0;  // 2 = no medido en este cuadro
+    if ((status_.frames % 25) == 0) {
+        FrameLevels fl = AnalyzeFrame(acc.Bytes(), w, h, (int)rb, fmt);
+        guess = fl.levels;
+        measured = fl.bits;
     }
-
-    // ¿Niveles Full o de Vídeo? (ver Levels.h). Se mide de vez en cuando.
-    int guess = 2;  // 2 = no medido en este cuadro
-    if ((status_.frames % 25) == 0) guess = GuessLevels(acc.Bytes(), w, h, (int)rb, fmt);
 
     std::lock_guard<std::mutex> lk(mtx_);
     // Un veredicto se mantiene unas 12 mediciones (≈12 s a 25p) aunque el plano deje de delatarlo
     // (un plano oscuro tras uno con el fuego recortado); un veredicto contrario lo sustituye.
-    if (fmt != fmt_) { levelGuess_ = 0; levelAge_ = 0; }  // cambio de formato: empezar de cero
+    if (fmt != fmt_) { levelGuess_ = 0; levelAge_ = 0; status_.contentBits = 0; }  // cambio de formato: de cero
     if (guess == 1 || guess == -1) { levelGuess_ = guess; levelAge_ = 0; }
     else if (guess == 0 && levelGuess_ != 0 && ++levelAge_ > 12) levelGuess_ = 0;
     status_.looksFull = levelGuess_ == 1;

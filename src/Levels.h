@@ -115,10 +115,40 @@ inline int ClassifyYuv(const YuvHist& H) {
     return PileAt(H.rgb, 934, 944, 870, 925, 2.5, 0.0015) || PileAt(L, 937, 940, 880, 930) || PileAt(L, 64, 67, 70, 120) ? -1 : 0;
 }
 
-// fmt: 0 UYVY 8 bits, 1 v210, 2 r210.
-inline int GuessLevels(const uint8_t* p, int w, int h, int rb, int fmt) {
-    if (fmt == 2) return ClassifyRgb(HistR210(p, w, h, rb));
-    if (fmt == 1) return ClassifyYuv(HistV210(p, w, h, rb));
-    return ClassifyYuv(HistUYVY(p, w, h, rb));
+// Profundidad real del contenido: 8, 10 o 0 si no se puede saber.
+// Un contenido de 8 bits metido en una señal de 10 solo usa uno de cada cuatro códigos, sea cual sea
+// la conversión (añadir dos ceros, escalar x1023/255 o repetir bits): nunca hay dos códigos
+// consecutivos ocupados. Un contenido de 10 bits con degradados o ruido sí los tiene.
+inline int ContentBits(const LevelHist& H) {
+    int used = 0, adj = 0;
+    for (int c = 1; c < 1022; ++c)
+        if (H.h[c]) {
+            ++used;
+            adj += H.h[c + 1] != 0;
+        }
+    if (used < 32) return 0;  // imagen con muy pocos valores (barras, plano liso): no se sabe
+    const double f = (double)adj / used;
+    return f < 0.08 ? 8 : f > 0.35 ? 10 : 0;
 }
+
+struct FrameLevels {
+    int levels = 0;  // +1 Full, -1 Vídeo, 0 no se sabe
+    int bits = 0;    // 8, 10 o 0
+};
+
+// fmt: 0 UYVY 8 bits, 1 v210, 2 r210.
+inline FrameLevels AnalyzeFrame(const uint8_t* p, int w, int h, int rb, int fmt) {
+    FrameLevels r;
+    if (fmt == 2) {
+        LevelHist H = HistR210(p, w, h, rb);
+        r.levels = ClassifyRgb(H);
+        r.bits = ContentBits(H);
+    } else {
+        YuvHist H = fmt == 1 ? HistV210(p, w, h, rb) : HistUYVY(p, w, h, rb);
+        r.levels = ClassifyYuv(H);
+        r.bits = fmt == 1 ? ContentBits(H.luma) : 0;
+    }
+    return r;
+}
+inline int GuessLevels(const uint8_t* p, int w, int h, int rb, int fmt) { return AnalyzeFrame(p, w, h, rb, fmt).levels; }
 inline int GuessRgbLevels(const uint8_t* p, int w, int h, int rb) { return GuessLevels(p, w, h, rb, 2); }
