@@ -62,7 +62,7 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
             l.scaleCustom = true;
         } else if (tok == "fit" || tok == "fill" || tok == "stretch") {
             l.fit = FitMode::Fit;  // siempre "encajar entera" (llenar se hace con el recorte)
-        else { err = "opción de capa desconocida: " + tok; return false; }
+        } else { err = "opción de capa desconocida: " + tok; return false; }
     }
     return true;
 }

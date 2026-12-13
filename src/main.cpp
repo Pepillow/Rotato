@@ -1603,7 +1603,6 @@ static void RightPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     struct PopW { ~PopW() { ImGui::PopItemWidth(); } } popw;
     const ImGuiStyle& st = ImGui::GetStyle();
     const float full = ImGui::GetContentRegionAvail().x;
-    const float b3 = (full - st.ItemSpacing.x * 2) / 3;
     LayoutConfig* L = CurrentLayout();
     if (!L) return;
 
