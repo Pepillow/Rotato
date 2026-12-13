@@ -992,10 +992,17 @@ static void EditorPanel(std::vector<ID3D11ShaderResourceView*>& refs) {
     ImGui::Checkbox("Imantar a rejilla", &g.snap);
     ImGui::SameLine();
     ImGui::Checkbox("Lupa 200 %", &g.loupe);
-    ImGui::SameLine();
-    ImGui::TextDisabled("  Clic: seleccionar  ·  Arrastrar: mover  ·  Bordes: tamaño  ·  Supr: borrar  ·  1-9: layout");
     std::string info = std::to_string(ow) + "×" + std::to_string(oh);
     float iw = ImGui::CalcTextSize(info.c_str()).x;
+    {  // atajos, solo si caben sin pisar la resolución
+        const char* longH = "Clic: seleccionar  ·  Arrastrar: mover  ·  Bordes: tamaño  ·  Supr: borrar  ·  1-9: layout";
+        const char* shortH = "Supr: borrar  ·  1-9: layout";
+        ImGui::SameLine();
+        float room = (p0.x + size.x - iw - 20) - ImGui::GetCursorScreenPos().x;
+        if (ImGui::CalcTextSize(longH).x < room) ImGui::TextDisabled("%s", longH);
+        else if (ImGui::CalcTextSize(shortH).x < room) ImGui::TextDisabled("%s", shortH);
+        else ImGui::NewLine();
+    }
     ImGui::SameLine(p0.x + size.x - ImGui::GetWindowPos().x - iw);
     ImGui::TextDisabled("%s", info.c_str());
 }
@@ -1810,8 +1817,8 @@ static const Scene kScenes[] = {
     {1600, 900, 0, 1, true, 3, true, true, -1, "c_recorte.ppm"},
     {1600, 900, 3, -1, false, -1, false, false, -1, "d_sin_paneles.ppm"},
     {1000, 640, 1, 2, false, -1, true, true, -1, "e_ventana_minima.ppm"},
-    {1280, 720, 0, -1, false, -1, true, true, -2, "f_renombrar.ppm"},
-    {1280, 720, 3, 0, false, 3, true, true, -3, "g_calidad_salida.ppm"},
+    {1280, 720, 3, 0, false, 3, true, true, -3, "f_calidad_salida.ppm"},
+    {1280, 720, 0, -1, false, -1, true, true, -2, "g_renombrar.ppm"},
 };
 static const int kSceneCount = (int)(sizeof(kScenes) / sizeof(kScenes[0]));
 
