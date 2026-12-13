@@ -13,6 +13,10 @@ std::string HdEquivalentKey(const std::string& key) {
     return key;
 }
 
+#ifndef ROTATO_WITH_DECKLINK
+std::string EnumerateDeckLink(ConnectorList&) { return ""; }
+#endif
+
 #ifndef ROTATO_WITH_AJA
 std::string EnumerateAja(ConnectorList&) { return ""; }
 int CleanStaleAja() { return 0; }

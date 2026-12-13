@@ -33,7 +33,8 @@ Fonts SystemFonts();
 // ---- ventana principal con ImGui
 // Crea la ventana y los backends de ImGui (el contexto de ImGui ya debe existir).
 bool CreateMainWindow(int w, int h, bool maximized, Compositor& comp, std::string& err);
-float WindowDpi();                    // escala de la pantalla (1 = 100 %)
+float WindowDpi();                    // escala de la interfaz (1 = 100 %)
+float FontRasterScale();              // resolución a la que dibujar las fuentes (2 en Retina; 1 en Windows)
 bool PumpEvents();                    // procesa eventos; false si hay que cerrar
 float TakeDpiChange();                // > 0: la escala ha cambiado (otra pantalla, ajustes)
 void SetWindowSize(int w, int h);     // autoprueba

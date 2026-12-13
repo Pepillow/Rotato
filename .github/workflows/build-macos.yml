@@ -1,0 +1,57 @@
+name: Compilar macOS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14   # Apple Silicon, con GPU Metal
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar (binario universal Apple Silicon + Intel)
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+
+      - name: Compilar
+        run: cmake --build build -j 4
+
+      - name: Arquitecturas
+        run: lipo -info build/Rotato.app/Contents/MacOS/Rotato
+
+      - name: Autoprueba (Metal, entradas de prueba)
+        timeout-minutes: 6
+        run: |
+          set +e
+          build/Rotato.app/Contents/MacOS/Rotato --selftest "$PWD/selftest"
+          code=$?
+          if [ -f selftest/resultado.txt ]; then cat selftest/resultado.txt; else echo "sin resultado"; fi
+          python3 -m pip install --quiet --break-system-packages pillow 2>/dev/null || python3 -m pip install --quiet pillow
+          python3 -c "
+          import glob, base64, io
+          from PIL import Image
+          for f in sorted(glob.glob('selftest/*.ppm')):
+              im = Image.open(f); im.save(f[:-4] + '.png')
+              b = io.BytesIO(); im.save(b, 'PNG', optimize=True)
+              print('BEGIN_PNG ' + f[9:-4]); print(base64.b64encode(b.getvalue()).decode()); print('END_PNG')
+          "
+          if [ $code -ne 0 ]; then echo "La autoprueba ha fallado (código $code)"; exit 1; fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: autoprueba-macos
+          path: selftest/*.png
+
+      - name: Empaquetar
+        run: |
+          codesign --force --deep -s - build/Rotato.app
+          mkdir -p out
+          ditto -c -k --keepParent build/Rotato.app out/Rotato-macos.zip
+          cp README.md out/LEEME.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rotato-macos
+          path: out/

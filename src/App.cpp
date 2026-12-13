@@ -2100,6 +2100,7 @@ static void BuildFonts(float dpi) {
     gIcons = false;
     io.FontGlobalScale = 1.0f;
     ImFontConfig fc;
+    fc.RasterizerDensity = plat::FontRasterScale();  // nítidas en pantallas Retina
     static const ImWchar ranges[] = {0x0020, 0x00FF, 0x2010, 0x2027, 0x2190, 0x2193, 0};  // latín, guiones, flechas
     const plat::Fonts f = plat::SystemFonts();
     if (!f.regular.empty()) {
@@ -2109,6 +2110,7 @@ static void BuildFonts(float dpi) {
             static const ImWchar iconRanges[] = {0xE700, 0xE900, 0};
             ImFontConfig ic;
             ic.MergeMode = true;
+            ic.RasterizerDensity = fc.RasterizerDensity;
             ic.GlyphOffset = ImVec2(0, 2.0f * kUiScale * dpi);
             gIcons = io.Fonts->AddFontFromFileTTF(f.icons.c_str(), 15.0f * kUiScale * dpi, &ic, iconRanges) != nullptr;
         }
@@ -2993,8 +2995,10 @@ int RotatoMain(int argc, char** argv) {
         }
         if (g.dirty && !st.log && t - g.dirtyTime > 1.0) Save();
 
+        static float raster = plat::FontRasterScale();
         if (gNewDpi > 0) {
-            if (std::fabs(gNewDpi - g.dpi) > 0.01f) {
+            if (std::fabs(gNewDpi - g.dpi) > 0.01f || plat::FontRasterScale() != raster) {  // otra escala u otra pantalla
+                raster = plat::FontRasterScale();
                 g.dpi = gNewDpi;
                 ApplyUiScale(g.dpi);
                 plat::InvalidateFontTexture();  // la textura de las fuentes se rehace en el siguiente fotograma

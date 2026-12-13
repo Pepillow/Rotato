@@ -276,6 +276,8 @@ bool CreateMainWindow(int w, int h, bool maximized, Compositor& comp, std::strin
 
 float WindowDpi() { return ImGui_ImplWin32_GetDpiScaleForHwnd(gHwnd); }
 
+float FontRasterScale() { return 1.0f; }  // en Windows la escala ya va en el tamaño (WindowDpi)
+
 bool PumpEvents() {
     WaitForSingleObjectEx(gWait, 50, TRUE);
     MSG msg;

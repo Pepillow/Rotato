@@ -1,0 +1,412 @@
+// Compositor en GPU con Metal (macOS). Mismos pasos que CompositorD3D11.cpp:
+//   subir -> decodificar a RGB (16 bits float) -> [LUT] -> escalado en dos pasadas (o píxel
+//   exacto) por capa -> codificar a UYVY / v210 -> leer a memoria para la tarjeta.
+// Requiere ARC (-fobjc-arc).
+#import <Metal/Metal.h>
+#import <Foundation/Foundation.h>
+
+#include "Compositor.h"
+#include "Lut.h"
+#include "ShadersMetal.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <utility>
+
+namespace {
+
+struct DecodeCB { int32_t size[2]; int32_t interlaced; int32_t words; int32_t full; int32_t dpx; int32_t pad[2]; };
+struct LayerCB { float dest[4]; float crop[4]; float size[2]; float kscale[2]; int32_t rotation; int32_t scaler; float antiRing; float sharpen; };
+struct EncodeCB { int32_t size[2]; float sharpen; float pad; };
+struct LutCB { float dmin[3]; int32_t size; float dmax[3]; float pad; };
+struct ScaleCB {
+    float dest[4]; float crop[4]; float size[2]; float k[2];
+    int32_t rot; int32_t scaler; float anti; float sharp;
+    int32_t lim0[2]; int32_t lim1[2];
+    float destST[2]; int32_t rows; int32_t pad;
+};
+static_assert(sizeof(DecodeCB) == 32 && sizeof(LayerCB) == 64 && sizeof(EncodeCB) == 16 && sizeof(LutCB) == 32 &&
+              sizeof(ScaleCB) == 96, "mismo tamaño que en Metal");
+
+class CompositorMetal final : public Compositor {
+public:
+    bool Init(std::string& err) override;
+    const char* ApiName() const override { return "Metal"; }
+    bool SetOutputSize(int w, int h, bool ten, std::string& err) override;
+    bool OutputTenBit() const override { return outTen_; }
+    bool UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, int fmt,
+                     bool fullLevels) override;
+    bool HasInput(int slot) const override { return slot >= 0 && slot < (int)inputs_.size() && inputs_[slot].rgb != nil; }
+    void InputSize(int slot, int& w, int& h) const override {
+        w = h = 0;
+        if (HasInput(slot)) { w = inputs_[slot].w; h = inputs_[slot].h; }
+    }
+    int CreateLut(const Lut3D& lut, std::string& err) override;
+    void DestroyLut(int id) override;
+    bool Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes) override;
+    int OutputWidth() const override { return outW_; }
+    int OutputHeight() const override { return outH_; }
+    void* AcquireOutputTexture() override { return preview_ ? (void*)CFBridgingRetain(preview_) : nullptr; }
+    void* AcquireInputTexture(int slot) override {
+        return HasInput(slot) ? (void*)CFBridgingRetain(inputs_[slot].rgb) : nullptr;
+    }
+    void ReleaseTexture(void* tex) override { if (tex) CFRelease(tex); }
+    void* NativeDevice() const override { return (__bridge void*)dev_; }
+    void* NativeQueue() const override { return (__bridge void*)queue_; }
+
+private:
+    struct InputTex {
+        int w = 0, h = 0, words = 0, fmt = 0, rowBytes = 0;
+        id<MTLBuffer> upload;   // la imagen tal como llega de la tarjeta
+        id<MTLTexture> raw;     // la misma, como textura (UYVY/v210/r210)
+        id<MTLTexture> rgb;     // RGB 16 bits float
+    };
+    struct LutTex {
+        id<MTLTexture> tex;
+        int size = 0;
+        float dmin[3] = {0, 0, 0}, dmax[3] = {1, 1, 1};
+    };
+    struct Graded { int w = 0, h = 0; id<MTLTexture> tex; };
+
+    id<MTLRenderPipelineState> Pipeline(NSString* fn, MTLPixelFormat fmt, std::string& err);
+    id<MTLTexture> MakeTex(int w, int h, MTLPixelFormat f, MTLTextureUsage u);
+    bool EnsureInput(int slot, int w, int h, int fmt, int rowBytes);
+    bool EnsureMid(int w, int h);
+    id<MTLTexture> GradedInput(id<MTLCommandBuffer> cb, int slot, int lut);
+    static void Draw(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> p, int vw, int vh);
+
+    id<MTLDevice> dev_;
+    id<MTLCommandQueue> queue_;
+    id<MTLLibrary> lib_;
+    id<MTLRenderPipelineState> psDecode_, psDecodeV210_, psDecodeR210_, psLut_, psLayer_, psScaleH_, psScaleV_,
+        psEncode_, psEncodeV210_, psPreview_;
+    std::vector<InputTex> inputs_;
+    std::map<int, LutTex> luts_;
+    int nextLut_ = 0;
+    std::map<std::pair<int, int>, Graded> graded_;
+    id<MTLTexture> mid_;
+    int midW_ = 0, midH_ = 0;
+    int outW_ = 0, outH_ = 0;
+    bool outTen_ = false;
+    id<MTLTexture> comp_, enc_, preview_;
+    id<MTLBuffer> readback_;
+    size_t readbackRow_ = 0;
+};
+
+id<MTLRenderPipelineState> CompositorMetal::Pipeline(NSString* fn, MTLPixelFormat fmt, std::string& err) {
+    MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [lib_ newFunctionWithName:@"VSMain"];
+    d.fragmentFunction = [lib_ newFunctionWithName:fn];
+    d.colorAttachments[0].pixelFormat = fmt;
+    NSError* e = nil;
+    id<MTLRenderPipelineState> p = [dev_ newRenderPipelineStateWithDescriptor:d error:&e];
+    if (!p) err = std::string("error creando ") + fn.UTF8String + ": " + (e ? e.localizedDescription.UTF8String : "?");
+    return p;
+}
+
+bool CompositorMetal::Init(std::string& err) {
+    dev_ = MTLCreateSystemDefaultDevice();
+    if (!dev_) { err = "este Mac no tiene una GPU con Metal"; return false; }
+    queue_ = [dev_ newCommandQueue];
+    MTLCompileOptions* o = [MTLCompileOptions new];
+    // Matemática exacta (sin "fast math"): mismos resultados que Direct3D en Windows.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    o.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    NSError* e = nil;
+    lib_ = [dev_ newLibraryWithSource:@(kMetalShaderSource) options:o error:&e];
+    if (!lib_) {
+        err = std::string("error compilando los shaders: ") + (e ? e.localizedDescription.UTF8String : "?");
+        return false;
+    }
+    const MTLPixelFormat F16 = MTLPixelFormatRGBA16Float;
+    if (!(psDecode_ = Pipeline(@"PSDecode", F16, err)) || !(psDecodeV210_ = Pipeline(@"PSDecodeV210", F16, err)) ||
+        !(psDecodeR210_ = Pipeline(@"PSDecodeR210", F16, err)) || !(psLut_ = Pipeline(@"PSLut", F16, err)) ||
+        !(psLayer_ = Pipeline(@"PSLayer", F16, err)) || !(psScaleH_ = Pipeline(@"PSScaleH", F16, err)) ||
+        !(psScaleV_ = Pipeline(@"PSScaleV", F16, err)) || !(psEncode_ = Pipeline(@"PSEncode", MTLPixelFormatRGBA8Unorm, err)) ||
+        !(psEncodeV210_ = Pipeline(@"PSEncodeV210", MTLPixelFormatRGB10A2Unorm, err)) ||
+        !(psPreview_ = Pipeline(@"PSPreview", MTLPixelFormatRGBA8Unorm, err)))
+        return false;
+    return true;
+}
+
+id<MTLTexture> CompositorMetal::MakeTex(int w, int h, MTLPixelFormat f, MTLTextureUsage u) {
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
+    d.usage = u;
+    d.storageMode = MTLStorageModePrivate;
+    return [dev_ newTextureWithDescriptor:d];
+}
+
+void CompositorMetal::Draw(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> p, int vw, int vh) {
+    [e setRenderPipelineState:p];
+    [e setViewport:(MTLViewport){0, 0, (double)vw, (double)vh, 0, 1}];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+}
+
+static MTLRenderPassDescriptor* Pass(id<MTLTexture> t, bool clear) {
+    MTLRenderPassDescriptor* p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.colorAttachments[0].texture = t;
+    p.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
+    p.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);  // RGB 0 -> negro legal
+    p.colorAttachments[0].storeAction = MTLStoreActionStore;
+    return p;
+}
+
+bool CompositorMetal::SetOutputSize(int w, int h, bool ten, std::string& err) {
+    if (w == outW_ && h == outH_ && ten == outTen_ && comp_) return true;
+    const MTLTextureUsage rw = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    comp_ = MakeTex(w, h, MTLPixelFormatRGBA16Float, rw);
+    // UYVY: un texel RGBA8 cada 2 píxeles. v210: un texel RGB10A2 por palabra de 32 bits.
+    const int encW = ten ? V210RowBytes(w) / 4 : w / 2;
+    enc_ = MakeTex(encW, h, ten ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatRGBA8Unorm, rw);
+    preview_ = MakeTex(w, h, MTLPixelFormatRGBA8Unorm, rw);
+    readbackRow_ = (size_t)encW * 4;
+    readback_ = [dev_ newBufferWithLength:readbackRow_ * h options:MTLResourceStorageModeShared];
+    if (!comp_ || !enc_ || !preview_ || !readback_) {
+        err = "no se pudieron crear las texturas de salida";
+        comp_ = enc_ = preview_ = nil;
+        outW_ = outH_ = 0;
+        return false;
+    }
+    outW_ = w; outH_ = h; outTen_ = ten;
+    return true;
+}
+
+bool CompositorMetal::EnsureInput(int slot, int w, int h, int fmt, int rowBytes) {
+    if (slot >= (int)inputs_.size()) inputs_.resize(slot + 1);
+    InputTex& t = inputs_[slot];
+    const int words = fmt ? rowBytes / 4 : w / 2;
+    if (t.w == w && t.h == h && t.fmt == fmt && t.words == words && t.rowBytes == rowBytes && t.rgb) return true;
+    const MTLPixelFormat uf = fmt >= 2 ? MTLPixelFormatR32Uint : fmt == 1 ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatRGBA8Unorm;
+    t = InputTex();
+    t.upload = [dev_ newBufferWithLength:(size_t)rowBytes * h options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
+    t.raw = MakeTex(words, h, uf, MTLTextureUsageShaderRead);
+    t.rgb = MakeTex(w, h, MTLPixelFormatRGBA16Float, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    if (!t.upload || !t.raw || !t.rgb) { t = InputTex(); return false; }
+    t.w = w; t.h = h; t.fmt = fmt; t.words = words; t.rowBytes = rowBytes;
+    return true;
+}
+
+bool CompositorMetal::UploadInput(int slot, const uint8_t* data, int w, int h, int rowBytes, bool interlaced, int fmt,
+                                  bool fullLevels) {
+    if (w <= 0 || h <= 0 || (w & 1)) return false;
+    if (!EnsureInput(slot, w, h, fmt, rowBytes)) return false;
+    InputTex& t = inputs_[slot];
+    @autoreleasepool {
+        memcpy(t.upload.contents, data, (size_t)rowBytes * h);
+        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromBuffer:t.upload sourceOffset:0 sourceBytesPerRow:rowBytes sourceBytesPerImage:(NSUInteger)rowBytes * h
+               sourceSize:MTLSizeMake(t.words, h, 1) toTexture:t.raw destinationSlice:0 destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b endEncoding];
+        DecodeCB c = {{w, h}, interlaced ? 1 : 0, t.words, fullLevels ? 1 : 0, fmt == 3 ? 1 : 0, {0, 0}};
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:Pass(t.rgb, false)];
+        [e setFragmentTexture:t.raw atIndex:0];
+        [e setFragmentBytes:&c length:sizeof(c) atIndex:0];
+        Draw(e, fmt >= 2 ? psDecodeR210_ : fmt == 1 ? psDecodeV210_ : psDecode_, w, h);
+        [e endEncoding];
+        [cb commit];
+        // El búfer de subida se reutiliza en el siguiente fotograma: espera a que la GPU lo haya leído.
+        [cb waitUntilCompleted];
+    }
+    return true;
+}
+
+bool CompositorMetal::EnsureMid(int w, int h) {
+    if (mid_ && w <= midW_ && h <= midH_) return true;
+    midW_ = std::max(w, midW_);
+    midH_ = std::max(h, midH_);
+    mid_ = MakeTex(midW_, midH_, MTLPixelFormatRGBA16Float, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    if (!mid_) { midW_ = midH_ = 0; return false; }
+    return true;
+}
+
+int CompositorMetal::CreateLut(const Lut3D& lut, std::string& err) {
+    const int n = lut.size;
+    if (n < 2 || lut.rgb.size() != (size_t)n * n * n * 3) { err = "LUT vacío"; return -1; }
+    std::vector<float> rgba((size_t)n * n * n * 4);
+    for (size_t i = 0, m = (size_t)n * n * n; i < m; ++i) {
+        rgba[i * 4 + 0] = lut.rgb[i * 3 + 0];
+        rgba[i * 4 + 1] = lut.rgb[i * 3 + 1];
+        rgba[i * 4 + 2] = lut.rgb[i * 3 + 2];
+        rgba[i * 4 + 3] = 1;
+    }
+    MTLTextureDescriptor* d = [MTLTextureDescriptor new];
+    d.textureType = MTLTextureType3D;
+    d.pixelFormat = MTLPixelFormatRGBA32Float;
+    d.width = d.height = d.depth = n;
+    d.usage = MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModeManaged;
+    if (dev_.hasUnifiedMemory) d.storageMode = MTLStorageModeShared;
+    LutTex t;
+    t.tex = [dev_ newTextureWithDescriptor:d];
+    if (!t.tex) { err = "la GPU no pudo crear el LUT"; return -1; }
+    [t.tex replaceRegion:MTLRegionMake3D(0, 0, 0, n, n, n) mipmapLevel:0 slice:0 withBytes:rgba.data()
+             bytesPerRow:(NSUInteger)n * 16 bytesPerImage:(NSUInteger)n * n * 16];
+    t.size = n;
+    for (int k = 0; k < 3; ++k) { t.dmin[k] = lut.domainMin[k]; t.dmax[k] = lut.domainMax[k]; }
+    const int id = nextLut_++;
+    luts_[id] = t;
+    return id;
+}
+
+void CompositorMetal::DestroyLut(int id) {
+    luts_.erase(id);
+    for (auto g = graded_.begin(); g != graded_.end();) {
+        if (g->first.second == id) g = graded_.erase(g);
+        else ++g;
+    }
+}
+
+id<MTLTexture> CompositorMetal::GradedInput(id<MTLCommandBuffer> cb, int slot, int lut) {
+    auto lt = luts_.find(lut);
+    if (lt == luts_.end() || !HasInput(slot)) return nil;
+    const InputTex& in = inputs_[slot];
+    Graded& gr = graded_[{slot, lut}];
+    if (gr.w != in.w || gr.h != in.h || !gr.tex) {
+        gr.tex = MakeTex(in.w, in.h, MTLPixelFormatRGBA16Float, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        if (!gr.tex) return nil;
+        gr.w = in.w;
+        gr.h = in.h;
+    }
+    LutCB c = {};
+    for (int k = 0; k < 3; ++k) { c.dmin[k] = lt->second.dmin[k]; c.dmax[k] = lt->second.dmax[k]; }
+    c.size = lt->second.size;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:Pass(gr.tex, false)];
+    [e setFragmentTexture:in.rgb atIndex:0];
+    [e setFragmentTexture:lt->second.tex atIndex:1];
+    [e setFragmentBytes:&c length:sizeof(c) atIndex:0];
+    Draw(e, psLut_, in.w, in.h);
+    [e endEncoding];
+    return gr.tex;
+}
+
+static MTLScissorRect Clip(const float* dest, int ow, int oh) {
+    int x0 = std::clamp((int)dest[0], 0, ow), y0 = std::clamp((int)dest[1], 0, oh);
+    int x1 = std::clamp((int)(dest[0] + dest[2]), 0, ow), y1 = std::clamp((int)(dest[1] + dest[3]), 0, oh);
+    return MTLScissorRect{(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)std::max(0, x1 - x0), (NSUInteger)std::max(0, y1 - y0)};
+}
+
+bool CompositorMetal::Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes) {
+    if (!comp_) return false;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+
+        // 0) LUTs: cada combinación entrada + LUT que se usa, una vez
+        std::map<std::pair<int, int>, id<MTLTexture>> graded;
+        for (const LayerDraw& l : layers)
+            if (l.lut >= 0 && HasInput(l.slot) && !graded.count({l.slot, l.lut})) graded[{l.slot, l.lut}] = GradedInput(cb, l.slot, l.lut);
+
+        // 1) composición: el fondo a negro y cada capa encima, recortada a su rectángulo
+        bool cleared = false;
+        auto compPass = [&]() {
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:Pass(comp_, !cleared)];
+            cleared = true;
+            return e;
+        };
+        for (const LayerDraw& l : layers) {
+            if (!HasInput(l.slot)) continue;
+            const InputTex& t = inputs_[l.slot];
+            id<MTLTexture> src = t.rgb;
+            if (l.lut >= 0) {
+                auto gs = graded.find({l.slot, l.lut});
+                if (gs != graded.end() && gs->second) src = gs->second;
+            }
+            const MTLScissorRect r = Clip(l.dest, outW_, outH_);
+            if (r.width == 0 || r.height == 0) continue;
+            const bool swap = l.rotation == 90 || l.rotation == 270;
+            const int destS = (int)(swap ? l.dest[3] : l.dest[2]), destT = (int)(swap ? l.dest[2] : l.dest[3]);
+            const int lim0x = (int)std::floor(l.crop[0] * t.w), lim0y = (int)std::floor(l.crop[1] * t.h);
+            const int lim1x = (int)std::ceil((l.crop[0] + l.crop[2]) * t.w) - 1, lim1y = (int)std::ceil((l.crop[1] + l.crop[3]) * t.h) - 1;
+            const int rows = lim1y - lim0y + 1;
+
+            if (l.scaler != 1 && destS > 0 && destT > 0 && rows > 0 && EnsureMid(destS, rows)) {
+                ScaleCB sc = {};
+                memcpy(sc.dest, l.dest, sizeof(sc.dest));
+                memcpy(sc.crop, l.crop, sizeof(sc.crop));
+                sc.size[0] = (float)t.w; sc.size[1] = (float)t.h;
+                sc.k[0] = l.kscale[0]; sc.k[1] = l.kscale[1];
+                sc.rot = l.rotation;
+                sc.scaler = l.scaler;
+                sc.anti = l.antiRing;
+                sc.sharp = l.sharpen;
+                sc.lim0[0] = lim0x; sc.lim0[1] = lim0y; sc.lim1[0] = lim1x; sc.lim1[1] = lim1y;
+                sc.destST[0] = (float)destS; sc.destST[1] = (float)destT;
+                sc.rows = rows;
+                // pasada s: fuente -> intermedia
+                id<MTLRenderCommandEncoder> eh = [cb renderCommandEncoderWithDescriptor:Pass(mid_, false)];
+                [eh setFragmentTexture:src atIndex:0];
+                [eh setFragmentBytes:&sc length:sizeof(sc) atIndex:0];
+                Draw(eh, psScaleH_, destS, rows);
+                [eh endEncoding];
+                // pasada t: intermedia -> salida, en el rectángulo de la capa
+                id<MTLRenderCommandEncoder> ev = compPass();
+                [ev setFragmentTexture:mid_ atIndex:0];
+                [ev setFragmentBytes:&sc length:sizeof(sc) atIndex:0];
+                [ev setScissorRect:r];
+                Draw(ev, psScaleV_, outW_, outH_);
+                [ev endEncoding];
+                continue;
+            }
+            // Píxel exacto (o caso límite): una pasada, sin interpolar.
+            LayerCB c = {};
+            memcpy(c.dest, l.dest, sizeof(c.dest));
+            memcpy(c.crop, l.crop, sizeof(c.crop));
+            c.size[0] = (float)t.w; c.size[1] = (float)t.h;
+            c.kscale[0] = l.kscale[0]; c.kscale[1] = l.kscale[1];
+            c.rotation = l.rotation;
+            c.scaler = l.scaler;
+            c.antiRing = l.antiRing;
+            c.sharpen = l.scaler == 1 ? 0.0f : l.sharpen;
+            id<MTLRenderCommandEncoder> e = compPass();
+            [e setFragmentTexture:src atIndex:0];
+            [e setFragmentBytes:&c length:sizeof(c) atIndex:0];
+            [e setScissorRect:r];
+            Draw(e, psLayer_, outW_, outH_);
+            [e endEncoding];
+        }
+        if (!cleared) [compPass() endEncoding];  // sin capas: negro
+
+        // 2) RGB -> UYVY / v210
+        EncodeCB ec = {{outW_, outH_}, opt.sharpen, 0};
+        id<MTLRenderCommandEncoder> ee = [cb renderCommandEncoderWithDescriptor:Pass(enc_, false)];
+        [ee setFragmentTexture:comp_ atIndex:0];
+        [ee setFragmentBytes:&ec length:sizeof(ec) atIndex:0];
+        Draw(ee, outTen_ ? psEncodeV210_ : psEncode_, (int)enc_.width, outH_);
+        [ee endEncoding];
+
+        // 3) vista previa para la interfaz
+        id<MTLRenderCommandEncoder> ep = [cb renderCommandEncoderWithDescriptor:Pass(preview_, false)];
+        [ep setFragmentTexture:comp_ atIndex:0];
+        [ep setFragmentBytes:&ec length:sizeof(ec) atIndex:0];
+        Draw(ep, psPreview_, outW_, outH_);
+        [ep endEncoding];
+
+        if (!dst) {
+            [cb commit];
+            return true;
+        }
+        // 4) lectura a memoria de la tarjeta
+        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromTexture:enc_ sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(enc_.width, outH_, 1) toBuffer:readback_ destinationOffset:0
+       destinationBytesPerRow:readbackRow_ destinationBytesPerImage:readbackRow_ * outH_];
+        [b endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return false;
+        const size_t lineBytes = outTen_ ? (size_t)V210RowBytes(outW_) : (size_t)outW_ * 2;
+        const uint8_t* src = (const uint8_t*)readback_.contents;
+        for (int y = 0; y < outH_; ++y)
+            memcpy(dst + (size_t)y * dstRowBytes, src + (size_t)y * readbackRow_, std::min(lineBytes, (size_t)dstRowBytes));
+    }
+    return true;
+}
+
+}  // namespace
+
+std::unique_ptr<Compositor> CreateCompositor() { return std::make_unique<CompositorMetal>(); }
