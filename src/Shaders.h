@@ -240,7 +240,7 @@ float4 PSLayer(float4 pos : SV_Position) : SV_Target {
     // Anti-ringing (solo al ampliar): limita al rango de los 4 píxeles vecinos, con un margen
     // proporcional a la nitidez para no deshacerla (el realce de una textura es pequeño frente
     // al contraste local; el halo de un borde fuerte sigue limitado).
-    if (gAntiRing > 0.0 && gKScale.x < 0.97 && gKScale.y < 0.97) {
+    if (gAntiRing > 0.0 && gKScale.x <= 1.0 && gKScale.y <= 1.0) {
         int2 b = int2(floor(sp - 0.5));
         float3 n0 = gSrc.Load(int3(clamp(b,              lim0, lim1), 0)).rgb;
         float3 n1 = gSrc.Load(int3(clamp(b + int2(1, 0), lim0, lim1), 0)).rgb;
@@ -300,7 +300,7 @@ float4 PSScaleH(float4 pos : SV_Position) : SV_Target {
         ws += w;
     }
     float3 c = acc / max(ws, 1e-5);
-    if (gSAnti > 0.0 && gSK.x < 0.97) {
+    if (gSAnti > 0.0 && gSDestST.x > 1.03 * gSCrop.z * gSSize.x) {
         int b = int(floor(sp - 0.5));
         float3 n0 = gScaleSrc.Load(int3(clamp(b, gSLim0.x, gSLim1.x), y, 0)).rgb;
         float3 n1 = gScaleSrc.Load(int3(clamp(b + 1, gSLim0.x, gSLim1.x), y, 0)).rgb;
@@ -327,7 +327,7 @@ float4 PSScaleV(float4 pos : SV_Position) : SV_Target {
         ws += w;
     }
     float3 c = acc / max(ws, 1e-5);
-    if (gSAnti > 0.0 && gSK.y < 0.97) {
+    if (gSAnti > 0.0 && gSDestST.y > 1.03 * gSCrop.w * gSSize.y) {
         int b = int(floor(sp - 0.5));
         float3 n0 = gScaleSrc.Load(int3(col, clamp(b, gSLim0.y, gSLim1.y) - gSLim0.y, 0)).rgb;
         float3 n1 = gScaleSrc.Load(int3(col, clamp(b + 1, gSLim0.y, gSLim1.y) - gSLim0.y, 0)).rgb;
