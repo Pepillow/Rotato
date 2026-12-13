@@ -215,7 +215,10 @@ float FontRasterScale() { return gContentScale > 0 ? gContentScale : 1.0f; }
 
 void SetWindowSize(int w, int h) { glfwSetWindowSize(gWin, w, h); }
 
-void InvalidateFontTexture() { ImGui_ImplMetal_DestroyDeviceObjects(); }  // se rehacen en NewFrame
+void InvalidateFontTexture() {  // fuentes nuevas: textura nueva (el backend de Metal no la rehace solo)
+    ImGui_ImplMetal_DestroyFontsTexture();
+    ImGui_ImplMetal_CreateFontsTexture(gDev);
+}
 
 void BeginFrame(std::mutex&) {
     // Sin el candado de la GPU: nextDrawable puede esperar al refresco de pantalla y la salida
