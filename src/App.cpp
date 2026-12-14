@@ -426,6 +426,14 @@ static ImFont* gFontHeader = nullptr;  // encabezados de bloque (Entradas, Salid
 static bool gIcons = false;            // fuente de iconos de Windows (Segoe MDL2 / Fluent) cargada
 
 // Iconos (Segoe MDL2 Assets / Segoe Fluent Icons), en UTF-8
+// Atajos de teclado tal como se llaman en cada sistema
+#ifdef __APPLE__
+#define KEY_MOD "Cmd"
+#define KEY_DEL "Borrar"
+#else
+#define KEY_MOD "Ctrl"
+#define KEY_DEL "Supr"
+#endif
 #define ICON_SAVE "\xee\x9d\x8e"     // E74E
 #define ICON_RESET "\xee\x9c\xac"    // E72C
 #define ICON_DELETE "\xee\x9d\x8d"   // E74D
@@ -1119,8 +1127,8 @@ static void EditorPanel(std::vector<void*>& refs) {
     std::string info = std::to_string(ow) + "×" + std::to_string(oh);
     float iw = ImGui::CalcTextSize(info.c_str()).x;
     {  // atajos, solo si caben sin pisar la resolución
-        const char* longH = "Clic: seleccionar  ·  Arrastrar: mover  ·  Bordes: tamaño  ·  Ctrl+C/V/D: copiar, pegar, duplicar  ·  Supr: borrar  ·  1-9: layout";
-        const char* shortH = "Supr: borrar  ·  1-9: layout";
+        const char* longH = "Clic: seleccionar  ·  Arrastrar: mover  ·  Bordes: tamaño  ·  " KEY_MOD "+C/V/D: copiar, pegar, duplicar  ·  " KEY_DEL ": borrar  ·  1-9: layout";
+        const char* shortH = KEY_DEL ": borrar  ·  1-9: layout";
         ImGui::SameLine();
         float room = (p0.x + size.x - iw - 20) - ImGui::GetCursorScreenPos().x;
         if (ImGui::CalcTextSize(longH).x < room) ImGui::TextDisabled("%s", longH);
@@ -1645,10 +1653,10 @@ static void RightPanel(std::vector<void*>& refs) {
     ImGui::SameLine();
     ImGui::BeginDisabled(g.selLayer < 0);
     if (IconButton("duplicarCapa", ICON_COPY, "Duplicar",
-                   "Duplicar la capa con todos sus ajustes (Ctrl+D). Ctrl+C y Ctrl+V copian y pegan, también en otro layout."))
+                   "Duplicar la capa con todos sus ajustes (" KEY_MOD "+D). " KEY_MOD "+C y " KEY_MOD "+V copian y pegan, también en otro layout."))
         DuplicateLayer(*L, g.selLayer);
     ImGui::SameLine();
-    if (IconButton("borrarCapa", ICON_DELETE, "Borrar", "Borrar la capa (Supr)")) {
+    if (IconButton("borrarCapa", ICON_DELETE, "Borrar", "Borrar la capa (" KEY_DEL ")")) {
         L->layers.erase(L->layers.begin() + g.selLayer);
         g.selLayer = -1;
         MarkDirty();

@@ -1,11 +1,7 @@
-// Entradas y salida Blackmagic DeckLink. La API DeckLink es la misma en macOS,
-// así que esta capa se reutiliza casi entera (cambian BSTR -> CFStringRef y la
-// creación del iterador).
+// Entradas y salida Blackmagic DeckLink (Windows y macOS). La API DeckLink es la misma en las
+// dos plataformas; lo poco que cambia está en DeckLinkCompat.h.
 #pragma once
-#include <windows.h>
-#include <objbase.h>  // "interface", COM (por si WIN32_LEAN_AND_MEAN está definido, p. ej. por el SDK de AJA)
-#include <oleauto.h>
-#include "DeckLinkAPI_h.h"
+#include "DeckLinkCompat.h"
 #include "VideoIO.h"
 #include "LevelTracker.h"
 
@@ -15,8 +11,6 @@
 #include <mutex>
 #include <string>
 #include <vector>
-
-std::string BstrToUtf8(BSTR s);
 
 // Versión del driver Desktop Video instalado ("15.3.1"...), vacío si no se sabe.
 std::string DriverVersion();

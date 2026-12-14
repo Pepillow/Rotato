@@ -33,11 +33,9 @@ static HRESULT QueryCompat(IUnknown* obj, REFIID iidNew, REFIID iidOld, T** out)
 #define QI_PROFATTR(o, p) QueryCompat((o), IID_IDeckLinkProfileAttributes, IID_IDeckLinkProfileAttributes_v15_3_1, (p))
 
 std::string DriverVersion() {
-    IDeckLinkAPIInformation* info = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_CDeckLinkAPIInformation, nullptr, CLSCTX_ALL, IID_IDeckLinkAPIInformation,
-                                (void**)&info)))
-        return "";
-    LONGLONG v = 0;
+    IDeckLinkAPIInformation* info = DLCreateAPIInformation();
+    if (!info) return "";
+    int64_t v = 0;
     std::string s;
     if (SUCCEEDED(info->GetInt(BMDDeckLinkAPIVersion, &v))) {
         char b[32];
@@ -89,14 +87,6 @@ bool IsInterlaced(IDeckLinkDisplayMode* m) {
 }
 }  // namespace
 
-std::string BstrToUtf8(BSTR s) {
-    if (!s) return "";
-    int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, nullptr, 0, nullptr, nullptr);
-    std::string out(n > 0 ? n - 1 : 0, '\0');
-    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, s, -1, &out[0], n, nullptr, nullptr);
-    return out;
-}
-
 // Formatos estándar de Rotato <-> modos DeckLink
 static const struct { const char* key; BMDDisplayMode mode; } kDlModes[] = {
     {"1080p23.98", bmdModeHD1080p2398}, {"1080p24", bmdModeHD1080p24},
@@ -122,9 +112,9 @@ static std::string KeyFromMode(BMDDisplayMode mode) {
 }
 
 static std::string ModeName(IDeckLinkDisplayMode* m) {
-    BSTR b = nullptr;
+    DLString b = nullptr;
     std::string s = "?";
-    if (SUCCEEDED(m->GetName(&b))) { s = BstrToUtf8(b); SysFreeString(b); }
+    if (SUCCEEDED(m->GetName(&b))) { s = DLStringToUtf8(b); DLStringFree(b); }
     return s;
 }
 
@@ -162,10 +152,10 @@ bool ModeInfo(IDeckLink* dl, bool output, BMDDisplayMode mode, int& w, int& h,
 DeviceInfo QueryDeviceInfo(IDeckLink* dl) {
     DeviceInfo d;
     d.vendor = "Blackmagic";
-    BSTR b = nullptr;
-    if (SUCCEEDED(dl->GetDisplayName(&b))) { d.name = BstrToUtf8(b); SysFreeString(b); }
+    DLString b = nullptr;
+    if (SUCCEEDED(dl->GetDisplayName(&b))) { d.name = DLStringToUtf8(b); DLStringFree(b); }
     b = nullptr;
-    if (SUCCEEDED(dl->GetModelName(&b))) { d.model = BstrToUtf8(b); SysFreeString(b); }
+    if (SUCCEEDED(dl->GetModelName(&b))) { d.model = DLStringToUtf8(b); DLStringFree(b); }
     IDeckLinkInput* in = nullptr;
     IDeckLinkOutput* out = nullptr;
     d.hasInput = SUCCEEDED(QI_INPUT(dl, &in));
@@ -175,7 +165,7 @@ DeviceInfo QueryDeviceInfo(IDeckLink* dl) {
 
     IDeckLinkProfileAttributes* attr = nullptr;
     if (SUCCEEDED(QI_PROFATTR(dl, &attr))) {
-        LONGLONG v = 0;
+        int64_t v = 0;
         if (SUCCEEDED(attr->GetInt(BMDDeckLinkDuplex, &v))) {
             switch ((BMDDuplexMode)v) {
                 case bmdDuplexFull: d.duplex = "full duplex"; break;
@@ -202,15 +192,15 @@ DeviceInfo QueryDeviceInfo(IDeckLink* dl) {
     d.statusOk = false;
     if (SUCCEEDED(QI_STATUS(dl, &st))) {
         d.statusOk = true;
-        LONGLONG v = 0;
+        int64_t v = 0;
         if (SUCCEEDED(st->GetInt(bmdDeckLinkStatusBusy, &v))) {
             d.busyCapture = (v & bmdDeviceCaptureBusy) != 0;
             d.busyPlayback = (v & bmdDevicePlaybackBusy) != 0;
         }
-        BOOL locked = FALSE;
+        DLBool locked = false;
         if (d.hasInput && SUCCEEDED(st->GetFlag(bmdDeckLinkStatusVideoInputSignalLocked, &locked))) {
             d.signalKnown = true;
-            d.signalLocked = locked != FALSE;
+            d.signalLocked = locked ? true : false;
         }
         if (d.hasInput && d.signalLocked && SUCCEEDED(st->GetInt(bmdDeckLinkStatusDetectedVideoInputMode, &v))) {
             int w, h;
@@ -363,7 +353,7 @@ uint64_t InputDevice::WithLatestFrame(uint64_t lastSeq, const FrameFn& f) {
 
 HRESULT InputDevice::QueryInterface(REFIID iid, LPVOID* ppv) {
     if (!ppv) return E_POINTER;
-    if (iid == IID_IUnknown || iid == IID_IDeckLinkInputCallback) {
+    if (DLIsIUnknown(iid) || DLSameIID(iid, IID_IDeckLinkInputCallback)) {
         *ppv = static_cast<IDeckLinkInputCallback*>(this);
         AddRef();
         return S_OK;
@@ -474,7 +464,7 @@ void OutputDevice::Stop() {
 
 HRESULT OutputDevice::QueryInterface(REFIID iid, LPVOID* ppv) {
     if (!ppv) return E_POINTER;
-    if (iid == IID_IUnknown || iid == IID_IDeckLinkVideoOutputCallback) {
+    if (DLIsIUnknown(iid) || DLSameIID(iid, IID_IDeckLinkVideoOutputCallback)) {
         *ppv = static_cast<IDeckLinkVideoOutputCallback*>(this);
         AddRef();
         return S_OK;
@@ -494,8 +484,8 @@ namespace {
 class DeckLinkConnector final : public IConnector {
 public:
     explicit DeckLinkConnector(IDeckLink* dl) : dl_(dl) {
-        BSTR b = nullptr;
-        if (SUCCEEDED(dl_->GetDisplayName(&b))) { name_ = BstrToUtf8(b); SysFreeString(b); }
+        DLString b = nullptr;
+        if (SUCCEEDED(dl_->GetDisplayName(&b))) { name_ = DLStringToUtf8(b); DLStringFree(b); }
     }
     ~DeckLinkConnector() override { dl_->Release(); }
     std::string Id() const override { return "bmd:" + name_; }
@@ -523,9 +513,8 @@ private:
 }  // namespace
 
 std::string EnumerateDeckLink(ConnectorList& out) {
-    IDeckLinkIterator* it = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_CDeckLinkIterator, nullptr, CLSCTX_ALL, IID_IDeckLinkIterator, (void**)&it)))
-        return "";
+    IDeckLinkIterator* it = DLCreateIterator();  // nulo si no está instalado Desktop Video
+    if (!it) return "";
     IDeckLink* dl = nullptr;
     while (it->Next(&dl) == S_OK) out.push_back(std::make_unique<DeckLinkConnector>(dl));
     it->Release();

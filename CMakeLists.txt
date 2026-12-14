@@ -128,10 +128,15 @@ elseif(APPLE)
         resources/Lucide-LICENSE.txt)
     set_source_files_properties(${MAC_RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 
+    # DeckLink: las cabeceras de macOS del Desktop Video SDK 16.6 (incluidas en el repositorio). La
+    # librería la carga en tiempo de ejecución DeckLinkAPIDispatch.cpp (del driver Desktop Video).
+    set(DECKLINK_MAC_SDK_DIR "${CMAKE_SOURCE_DIR}/third_party/decklink-sdk/Mac/include")
     add_executable(rotato MACOSX_BUNDLE
         ${COMMON_SOURCES}
         src/PlatformMac.mm
         src/CompositorMetal.mm
+        src/DeckLinkIO.cpp
+        "${DECKLINK_MAC_SDK_DIR}/DeckLinkAPIDispatch.cpp"
         ${IMGUI_SOURCES}
         ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
         ${imgui_SOURCE_DIR}/backends/imgui_impl_metal.mm
@@ -143,8 +148,10 @@ elseif(APPLE)
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.pepillow.rotato")
     set_source_files_properties(src/PlatformMac.mm src/CompositorMetal.mm
         ${imgui_SOURCE_DIR}/backends/imgui_impl_metal.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    target_include_directories(rotato PRIVATE "${DECKLINK_MAC_SDK_DIR}")
+    target_compile_definitions(rotato PRIVATE ROTATO_WITH_DECKLINK)
     target_link_libraries(rotato PRIVATE glfw "-framework Cocoa" "-framework Metal" "-framework QuartzCore"
-        "-framework IOKit" "-framework CoreVideo")
+        "-framework IOKit" "-framework CoreVideo" "-framework CoreFoundation")
     target_compile_options(rotato PRIVATE -Wall -Wno-unused-parameter -O2)
 endif()
 
