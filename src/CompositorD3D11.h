@@ -20,6 +20,8 @@ public:
 
     int CreateLut(const Lut3D& lut, std::string& err) override;
     void DestroyLut(int id) override;
+    int CreateFalseColor(const FcBuilt& fc, std::string& err) override;
+    void DestroyFalseColor(int id) override;
     void InputSize(int slot, int& w, int& h) const override;
 
     bool Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes) override;
@@ -97,7 +99,19 @@ private:
     int midW_ = 0, midH_ = 0;
     bool EnsureMid(int w, int h);
     ID3D11Buffer* cbLut_ = nullptr;
-    ID3D11ShaderResourceView* GradedInput(int slot, int lut);
+    // Falso color: tabla de la curva (1 línea, float 32) y constantes; la imagen va a graded_ con la
+    // clave -(id + 2) para no chocar con los LUTs.
+    struct FcTex {
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        std::vector<float> params;  // FcParams
+    };
+    std::map<int, FcTex> fcs_;
+    int nextFc_ = 0;
+    ID3D11PixelShader* psFc_ = nullptr;
+    ID3D11Buffer* cbFc_ = nullptr;
+    // key >= 0: LUT; key <= -2: falso color -(key + 2)
+    ID3D11ShaderResourceView* GradedInput(int slot, int key);
 
     int outW_ = 0, outH_ = 0;
     ID3D11Texture2D* comp_ = nullptr;               // RGBA16F

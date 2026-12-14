@@ -154,6 +154,23 @@ std::string ChooseFile(const char* title, const char*, const char* ext) {
     }
 }
 
+std::string ChooseSaveFile(const char* title, const char*, const char* ext, const std::string& defaultName) {
+    @autoreleasepool {
+        NSSavePanel* p = [NSSavePanel savePanel];
+        p.title = @(title);
+        std::string n = defaultName;
+        for (char& ch : n)
+            if (ch == '/' || ch == ':') ch = '_';
+        p.nameFieldStringValue = @((n + "." + ext).c_str());
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        p.allowedFileTypes = @[ @(ext) ];
+#pragma clang diagnostic pop
+        if ([p runModal] != NSModalResponseOK || !p.URL) return "";
+        return p.URL.path.UTF8String;
+    }
+}
+
 void StartGuardian() { LaunchGuardian(getpid()); }
 
 // Inter (libre, licencia OFL) e iconos propios (Lucide, ISC) incluidos en la app: Segoe UI y sus

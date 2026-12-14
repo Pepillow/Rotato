@@ -157,6 +157,55 @@ float4 PSLut(float4 pos : SV_Position) : SV_Target {
     return float4(v, 1);
 }
 
+// ---------------------------------------------------------------- falso color
+// Como el LUT: a la resolución de la entrada y antes de escalar. Se mide la luminancia de la señal
+// (coeficientes Rec 709 sobre la señal tal cual, como el falso color de ARRI) y se pasa a diafragmas
+// con una tabla de la exposición lineal de la curva (4096 puntos, interpolada en lineal: error por
+// debajo de 0,002 diafragmas). Los tramos van en orden; cada uno lleva su color, o la imagen en gris,
+// y opcionalmente un degradado hasta el siguiente. Un canal R, G o B quemado se pinta del color de
+// quemado. FcShade (FalseColor.cpp) hace lo mismo en la CPU.
+Texture2D<float4> gFcSrc : register(t0);
+Texture2D<float> gFcTable : register(t1);
+cbuffer FcCB : register(b0) {
+    float4 gFcTab;    // vMin, vMax, tamaño de la tabla, número de tramos
+    float4 gFcMisc;   // modo (1 = diafragmas), señal de quemado, aviso de canal, 0
+    float4 gFcClip;   // color de quemado
+    float4 gFcBand[64];  // inicio, opciones (1 = degradado, 2 = gris)
+    float4 gFcCol[64];
+};
+
+float FcStops(float a) {
+    float x = (a - gFcTab.x) / (gFcTab.y - gFcTab.x) * (gFcTab.z - 1.0);
+    x = clamp(x, 0.0, gFcTab.z - 1.0);
+    int i = min((int)x, (int)gFcTab.z - 2);
+    float f = x - (float)i;
+    float l0 = gFcTable.Load(int3(i, 0, 0)), l1 = gFcTable.Load(int3(i + 1, 0, 0));
+    float lin = l0 + (l1 - l0) * f;
+    return log2(max(lin, 1e-9) / 0.18);
+}
+
+float3 FcBandColor(int i, float a) {
+    return (((int)gFcBand[i].y) & 2) != 0 ? saturate(a).xxx : gFcCol[i].rgb;
+}
+
+float4 PSFalseColor(float4 pos : SV_Position) : SV_Target {
+    float3 c = gFcSrc.Load(int3(int2(pos.xy), 0)).rgb;
+    float a = c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722;
+    float x = gFcMisc.x > 0.5 ? FcStops(a) : a * 100.0;
+    int n = (int)gFcTab.w;
+    int i = 0;
+    [loop] for (int k = 1; k < n; ++k)
+        if (x >= gFcBand[k].x) i = k;
+    float3 o = FcBandColor(i, a);
+    if (((((int)gFcBand[i].y) & 1) != 0) && i + 1 < n) {
+        float lo = max(gFcBand[i].x, gFcBand[i + 1].x - 1.0);  // primer tramo: sin inicio
+        float t = saturate((x - lo) / (gFcBand[i + 1].x - lo));
+        o = o + (FcBandColor(i + 1, a) - o) * t;
+    }
+    if (gFcMisc.z > 0.5 && max(c.r, max(c.g, c.b)) >= gFcMisc.y) o = gFcClip.rgb;
+    return float4(o, 1);
+}
+
 // ---------------------------------------------------------------- capas
 // Cada capa se dibuja con scissor = su rectángulo destino. El shader calcula
 // qué punto de la fuente corresponde (rotación + recorte) y lo muestrea.

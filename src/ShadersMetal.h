@@ -152,6 +152,48 @@ fragment float4 PSLut(VOut in [[stage_in]], texture2d<float, access::read> src [
     return float4(v, 1);
 }
 
+// ---------------------------------------------------------------- falso color (ver Shaders.h)
+struct FcCB {
+    float4 tab;
+    float4 misc;
+    float4 clip;
+    float4 band[64];
+    float4 col[64];
+};
+
+inline float FcStops(texture2d<float, access::read> table, constant FcCB& c, float a) {
+    float x = (a - c.tab.x) / (c.tab.y - c.tab.x) * (c.tab.z - 1.0);
+    x = clamp(x, 0.0, c.tab.z - 1.0);
+    int i = min((int)x, (int)c.tab.z - 2);
+    float f = x - (float)i;
+    float l0 = table.read(uint2(i, 0)).r, l1 = table.read(uint2(i + 1, 0)).r;
+    float lin = l0 + (l1 - l0) * f;
+    return log2(max(lin, 1e-9) / 0.18);
+}
+
+inline float3 FcBandColor(constant FcCB& c, int i, float a) {
+    return (((int)c.band[i].y) & 2) != 0 ? float3(saturate(a)) : c.col[i].rgb;
+}
+
+fragment float4 PSFalseColor(VOut in [[stage_in]], texture2d<float, access::read> src [[texture(0)]],
+                             texture2d<float, access::read> table [[texture(1)]], constant FcCB& c [[buffer(0)]]) {
+    float3 s = src.read(uint2(in.pos.xy)).rgb;
+    float a = s.r * 0.2126 + s.g * 0.7152 + s.b * 0.0722;
+    float x = c.misc.x > 0.5 ? FcStops(table, c, a) : a * 100.0;
+    int n = (int)c.tab.w;
+    int i = 0;
+    for (int k = 1; k < n; ++k)
+        if (x >= c.band[k].x) i = k;
+    float3 o = FcBandColor(c, i, a);
+    if (((((int)c.band[i].y) & 1) != 0) && i + 1 < n) {
+        float lo = max(c.band[i].x, c.band[i + 1].x - 1.0);
+        float t = saturate((x - lo) / (c.band[i + 1].x - lo));
+        o = o + (FcBandColor(c, i + 1, a) - o) * t;
+    }
+    if (c.misc.z > 0.5 && max(s.r, max(s.g, s.b)) >= c.misc.y) o = c.clip.rgb;
+    return float4(o, 1);
+}
+
 // ---------------------------------------------------------------- capas
 inline float Lanczos(float x, float a) {
     x = abs(x);

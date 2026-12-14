@@ -1,4 +1,5 @@
 #include "CompositorD3D11.h"
+#include "FalseColor.h"
 #include "Lut.h"
 #include "Shaders.h"
 
@@ -35,7 +36,8 @@ CompositorD3D11::~CompositorD3D11() {
     for (auto& t : inputs_) t.Release();
     for (auto& [k, gr] : graded_) gr.Release();
     for (auto& [k, l] : luts_) { SafeRelease(l.tex); SafeRelease(l.srv); }
-    SafeRelease(psLut_); SafeRelease(cbLut_);
+    for (auto& [k, f] : fcs_) { SafeRelease(f.tex); SafeRelease(f.srv); }
+    SafeRelease(psLut_); SafeRelease(cbLut_); SafeRelease(psFc_); SafeRelease(cbFc_);
     SafeRelease(psScaleH_); SafeRelease(psScaleV_); SafeRelease(cbScale_);
     SafeRelease(mid_); SafeRelease(midRTV_); SafeRelease(midSRV_);
     ReleaseOutput();
@@ -114,6 +116,11 @@ bool CompositorD3D11::Init(std::string& err) {
         if (!Compile("PSLut", "ps_5_0", &bl3, err)) return false;
         dev_->CreatePixelShader(bl3->GetBufferPointer(), bl3->GetBufferSize(), nullptr, &psLut_);
         SafeRelease(bl3);
+        ID3DBlob* bfc = nullptr;
+        if (!Compile("PSFalseColor", "ps_5_0", &bfc, err)) return false;
+        dev_->CreatePixelShader(bfc->GetBufferPointer(), bfc->GetBufferSize(), nullptr, &psFc_);
+        SafeRelease(bfc);
+        cbFc_ = MakeCB(dev_, sizeof(FcParams));
         ID3DBlob *bh = nullptr, *bv = nullptr;
         if (!Compile("PSScaleH", "ps_5_0", &bh, err) || !Compile("PSScaleV", "ps_5_0", &bv, err)) return false;
         dev_->CreatePixelShader(bh->GetBufferPointer(), bh->GetBufferSize(), nullptr, &psScaleH_);
@@ -131,7 +138,7 @@ bool CompositorD3D11::Init(std::string& err) {
     dev_->CreateRasterizerState(&rd, &rsScissor_);
 
     if (!vs_ || !psDecode_ || !psLayer_ || !psEncode_ || !psPreview_ || !psDecodeV210_ || !psEncodeV210_ || !psDecodeR210_ || !cbDecode_ || !cbLayer_ || !cbEncode_ ||
-        !rsScissor_ || !rsNoScissor_ || !psLut_ || !cbLut_ || !psScaleH_ || !psScaleV_ || !cbScale_) {
+        !rsScissor_ || !rsNoScissor_ || !psLut_ || !cbLut_ || !psFc_ || !cbFc_ || !psScaleH_ || !psScaleV_ || !cbScale_) {
         err = "fallo creando recursos de GPU";
         return false;
     }
@@ -312,12 +319,50 @@ void CompositorD3D11::DestroyLut(int id) {
     }
 }
 
-// Imagen de la entrada 'slot' con el LUT aplicado (se recalcula en cada Render).
-ID3D11ShaderResourceView* CompositorD3D11::GradedInput(int slot, int lut) {
-    auto lt = luts_.find(lut);
-    if (lt == luts_.end() || !HasInput(slot)) return nullptr;
+int CompositorD3D11::CreateFalseColor(const FcBuilt& fc, std::string& err) {
+    if (fc.table.size() < 2) { err = "falso color sin tabla"; return -1; }
+    D3D11_TEXTURE2D_DESC d = {};
+    d.Width = (UINT)fc.table.size();
+    d.Height = 1;
+    d.MipLevels = d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R32_FLOAT;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_IMMUTABLE;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA sd = {fc.table.data(), (UINT)(fc.table.size() * 4), 0};
+    FcTex t;
+    if (FAILED(dev_->CreateTexture2D(&d, &sd, &t.tex)) || FAILED(dev_->CreateShaderResourceView(t.tex, nullptr, &t.srv))) {
+        SafeRelease(t.tex);
+        err = "la GPU no pudo crear el falso color";
+        return -1;
+    }
+    t.params.resize(sizeof(FcParams) / 4);
+    memcpy(t.params.data(), &fc.p, sizeof(FcParams));
+    const int id = nextFc_++;
+    fcs_[id] = t;
+    return id;
+}
+
+void CompositorD3D11::DestroyFalseColor(int id) {
+    auto it = fcs_.find(id);
+    if (it == fcs_.end()) return;
+    SafeRelease(it->second.tex);
+    SafeRelease(it->second.srv);
+    fcs_.erase(it);
+    for (auto g = graded_.begin(); g != graded_.end();) {
+        if (g->first.second == -(id + 2)) { g->second.Release(); g = graded_.erase(g); }
+        else ++g;
+    }
+}
+
+// Imagen de la entrada 'slot' con el LUT o el falso color aplicado (se recalcula en cada Render).
+ID3D11ShaderResourceView* CompositorD3D11::GradedInput(int slot, int key) {
+    if (!HasInput(slot)) return nullptr;
+    auto lt = luts_.find(key);
+    auto ft = fcs_.find(-key - 2);
+    if (key >= 0 ? lt == luts_.end() : (key > -2 || ft == fcs_.end())) return nullptr;
     const InputTex& in = inputs_[slot];
-    Graded& gr = graded_[{slot, lut}];
+    Graded& gr = graded_[{slot, key}];
     if (gr.w != in.w || gr.h != in.h || !gr.tex) {
         gr.Release();
         gr.tex = MakeTex(dev_, in.w, in.h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
@@ -328,16 +373,26 @@ ID3D11ShaderResourceView* CompositorD3D11::GradedInput(int slot, int lut) {
         gr.w = in.w;
         gr.h = in.h;
     }
-    LutCB cb = {};
-    for (int k = 0; k < 3; ++k) { cb.dmin[k] = lt->second.dmin[k]; cb.dmax[k] = lt->second.dmax[k]; }
-    cb.size = lt->second.size;
-    UpdateCB(cbLut_, cb);
+    ID3D11ShaderResourceView* srvs[2] = {in.rgbSRV, nullptr};
+    if (key >= 0) {
+        LutCB cb = {};
+        for (int k = 0; k < 3; ++k) { cb.dmin[k] = lt->second.dmin[k]; cb.dmax[k] = lt->second.dmax[k]; }
+        cb.size = lt->second.size;
+        UpdateCB(cbLut_, cb);
+        ctx_->PSSetShader(psLut_, nullptr, 0);
+        ctx_->PSSetConstantBuffers(0, 1, &cbLut_);
+        srvs[1] = lt->second.srv;
+    } else {
+        FcParams fp;
+        memcpy(&fp, ft->second.params.data(), sizeof(FcParams));
+        UpdateCB(cbFc_, fp);
+        ctx_->PSSetShader(psFc_, nullptr, 0);
+        ctx_->PSSetConstantBuffers(0, 1, &cbFc_);
+        srvs[1] = ft->second.srv;
+    }
     ctx_->RSSetState(rsNoScissor_);
     ctx_->OMSetRenderTargets(1, &gr.rtv, nullptr);
     SetViewport(ctx_, in.w, in.h);
-    ctx_->PSSetShader(psLut_, nullptr, 0);
-    ctx_->PSSetConstantBuffers(0, 1, &cbLut_);
-    ID3D11ShaderResourceView* srvs[2] = {in.rgbSRV, lt->second.srv};
     ctx_->PSSetShaderResources(0, 2, srvs);
     ctx_->Draw(3, 0);
     ID3D11ShaderResourceView* nulls[2] = {nullptr, nullptr};
@@ -352,11 +407,12 @@ bool CompositorD3D11::Render(const std::vector<LayerDraw>& layers, const RenderO
 
     ResetState();
 
-    // 0) LUTs: cada combinación entrada + LUT que se usa, una vez
+    // 0) LUTs y falso color: cada combinación entrada + LUT (o escala) que se usa, una vez
+    auto keyOf = [](const LayerDraw& l) { return l.fc >= 0 ? -(l.fc + 2) : l.lut; };
     std::map<std::pair<int, int>, ID3D11ShaderResourceView*> gradedSrv;
     for (const LayerDraw& l : layers)
-        if (l.lut >= 0 && HasInput(l.slot) && !gradedSrv.count({l.slot, l.lut}))
-            gradedSrv[{l.slot, l.lut}] = GradedInput(l.slot, l.lut);
+        if (keyOf(l) != -1 && HasInput(l.slot) && !gradedSrv.count({l.slot, keyOf(l)}))
+            gradedSrv[{l.slot, keyOf(l)}] = GradedInput(l.slot, keyOf(l));
 
     // 1) composición
     ctx_->OMSetRenderTargets(1, &compRTV_, nullptr);
@@ -369,8 +425,8 @@ bool CompositorD3D11::Render(const std::vector<LayerDraw>& layers, const RenderO
         if (!HasInput(l.slot)) continue;
         const InputTex& t = inputs_[l.slot];
         ID3D11ShaderResourceView* src = t.rgbSRV;
-        if (l.lut >= 0) {
-            auto gs = gradedSrv.find({l.slot, l.lut});
+        if (keyOf(l) != -1) {
+            auto gs = gradedSrv.find({l.slot, keyOf(l)});
             if (gs != gradedSrv.end() && gs->second) src = gs->second;
         }
         D3D11_RECT r = {(LONG)l.dest[0], (LONG)l.dest[1], (LONG)(l.dest[0] + l.dest[2]),

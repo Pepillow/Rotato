@@ -9,6 +9,7 @@
 #include <vector>
 
 struct Lut3D;
+struct FcBuilt;
 
 struct LayerDraw {
     int slot;          // índice de textura de entrada
@@ -20,6 +21,7 @@ struct LayerDraw {
     float antiRing = 0.8f; // 0..1
     float sharpen = 0;     // nitidez de la capa (compensación del escalado), 0..1,5
     int lut = -1;          // LUT 3D (de CreateLut), -1 = ninguno
+    int fc = -1;           // falso color (de CreateFalseColor), -1 = ninguno; sustituye al LUT
 };
 
 struct RenderOptions {
@@ -46,6 +48,9 @@ public:
     // LUT 3D en la GPU. Devuelve un identificador (>= 0) para LayerDraw::lut, o -1 si falla.
     virtual int CreateLut(const Lut3D& lut, std::string& err) = 0;
     virtual void DestroyLut(int id) = 0;
+    // Falso color ya preparado para una entrada (FalseColor.h). Devuelve un id para LayerDraw::fc.
+    virtual int CreateFalseColor(const FcBuilt& fc, std::string& err) = 0;
+    virtual void DestroyFalseColor(int id) = 0;
 
     // Compone las capas y deja el resultado en dst (rowBytes de la tarjeta).
     // Con dst == nullptr solo compone (para la vista previa sin salida).

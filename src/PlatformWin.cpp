@@ -259,6 +259,31 @@ std::string ChooseFile(const char* title, const char* filterName, const char* ex
     return Utf8(file);
 }
 
+std::string ChooseSaveFile(const char* title, const char* filterName, const char* ext, const std::string& defaultName) {
+    std::wstring filter = Wide(std::string(filterName) + " (*." + ext + ")");
+    filter.push_back(L'\0');
+    filter += Wide(std::string("*.") + ext);
+    filter.push_back(L'\0');
+    filter.push_back(L'\0');
+    const std::wstring t = Wide(title), def = Wide(ext);
+    wchar_t file[1024] = L"";
+    std::wstring dn = Wide(defaultName);
+    for (wchar_t& ch : dn)
+        if (wcschr(L"\\/:*?\"<>|", ch)) ch = L'_';
+    wcsncpy_s(file, dn.c_str(), _TRUNCATE);
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = gHwnd;
+    ofn.lpstrFilter = filter.c_str();
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = 1024;
+    ofn.lpstrTitle = t.c_str();
+    ofn.lpstrDefExt = def.c_str();
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn)) return "";
+    return Utf8(file);
+}
+
 void StartGuardian() { LaunchGuardian(GetCurrentProcessId(), false); }
 
 Fonts SystemFonts() {

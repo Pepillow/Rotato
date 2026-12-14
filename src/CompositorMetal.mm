@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 
 #include "Compositor.h"
+#include "FalseColor.h"
 #include "Lut.h"
 #include "ShadersMetal.h"
 
@@ -27,6 +28,7 @@ struct ScaleCB {
     int32_t lim0[2]; int32_t lim1[2];
     float destST[2]; int32_t rows; int32_t pad;
 };
+static_assert(sizeof(FcParams) == 16 * (3 + 2 * kFcMaxBands), "FcCB en Metal");
 static_assert(sizeof(DecodeCB) == 32 && sizeof(LayerCB) == 64 && sizeof(EncodeCB) == 16 && sizeof(LutCB) == 32 &&
               sizeof(ScaleCB) == 96, "mismo tamaño que en Metal");
 
@@ -45,6 +47,8 @@ public:
     }
     int CreateLut(const Lut3D& lut, std::string& err) override;
     void DestroyLut(int id) override;
+    int CreateFalseColor(const FcBuilt& fc, std::string& err) override;
+    void DestroyFalseColor(int id) override;
     bool Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes) override;
     int OutputWidth() const override { return outW_; }
     int OutputHeight() const override { return outH_; }
@@ -69,22 +73,26 @@ private:
         float dmin[3] = {0, 0, 0}, dmax[3] = {1, 1, 1};
     };
     struct Graded { int w = 0, h = 0; id<MTLTexture> tex; };
+    struct FcTex { id<MTLTexture> table; FcParams p; };
 
     id<MTLRenderPipelineState> Pipeline(NSString* fn, MTLPixelFormat fmt, std::string& err);
     id<MTLTexture> MakeTex(int w, int h, MTLPixelFormat f, MTLTextureUsage u);
     bool EnsureInput(int slot, int w, int h, int fmt, int rowBytes);
     bool EnsureMid(int w, int h);
-    id<MTLTexture> GradedInput(id<MTLCommandBuffer> cb, int slot, int lut);
+    // key >= 0: LUT; key <= -2: falso color -(key + 2)
+    id<MTLTexture> GradedInput(id<MTLCommandBuffer> cb, int slot, int key);
     static void Draw(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> p, int vw, int vh);
 
     id<MTLDevice> dev_;
     id<MTLCommandQueue> queue_;
     id<MTLLibrary> lib_;
-    id<MTLRenderPipelineState> psDecode_, psDecodeV210_, psDecodeR210_, psLut_, psLayer_, psScaleH_, psScaleV_,
+    id<MTLRenderPipelineState> psDecode_, psDecodeV210_, psDecodeR210_, psLut_, psFc_, psLayer_, psScaleH_, psScaleV_,
         psEncode_, psEncodeV210_, psPreview_;
     std::vector<InputTex> inputs_;
     std::map<int, LutTex> luts_;
     int nextLut_ = 0;
+    std::map<int, FcTex> fcs_;
+    int nextFc_ = 0;
     std::map<std::pair<int, int>, Graded> graded_;
     id<MTLTexture> mid_;
     int midW_ = 0, midH_ = 0;
@@ -125,6 +133,7 @@ bool CompositorMetal::Init(std::string& err) {
     const MTLPixelFormat F16 = MTLPixelFormatRGBA16Float;
     if (!(psDecode_ = Pipeline(@"PSDecode", F16, err)) || !(psDecodeV210_ = Pipeline(@"PSDecodeV210", F16, err)) ||
         !(psDecodeR210_ = Pipeline(@"PSDecodeR210", F16, err)) || !(psLut_ = Pipeline(@"PSLut", F16, err)) ||
+        !(psFc_ = Pipeline(@"PSFalseColor", F16, err)) ||
         !(psLayer_ = Pipeline(@"PSLayer", F16, err)) || !(psScaleH_ = Pipeline(@"PSScaleH", F16, err)) ||
         !(psScaleV_ = Pipeline(@"PSScaleV", F16, err)) || !(psEncode_ = Pipeline(@"PSEncode", MTLPixelFormatRGBA8Unorm, err)) ||
         !(psEncodeV210_ = Pipeline(@"PSEncodeV210", MTLPixelFormatRGB10A2Unorm, err)) ||
@@ -262,25 +271,58 @@ void CompositorMetal::DestroyLut(int id) {
     }
 }
 
-id<MTLTexture> CompositorMetal::GradedInput(id<MTLCommandBuffer> cb, int slot, int lut) {
-    auto lt = luts_.find(lut);
-    if (lt == luts_.end() || !HasInput(slot)) return nil;
+int CompositorMetal::CreateFalseColor(const FcBuilt& fc, std::string& err) {
+    if (fc.table.size() < 2) { err = "falso color sin tabla"; return -1; }
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                                 width:fc.table.size() height:1 mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    d.storageMode = dev_.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
+    FcTex t;
+    t.table = [dev_ newTextureWithDescriptor:d];
+    if (!t.table) { err = "la GPU no pudo crear el falso color"; return -1; }
+    [t.table replaceRegion:MTLRegionMake2D(0, 0, fc.table.size(), 1) mipmapLevel:0 withBytes:fc.table.data()
+               bytesPerRow:fc.table.size() * 4];
+    t.p = fc.p;
+    const int id = nextFc_++;
+    fcs_[id] = t;
+    return id;
+}
+
+void CompositorMetal::DestroyFalseColor(int id) {
+    fcs_.erase(id);
+    for (auto g = graded_.begin(); g != graded_.end();) {
+        if (g->first.second == -(id + 2)) g = graded_.erase(g);
+        else ++g;
+    }
+}
+
+id<MTLTexture> CompositorMetal::GradedInput(id<MTLCommandBuffer> cb, int slot, int key) {
+    if (!HasInput(slot)) return nil;
+    auto lt = luts_.find(key);
+    auto ft = fcs_.find(-key - 2);
+    if (key >= 0 ? lt == luts_.end() : (key > -2 || ft == fcs_.end())) return nil;
     const InputTex& in = inputs_[slot];
-    Graded& gr = graded_[{slot, lut}];
+    Graded& gr = graded_[{slot, key}];
     if (gr.w != in.w || gr.h != in.h || !gr.tex) {
         gr.tex = MakeTex(in.w, in.h, MTLPixelFormatRGBA16Float, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
         if (!gr.tex) return nil;
         gr.w = in.w;
         gr.h = in.h;
     }
-    LutCB c = {};
-    for (int k = 0; k < 3; ++k) { c.dmin[k] = lt->second.dmin[k]; c.dmax[k] = lt->second.dmax[k]; }
-    c.size = lt->second.size;
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:Pass(gr.tex, false)];
     [e setFragmentTexture:in.rgb atIndex:0];
-    [e setFragmentTexture:lt->second.tex atIndex:1];
-    [e setFragmentBytes:&c length:sizeof(c) atIndex:0];
-    Draw(e, psLut_, in.w, in.h);
+    if (key >= 0) {
+        LutCB c = {};
+        for (int k = 0; k < 3; ++k) { c.dmin[k] = lt->second.dmin[k]; c.dmax[k] = lt->second.dmax[k]; }
+        c.size = lt->second.size;
+        [e setFragmentTexture:lt->second.tex atIndex:1];
+        [e setFragmentBytes:&c length:sizeof(c) atIndex:0];
+        Draw(e, psLut_, in.w, in.h);
+    } else {
+        [e setFragmentTexture:ft->second.table atIndex:1];
+        [e setFragmentBytes:&ft->second.p length:sizeof(FcParams) atIndex:0];
+        Draw(e, psFc_, in.w, in.h);
+    }
     [e endEncoding];
     return gr.tex;
 }
@@ -296,10 +338,12 @@ bool CompositorMetal::Render(const std::vector<LayerDraw>& layers, const RenderO
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [queue_ commandBuffer];
 
-        // 0) LUTs: cada combinación entrada + LUT que se usa, una vez
+        // 0) LUTs y falso color: cada combinación entrada + LUT (o escala) que se usa, una vez
+        auto keyOf = [](const LayerDraw& l) { return l.fc >= 0 ? -(l.fc + 2) : l.lut; };
         std::map<std::pair<int, int>, id<MTLTexture>> graded;
         for (const LayerDraw& l : layers)
-            if (l.lut >= 0 && HasInput(l.slot) && !graded.count({l.slot, l.lut})) graded[{l.slot, l.lut}] = GradedInput(cb, l.slot, l.lut);
+            if (keyOf(l) != -1 && HasInput(l.slot) && !graded.count({l.slot, keyOf(l)}))
+                graded[{l.slot, keyOf(l)}] = GradedInput(cb, l.slot, keyOf(l));
 
         // 1) composición: el fondo a negro y cada capa encima, recortada a su rectángulo
         bool cleared = false;
@@ -312,8 +356,8 @@ bool CompositorMetal::Render(const std::vector<LayerDraw>& layers, const RenderO
             if (!HasInput(l.slot)) continue;
             const InputTex& t = inputs_[l.slot];
             id<MTLTexture> src = t.rgb;
-            if (l.lut >= 0) {
-                auto gs = graded.find({l.slot, l.lut});
+            if (keyOf(l) != -1) {
+                auto gs = graded.find({l.slot, keyOf(l)});
                 if (gs != graded.end() && gs->second) src = gs->second;
             }
             const MTLScissorRect r = Clip(l.dest, outW_, outH_);

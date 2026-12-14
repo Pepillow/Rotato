@@ -11,6 +11,39 @@ struct InputConfig {
     std::string name;              // etiqueta (solo informativa por ahora)
     float crop[4] = {0, 0, 1, 1};  // x y w h normalizados: zoom para quitar menús de cámara
     bool fullLevels = false;       // entrada en niveles Full (0-1023) en vez de Vídeo (64-940); RGB o YUV
+    // Falso color: curva de la señal (FcCurve en FalseColor.h; 0 = Rec 709), EI de la cámara
+    // (curvas ARRI) y niveles medidos en la propia señal (código normalizado como lo lee Rotato,
+    // -1 = sin medir): dónde se quema el sensor y hasta dónde llega el ruido con la tapa puesta.
+    int curve = 0;
+    int ei = 800;
+    float clipV = -1;
+    float floorV = -1;
+};
+
+// Falso color: escala por tramos. Cada tramo empieza en 'lo' (diafragmas respecto al gris medio, o
+// % IRE en las escalas IRE) y llega hasta el siguiente. 'blend': degradado hasta el color del
+// tramo siguiente; 'gray': el tramo muestra la imagen en gris en vez de un color.
+struct FcBand {
+    float lo = 0;
+    float rgb[3] = {0.5f, 0.5f, 0.5f};
+    bool blend = false;
+    bool gray = false;
+};
+
+struct FcScale {
+    std::string id, name;           // de serie: "rotato", "ire"; del usuario: "f1", "f2"...
+    bool stops = true;              // true = diafragmas (curvas log), false = % IRE
+    std::vector<FcBand> bands;      // ordenados por 'lo'; el primero cubre todo lo que queda por debajo
+    // Aviso de quemado: tramo anclado al quemado del sensor de cada entrada, 'margin' por debajo
+    // (diafragmas o puntos IRE), y cualquier canal R, G o B quemado en el mismo color.
+    bool clipOn = true;
+    float clipMargin = 1.0f / 3.0f;
+    float clipRgb[3] = {1.0f, 0.0f, 0.0f};
+    // Sin información: anclado al ruido de fondo (publicado o medido con la tapa puesta).
+    bool floorOn = true;
+    float floorMargin = 0;
+    float floorRgb[3] = {0.35f, 0.0f, 0.5f};
+    bool builtin = false;
 };
 
 enum class FitMode { Fit, Fill, Stretch };
@@ -51,6 +84,7 @@ struct LayerConfig {
     bool scaleCustom = false;
     ScaleSettings custom;
     std::string lut;               // LUT de la biblioteca ("l1"...), vacío = sin LUT
+    std::string fc;                // escala de falso color ("rotato"...), vacío = imagen normal
 };
 
 // LUT de la biblioteca: los .cube cargados alguna vez, para elegirlos rápido en cualquier capa.
@@ -87,6 +121,7 @@ struct AppConfig {
     std::vector<int> released;     // conectores que el usuario ha liberado
     std::vector<ScalePreset> scalePresets;  // de serie (quizá ajustados) y del usuario
     std::vector<LutEntry> luts;             // biblioteca de LUTs
+    std::vector<FcScale> fcScales;          // escalas de falso color (de serie y del usuario)
 };
 
 // Presets de escalado de serie, con sus valores de fábrica.

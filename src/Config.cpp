@@ -1,4 +1,5 @@
 #include "Config.h"
+#include "FalseColor.h"
 
 #include <algorithm>
 #include <cmath>
@@ -50,6 +51,8 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
             l.cropOn = false;
         } else if (tok.rfind("lut=", 0) == 0) {
             l.lut = tok.substr(4);
+        } else if (tok.rfind("fc=", 0) == 0) {
+            l.fc = tok.substr(3);
         } else if (tok.rfind("scale=", 0) == 0) {
             l.scale = tok.substr(6);
         } else if (tok.rfind("scalecustom=", 0) == 0) {
@@ -102,6 +105,14 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
                 LutEntry e2;
                 e2.id = Lower(id);
                 c.luts.push_back(e2);
+            } else if (section == "false_color") {  // [false_color id]
+                std::istringstream ps(line.substr(1, line.size() - 2));
+                std::string s0, id;
+                ps >> s0 >> id;
+                FcScale fs;
+                fs.id = Lower(id);
+                fs.bands.clear();
+                c.fcScales.push_back(fs);
             } else if (section == "scale_preset") {  // [scale_preset id]
                 std::istringstream ps(line.substr(1, line.size() - 2));
                 std::string s0, id;
@@ -130,6 +141,10 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             else if (key == "connector") in.conn = val;
             else if (key == "name") in.name = val;
             else if (key == "levels") in.fullLevels = Lower(val) == "full";
+            else if (key == "curve") in.curve = FcCurveFromKey(Lower(val));
+            else if (key == "ei") in.ei = std::max(1, atoi(val.c_str()));
+            else if (key == "clip") in.clipV = (float)atof(val.c_str());
+            else if (key == "floor") in.floorV = (float)atof(val.c_str());
             else if (key == "crop") {
                 std::istringstream ss(val);
                 if (!(ss >> in.crop[0] >> in.crop[1] >> in.crop[2] >> in.crop[3])) {
@@ -165,6 +180,28 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
                 }
                 c.luts.back().path = p;
             }
+        } else if (section == "false_color") {
+            FcScale& fs = c.fcScales.back();
+            std::istringstream vs(val);
+            if (key == "name") fs.name = val;
+            else if (key == "mode") fs.stops = Lower(val) != "ire";
+            else if (key == "clip") {
+                int on = 1;
+                vs >> on >> fs.clipMargin >> fs.clipRgb[0] >> fs.clipRgb[1] >> fs.clipRgb[2];
+                fs.clipOn = on != 0;
+            } else if (key == "floor") {
+                int on = 1;
+                vs >> on >> fs.floorMargin >> fs.floorRgb[0] >> fs.floorRgb[1] >> fs.floorRgb[2];
+                fs.floorOn = on != 0;
+            } else if (key == "band") {
+                FcBand b;
+                int flags = 0;
+                if (vs >> b.lo >> b.rgb[0] >> b.rgb[1] >> b.rgb[2] >> flags) {
+                    b.blend = (flags & 1) != 0;
+                    b.gray = (flags & 2) != 0;
+                    if ((int)fs.bands.size() < kFcMaxBands) fs.bands.push_back(b);
+                }
+            }
         } else if (section == "scale_preset") {
             ScalePreset& p = c.scalePresets.back();
             if (key == "name") p.name = val;
@@ -197,6 +234,10 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
                                         [](const ScalePreset& p) { return p.id.empty(); }),
                          c.scalePresets.end());
     EnsureScalePresets(c);
+    c.fcScales.erase(std::remove_if(c.fcScales.begin(), c.fcScales.end(),
+                                    [](const FcScale& s2) { return s2.id.empty() || s2.bands.empty(); }),
+                     c.fcScales.end());
+    FcEnsureScales(c);
     c.luts.erase(std::remove_if(c.luts.begin(), c.luts.end(), [](const LutEntry& e2) { return e2.id.empty() || e2.path.empty(); }),
                  c.luts.end());
     cfg = c;
@@ -285,12 +326,23 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     for (auto& p : c.scalePresets)
         fprintf(f, "[scale_preset %s]\nname = %s\nscaler = %s\nantiring = %.2f\nsharpen = %.3f\n\n", p.id.c_str(),
                 p.name.c_str(), scalerName(p.s.scaler), p.s.antiRing, p.s.sharpen);
+    for (auto& fs : c.fcScales) {
+        fprintf(f, "[false_color %s]\nname = %s\nmode = %s\nclip = %d %.4f %.4f %.4f %.4f\nfloor = %d %.4f %.4f %.4f %.4f\n",
+                fs.id.c_str(), fs.name.c_str(), fs.stops ? "stops" : "ire", fs.clipOn ? 1 : 0, fs.clipMargin, fs.clipRgb[0],
+                fs.clipRgb[1], fs.clipRgb[2], fs.floorOn ? 1 : 0, fs.floorMargin, fs.floorRgb[0], fs.floorRgb[1], fs.floorRgb[2]);
+        for (auto& b : fs.bands)
+            fprintf(f, "band = %.5g %.4f %.4f %.4f %d\n", b.lo, b.rgb[0], b.rgb[1], b.rgb[2], (b.blend ? 1 : 0) + (b.gray ? 2 : 0));
+        fprintf(f, "\n");
+    }
     for (auto& [id, in] : c.inputs) {
         fprintf(f, "[input %d]\ndevice = %d\n", id, in.device);
         if (!in.conn.empty()) fprintf(f, "connector = %s\n", in.conn.c_str());
         if (!in.name.empty()) fprintf(f, "name = %s\n", in.name.c_str());
-        fprintf(f, "crop = %.5f %.5f %.5f %.5f\nlevels = %s\n\n", in.crop[0], in.crop[1], in.crop[2], in.crop[3],
-                in.fullLevels ? "full" : "video");
+        fprintf(f, "crop = %.5f %.5f %.5f %.5f\nlevels = %s\ncurve = %s\nei = %d\n", in.crop[0], in.crop[1], in.crop[2],
+                in.crop[3], in.fullLevels ? "full" : "video", FcCurveKey(in.curve), in.ei);
+        if (in.clipV >= 0) fprintf(f, "clip = %.6f\n", in.clipV);
+        if (in.floorV >= 0) fprintf(f, "floor = %.6f\n", in.floorV);
+        fprintf(f, "\n");
     }
     auto writeLayer = [&](const char* key, const LayerConfig& l) {
         fprintf(f, "%s = %d  %.5f %.5f %.5f %.5f  rot=%d %s id=%d", key, l.input, l.cell[0], l.cell[1], l.cell[2],
@@ -301,6 +353,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (l.cropMode && !l.cropOn) fprintf(f, " cropoff");
         if (l.scale != "auto") fprintf(f, " scale=%s", l.scale.c_str());
         if (!l.lut.empty()) fprintf(f, " lut=%s", l.lut.c_str());
+        if (!l.fc.empty()) fprintf(f, " fc=%s", l.fc.c_str());
         if (l.scaleCustom)
             fprintf(f, " scalecustom=%s,%.2f,%.3f", l.custom.scaler == 1 ? "pixel" : l.custom.scaler == 2 ? "lanczos4" : "lanczos",
                     l.custom.antiRing, l.custom.sharpen);

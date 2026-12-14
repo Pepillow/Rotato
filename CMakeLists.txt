@@ -68,7 +68,8 @@ set(COMMON_SOURCES
     src/App.cpp
     src/Config.cpp
     src/VideoIO.cpp
-    src/Lut.cpp)
+    src/Lut.cpp
+    src/FalseColor.cpp)
 
 if(WIN32)
     # ------------------------------------------------------------------ Windows
