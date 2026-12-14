@@ -143,6 +143,10 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             else if (key == "levels") in.fullLevels = Lower(val) == "full";
             else if (key == "curve") in.curve = FcCurveFromKey(Lower(val));
             else if (key == "ei") in.ei = std::max(1, atoi(val.c_str()));
+            else if (key == "camera") in.camera = std::max(0, atoi(val.c_str()));
+            else if (key == "boost") in.boost = atoi(val.c_str()) != 0;
+            else if (key == "clip_boost") in.clipVBoost = (float)atof(val.c_str());
+            else if (key == "floor_boost") in.floorVBoost = (float)atof(val.c_str());
             else if (key == "clip") in.clipV = (float)atof(val.c_str());
             else if (key == "floor") in.floorV = (float)atof(val.c_str());
             else if (key == "crop") {
@@ -342,6 +346,10 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
                 in.crop[3], in.fullLevels ? "full" : "video", FcCurveKey(in.curve), in.ei);
         if (in.clipV >= 0) fprintf(f, "clip = %.6f\n", in.clipV);
         if (in.floorV >= 0) fprintf(f, "floor = %.6f\n", in.floorV);
+        if (in.camera) fprintf(f, "camera = %d\n", in.camera);
+        if (in.boost) fprintf(f, "boost = 1\n");
+        if (in.clipVBoost >= 0) fprintf(f, "clip_boost = %.6f\n", in.clipVBoost);
+        if (in.floorVBoost >= 0) fprintf(f, "floor_boost = %.6f\n", in.floorVBoost);
         fprintf(f, "\n");
     }
     auto writeLayer = [&](const char* key, const LayerConfig& l) {

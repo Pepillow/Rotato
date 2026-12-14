@@ -177,10 +177,12 @@ static std::vector<uint8_t> MakePattern(int idx, int W, int H) {
 // ============================================================ render
 static std::string FcSignature(const FcScale& s, const InputConfig& in) {
     char b[160];
+    char b0[96];
+    snprintf(b0, sizeof(b0), "%d|%d|%.6f|%.6f|", in.camera, in.boost ? 1 : 0, in.clipVBoost, in.floorVBoost);
     snprintf(b, sizeof(b), "%d|%d|%d|%.6f|%.6f|%d|%d|%.5f|%.3f %.3f %.3f|%d|%.5f|%.3f %.3f %.3f|", in.curve, in.ei, in.fullLevels ? 1 : 0,
              in.clipV, in.floorV, s.stops ? 1 : 0, s.clipOn ? 1 : 0, s.clipMargin, s.clipRgb[0], s.clipRgb[1], s.clipRgb[2],
              s.floorOn ? 1 : 0, s.floorMargin, s.floorRgb[0], s.floorRgb[1], s.floorRgb[2]);
-    std::string r = b;
+    std::string r = std::string(b0) + b;
     for (const FcBand& x : s.bands) {
         snprintf(b, sizeof(b), "%.6g %.3f %.3f %.3f %d;", x.lo, x.rgb[0], x.rgb[1], x.rgb[2], (x.blend ? 1 : 0) + (x.gray ? 2 : 0));
         r += b;
@@ -1678,7 +1680,8 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
         for (int k = 0; k < kCurveCount; ++k)
             if (ImGui::Selectable(FcCurveName(k), k == ic.curve) && k != ic.curve) {
                 ic.curve = k;
-                ic.clipV = ic.floorV = -1;  // las medidas eran de otra curva
+                ic.camera = 0;
+                ic.clipV = ic.floorV = ic.clipVBoost = ic.floorVBoost = -1;  // las medidas eran de otra curva
                 g.fcMeasureMsg.erase(s);
                 MarkDirty();
             }
@@ -1687,7 +1690,23 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
     Tip("Curva que lleva la señal que entra por aquí. Con una curva log, el falso color mide en diafragmas respecto "
         "al gris medio; con Rec 709, en IRE. Si la cámara saca Rec 709 por SDI aunque grabe en log, elige Rec 709. "
         "Solo afecta al falso color, no a la imagen.");
-    const std::vector<int>& eis = FcCurveEIs(ic.curve);
+    const std::vector<std::string>& cams = FcCameras(ic.curve);
+    if (!cams.empty()) {
+        Field("Cámara");
+        ImGui::SetNextItemWidth(-1);
+        const int cam = std::clamp(ic.camera, 0, (int)cams.size() - 1);
+        if (ImGui::BeginCombo("##camara", cams[cam].c_str())) {
+            for (int k = 0; k < (int)cams.size(); ++k)
+                if (ImGui::Selectable(cams[k].c_str(), k == cam) && k != cam) {
+                    ic.camera = k;
+                    ic.clipV = ic.floorV = ic.clipVBoost = ic.floorVBoost = -1;
+                    MarkDirty();
+                }
+            ImGui::EndCombo();
+        }
+        Tip("Cámaras con el quemado publicado por el fabricante según el EI. Con \"Genérica\" el quemado hay que medirlo.");
+    }
+    const std::vector<int>& eis = FcCurveEIs(ic.curve, ic.camera);
     if (!eis.empty()) {
         Field("EI de la cámara");
         ImGui::SetNextItemWidth(-1);
@@ -1700,8 +1719,14 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
                 }
             ImGui::EndCombo();
         }
-        Tip("En ARRI el punto de quemado depende del EI (y en la ALEXA 35 también el ruido de fondo). Pon el mismo que "
-            "tiene la cámara para que el aviso de quemado caiga en su sitio.");
+        Tip("El punto de quemado depende del EI (en la ALEXA 35 también el ruido de fondo; en las DJI X9 baja por debajo "
+            "del EI nativo). Pon el mismo que tiene la cámara para que el aviso de quemado caiga en su sitio.");
+    }
+    if (FcCurveIsLog(ic.curve)) {
+        if (ImGui::Checkbox("Dynamic Range Boost", &ic.boost)) { g.fcMeasureMsg.erase(s); MarkDirty(); }
+        Tip("Márcalo si la cámara tiene activado un modo que amplía el rango y cambia el quemado (Dynamic Range Boost en "
+            "Panasonic y DJI, o similar). Los datos publicados son sin ese modo, así que con él hay que medir. Rotato guarda "
+            "una medida para cada modo: al marcarlo o desmarcarlo se usa la que corresponde, sin volver a medir.");
     }
     const FcLimits L = FcInputLimits(ic);
     const bool log = FcCurveIsLog(ic.curve);
@@ -1711,7 +1736,8 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
     };
     const char* from[] = {"teórico", "publicado por el fabricante", "medido"};
     if (L.clipFrom == 0 && log)
-        Wrapped(kAmber, "Quemado: sin medir. El aviso de canal quemado no saltará hasta que lo midas.");
+        Wrapped(kAmber, ic.boost ? "Quemado con Dynamic Range Boost: sin medir. El aviso de canal quemado no saltará hasta que lo midas."
+                                 : "Quemado: sin medir. El aviso de canal quemado no saltará hasta que lo midas.");
     else
         Hint(("Quemado: " + where(L.clipV) + " (" + from[L.clipFrom] + ")").c_str());
     if (log) {
@@ -1730,7 +1756,11 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
     if (ImGui::SmallButton("Medir quemado")) {
         const double r = measure(false);
         if (r < 0) g.fcMeasureMsg[s] = "No hay nada quemado en cuadro: pon una luz que se queme del todo.";
-        else { ic.clipV = (float)r; g.fcMeasureMsg[s] = "Quemado medido: " + where(r) + "."; MarkDirty(); }
+        else {
+            (ic.boost && log ? ic.clipVBoost : ic.clipV) = (float)r;
+            g.fcMeasureMsg[s] = "Quemado medido" + std::string(ic.boost && log ? " (con Dynamic Range Boost)" : "") + ": " + where(r) + ".";
+            MarkDirty();
+        }
     }
     Tip("Pon en cuadro algo que se queme del todo (una bombilla, un reflejo del sol) y pulsa. Rotato busca el nivel más "
         "alto donde se apilan píxeles: ese es el quemado de esta cámara con estos ajustes. Sustituye al valor publicado.");
@@ -1738,15 +1768,19 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
     if (ImGui::SmallButton("Medir ruido")) {
         const double r = measure(true);
         if (r < 0) g.fcMeasureMsg[s] = "No se pudo medir.";
-        else { ic.floorV = (float)r; g.fcMeasureMsg[s] = "Ruido medido: " + where(r) + "."; MarkDirty(); }
+        else {
+            (ic.boost && log ? ic.floorVBoost : ic.floorV) = (float)r;
+            g.fcMeasureMsg[s] = "Ruido medido" + std::string(ic.boost && log ? " (con Dynamic Range Boost)" : "") + ": " + where(r) + ".";
+            MarkDirty();
+        }
     }
     Tip("Con la tapa puesta en el objetivo, pulsa. Rotato toma el nivel por debajo del cual queda el 99,5 % del ruido: "
         "por debajo de ahí no hay información útil.");
     ImGui::EndDisabled();
-    if (ic.clipV >= 0 || ic.floorV >= 0) {
+    if (ic.clipV >= 0 || ic.floorV >= 0 || ic.clipVBoost >= 0 || ic.floorVBoost >= 0) {
         ImGui::SameLine();
         if (ImGui::SmallButton("Olvidar medidas")) {
-            ic.clipV = ic.floorV = -1;
+            ic.clipV = ic.floorV = ic.clipVBoost = ic.floorVBoost = -1;
             g.fcMeasureMsg.erase(s);
             MarkDirty();
         }
@@ -3177,6 +3211,21 @@ static void RunRenderChecks(SelfTest& st) {
         snprintf(what, sizeof(what), "falso color: quemado ALEXA 35 EI 800 a %+.2f diafragmas, 1/3 por encima del rojo de ARRI (%+.2f)",
                  clip4, red4);
         st.Check(L4.clipFrom == 1 && std::fabs(clip4 - red4 - 1.0 / 3.0) < 0.01, what);
+        // DJI X9 (Ronin 4D): quemado en el código 948 al EI nativo, 868 a EI 400 (un diafragma menos)
+        InputConfig x9;
+        x9.curve = kCurveDLog;
+        x9.camera = 1;
+        x9.ei = 800;
+        const double n800 = FcStopsAt(kCurveDLog, 800, false, FcInputLimits(x9).clipV);
+        x9.ei = 400;
+        const double n400 = FcStopsAt(kCurveDLog, 400, false, FcInputLimits(x9).clipV);
+        x9.boost = true;
+        const bool boostUnmeasured = FcInputLimits(x9).clipFrom == 0;
+        x9.clipVBoost = 0.9f;
+        const bool boostMeasured = FcInputLimits(x9).clipFrom == 2 && std::fabs(FcInputLimits(x9).clipV - 0.9) < 1e-6;
+        snprintf(what, sizeof(what), "falso color: DJI X9 quema a %+.2f diafragmas a EI 800 y %+.2f a EI 400; con Boost, solo lo medido",
+                 n800, n400);
+        st.Check(std::fabs(n800 - 6.92) < 0.02 && std::fabs(n800 - n400 - 1) < 0.03 && boostUnmeasured && boostMeasured, what);
         // .tfc4 de OmniScope (extracto de una escala LogC4: puntos en el gris medio y a +1)
         const char* tfc =
             "{ \"mode\": \"0\", \"ranges\": ["

@@ -28,7 +28,10 @@ const char* FcCurveName(int curve);      // "ARRI LogC4"...
 const char* FcCurveKey(int curve);       // para el archivo de configuración: "logc4"...
 int FcCurveFromKey(const std::string& key);
 bool FcCurveIsLog(int curve);
-const std::vector<int>& FcCurveEIs(int curve);  // EI con datos publicados (vacío = la curva no depende del EI)
+// Cámaras de una curva con datos publicados (quemado según el EI). Vacío = no hay donde elegir.
+const std::vector<std::string>& FcCameras(int curve);
+// EI con datos publicados para esa curva y cámara (vacío = el EI no cambia nada).
+const std::vector<int>& FcCurveEIs(int curve, int camera = 0);
 
 // Curva -> exposición de escena (reflectancia: el gris medio es 0,18). 'e' es el valor de la curva tal
 // como lo define el fabricante (0..1).

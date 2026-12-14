@@ -15,9 +15,15 @@ struct InputConfig {
     // (curvas ARRI) y niveles medidos en la propia señal (código normalizado como lo lee Rotato,
     // -1 = sin medir): dónde se quema el sensor y hasta dónde llega el ruido con la tapa puesta.
     int curve = 0;
+    int camera = 0;                // cámara concreta de esa curva con datos publicados (FcCameras), 0 = genérica
     int ei = 800;
     float clipV = -1;
     float floorV = -1;
+    // Modo que amplía el rango y cambia el quemado (Dynamic Range Boost en Panasonic y DJI...): se
+    // guarda una medida para cada modo y se usa la del modo activo.
+    bool boost = false;
+    float clipVBoost = -1;
+    float floorVBoost = -1;
 };
 
 // Falso color: escala por tramos. Cada tramo empieza en 'lo' (diafragmas respecto al gris medio, o

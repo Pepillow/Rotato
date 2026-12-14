@@ -61,6 +61,19 @@ const LogC4Bounds kLogC4[] = {
     {1600, 3741, 415}, {2000, 3827, 423}, {2560, 3921, 434}, {3200, 4007, 446},
 };
 
+// DJI Zenmuse X9 (Ronin 4D), D-Log: el quemado según el EI, en códigos de 10 bits. Por debajo del EI
+// nativo la curva es la misma con la entrada escalada (el gris sigue en 408) y el quemado baja; por
+// encima, ganancia analógica con la curva nativa. Fuente: DJI, "White Paper on D-Log and D-Gamut,
+// DJI Zenmuse X9 6K & 8K" (2022). Comprobado: cada código de la tabla cae a los diafragmas que
+// separan su EI del nativo (error < 0,02).
+struct DLogClip { int ei; int code6k, code8k; };
+const DLogClip kX9[] = {
+    {200, 789, 789}, {250, 816, 816}, {320, 842, 842}, {400, 868, 868}, {500, 895, 895}, {640, 921, 921},
+    {800, 948, 948}, {1000, 948, 948}, {1250, 948, 948}, {1600, 948, 948}, {2000, 948, 948}, {2500, 948, 948},
+    {3200, 948, 948}, {4000, 921, 948}, {5000, 948, 948}, {6400, 948, 948}, {8000, 948, 948}, {10000, 948, 948},
+    {12800, 948, 948},
+};
+
 const LogC3Params& LogC3For(int ei) {
     const LogC3Params* best = &kLogC3[7];
     for (const auto& p : kLogC3)
@@ -84,7 +97,13 @@ int FcCurveFromKey(const std::string& k) {
 }
 bool FcCurveIsLog(int c) { return c > kCurveRec709 && c < kCurveCount; }
 
-const std::vector<int>& FcCurveEIs(int c) {
+const std::vector<std::string>& FcCameras(int c) {
+    static const std::vector<std::string> none,
+        dlog = {"Genérica", "DJI Zenmuse X9 6K (Ronin 4D 6K)", "DJI Zenmuse X9 8K (Ronin 4D 8K)"};
+    return c == kCurveDLog ? dlog : none;
+}
+
+const std::vector<int>& FcCurveEIs(int c, int camera) {
     static const std::vector<int> none, c3 = [] {
         std::vector<int> v;
         for (auto& p : kLogC3) v.push_back(p.ei);
@@ -93,7 +112,12 @@ const std::vector<int>& FcCurveEIs(int c) {
         std::vector<int> v;
         for (auto& p : kLogC4) v.push_back(p.ei);
         return v;
+    }(), x9 = [] {
+        std::vector<int> v;
+        for (auto& p : kX9) v.push_back(p.ei);
+        return v;
     }();
+    if (c == kCurveDLog) return camera >= 1 ? x9 : none;
     return c == kCurveLogC3 ? c3 : c == kCurveLogC4 ? c4 : none;
 }
 
@@ -191,6 +215,22 @@ FcLimits FcInputLimits(const InputConfig& in) {
         L.clipFrom = 1;
         L.floorV = FcCurveToSignal(c, in.fullLevels, b.purple12 / 4095.0);
         L.floorFrom = 1;
+    } else if (c == kCurveDLog && in.camera >= 1) {
+        const DLogClip* best = &kX9[6];
+        for (const auto& p : kX9)
+            if (std::abs(p.ei - in.ei) < std::abs(best->ei - in.ei)) best = &p;
+        L.clipV = FcCurveToSignal(c, in.fullLevels, (in.camera == 1 ? best->code6k : best->code8k) / 1023.0);
+        L.clipFrom = 1;
+    }
+    if (in.boost && FcCurveIsLog(c)) {
+        // Los datos publicados son sin el modo de rango ampliado: con él, solo vale lo medido.
+        L.clipV = in.fullLevels ? 1019.0 / 1023.0 : (1019.0 - 64.0) / 876.0;
+        L.clipFrom = 0;
+        L.floorV = -1;
+        L.floorFrom = 0;
+        if (in.clipVBoost >= 0) { L.clipV = in.clipVBoost; L.clipFrom = 2; }
+        if (in.floorVBoost >= 0) { L.floorV = in.floorVBoost; L.floorFrom = 2; }
+        return L;
     }
     if (in.clipV >= 0) { L.clipV = in.clipV; L.clipFrom = 2; }
     if (in.floorV >= 0) { L.floorV = in.floorV; L.floorFrom = 2; }
@@ -595,7 +635,7 @@ bool FcCubeText(const FcScale& s, const InputConfig& in, const FcScale* ireFallb
                 std::string& err) {
     if (size < 2 || size > 129) { err = "tamaño de LUT no válido"; return false; }
     const FcBuilt b = FcBuild(s, in, ireFallback);
-    std::string ei = FcCurveEIs(in.curve).empty() ? "" : " EI " + std::to_string(in.ei);
+    std::string ei = FcCurveEIs(in.curve, in.camera).empty() ? "" : " EI " + std::to_string(in.ei);
     o.clear();
     o.reserve((size_t)size * size * size * 28 + 512);
     Appendf(o, "# Falso color de Rotato: %s\n# Curva: %s%s\n# Entrada: la señal 0..1 (niveles %s)\n", s.name.c_str(),
