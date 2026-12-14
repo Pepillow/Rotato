@@ -15,6 +15,7 @@
 #include "Compositor.h"
 #include "Platform.h"
 #include "VideoIO.h"
+#include "version.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -104,6 +105,23 @@ bool CreateSwapChain() {
     return true;
 }
 
+const UINT kAboutCmd = 0x0010;  // menú del icono de la ventana: "Acerca de Rotato..."
+
+// Acerca de: icono, nombre, versión y autor
+void ShowAbout(HWND owner) {
+    const std::wstring text = Wide(std::string("Rotato\nVersión ") + ROTATO_VERSION +
+                                   "\n\nMultiview por software para Blackmagic y AJA.\n\n" + ROTATO_COPYRIGHT);
+    MSGBOXPARAMSW p = {};
+    p.cbSize = sizeof(p);
+    p.hwndOwner = owner;
+    p.hInstance = gInst;
+    p.lpszText = text.c_str();
+    p.lpszCaption = L"Acerca de Rotato";
+    p.dwStyle = MB_OK | MB_USERICON;
+    p.lpszIcon = MAKEINTRESOURCEW(1);
+    MessageBoxIndirectW(&p);
+}
+
 LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) return true;
     switch (msg) {
@@ -123,7 +141,8 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_SYSCOMMAND:
-            if ((wParam & 0xfff0) == SC_KEYMENU) return 0;
+            if ((wParam & 0xfff0) == kAboutCmd) { ShowAbout(hWnd); return 0; }
+            if ((wParam & 0xfff0) == SC_KEYMENU && lParam != ' ') return 0;  // Alt solo no abre el menú; Alt+Espacio sí
             break;
         case WM_DESTROY:
             PostQuitMessage(0);
@@ -266,6 +285,10 @@ bool CreateMainWindow(int w, int h, bool maximized, Compositor& comp, std::strin
     if (!gHwnd || !CreateSwapChain()) {
         err = "no se pudo crear la ventana Direct3D";
         return false;
+    }
+    if (HMENU sys = GetSystemMenu(gHwnd, FALSE)) {  // menú del icono de la ventana (y Alt+Espacio)
+        AppendMenuW(sys, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(sys, MF_STRING, kAboutCmd, L"Acerca de Rotato...");
     }
     ShowWindow(gHwnd, maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
     UpdateWindow(gHwnd);

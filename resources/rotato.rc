@@ -1,2 +1,30 @@
+#pragma code_page(65001)
+#include "version.h"
+
 // Icono de la aplicación (explorador, barra de tareas y ventana)
 1 ICON "rotato.ico"
+
+// Propiedades del .exe (Explorador → Propiedades → Detalles)
+1 VERSIONINFO
+FILEVERSION ROTATO_VERSION_RC
+PRODUCTVERSION ROTATO_VERSION_RC
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "0C0A04B0"
+        BEGIN
+            VALUE "CompanyName", "Edu Pepillow"
+            VALUE "FileDescription", "Rotato"
+            VALUE "FileVersion", ROTATO_VERSION
+            VALUE "LegalCopyright", "© 2026 Edu Pepillow"
+            VALUE "ProductName", "Rotato"
+            VALUE "ProductVersion", ROTATO_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0C0A, 1200
+    END
+END

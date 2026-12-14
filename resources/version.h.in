@@ -1,0 +1,5 @@
+// Generado por CMake a partir de project(... VERSION ...): versión única para las dos plataformas.
+#pragma once
+#define ROTATO_VERSION "@PROJECT_VERSION@"
+#define ROTATO_VERSION_RC @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+#define ROTATO_COPYRIGHT "\xc2\xa9 2026 Edu Pepillow"

@@ -17,8 +17,10 @@ jobs:
       - name: Compilar
         run: cmake --build build -j 4
 
-      - name: Arquitecturas
-        run: lipo -info build/Rotato.app/Contents/MacOS/Rotato
+      - name: Arquitecturas y datos de la app
+        run: |
+          lipo -info build/Rotato.app/Contents/MacOS/Rotato
+          plutil -p build/Rotato.app/Contents/Info.plist
 
       - name: Autoprueba (Metal, entradas de prueba)
         timeout-minutes: 6
