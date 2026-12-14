@@ -297,13 +297,13 @@ FcLimits FcInputLimits(const InputConfig& in) {
             L.floorV = FcCurveToSignal(c, in.fullLevels, b.purple12 / 4095.0);
             L.floorFrom = 1;
         }
-    } else if (c == kCurveDLog && (in.camera == 1 || (in.camera == 2 && L.modeOn))) {
+    } else if (c == kCurveDLog && (in.camera == 0 || (in.camera == 1 && L.modeOn))) {
         // X9-8K: la tabla de DJI es con DR Expansion activado (EI nativos 800/4000; sin él son 320/1600 y
         // no hay datos). X9-6K: no tiene ese modo.
         const DLogClip* best = &kX9[6];
         for (const auto& p : kX9)
             if (std::abs(p.ei - in.ei) < std::abs(best->ei - in.ei)) best = &p;
-        L.clipV = FcCurveToSignal(c, in.fullLevels, (in.camera == 1 ? best->code6k : best->code8k) / 1023.0);
+        L.clipV = FcCurveToSignal(c, in.fullLevels, (in.camera == 0 ? best->code6k : best->code8k) / 1023.0);
         L.clipFrom = 1;
     }
     for (int k = 0; k < 3; ++k) L.clipCh[k] = L.clipV;
