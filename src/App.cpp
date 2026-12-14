@@ -3234,11 +3234,12 @@ static void RunRenderChecks(SelfTest& st) {
             const float m = std::frexp(f, &e);
             return std::ldexp(std::nearbyint(m * 2048.0f) / 2048.0f, e);
         };
-        auto expect = [&](int x, float* o) {
-            const float v = half((code(x) - 64.0f) / 876.0f);
+        auto expectAt = [&](int x, float k, float* o) {
+            const float v = half((code(x) - 64.0f) / 876.0f) * k;
             const float c[3] = {v, v, v};
             FcShade(b, c, o);
         };
+        auto expect = [&](int x, float* o) { expectAt(x, 1.0f, o); };
         int checked = 0, bad = 0, worstX = -1;
         double worst = 0;
         for (int x = 2; x < W - 2; ++x) {
@@ -3248,6 +3249,14 @@ static void RunRenderChecks(SelfTest& st) {
             for (int k = 0; k < 3; ++k)
                 flat &= std::fabs(e0[k] - e2[k]) < 0.02f && std::fabs(e1[k] - e2[k]) < 0.02f && std::fabs(e3[k] - e2[k]) < 0.02f &&
                         std::fabs(e4[k] - e2[k]) < 0.02f;
+            // un valor a menos de una diezmilésima de un borde puede caer a un lado u otro según el
+            // redondeo de cada GPU: esos se saltan (en el ensayo, el código 160 cae a -4,999 diafragmas)
+            for (int q = -2; q <= 2 && flat; ++q) {
+                float lo[3], hi[3];
+                expectAt(x + q, 0.9997f, lo);
+                expectAt(x + q, 1.0003f, hi);
+                for (int k = 0; k < 3; ++k) flat &= std::fabs(lo[k] - e2[k]) < 0.02f && std::fabs(hi[k] - e2[k]) < 0.02f;
+            }
             if (!flat) continue;
             float c[3];
             UyvyToRgb(buf.data(), RB, x, 200, c);
