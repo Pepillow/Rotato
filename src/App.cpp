@@ -1858,8 +1858,10 @@ static void FalseColorEditor() {
     if (!g.fcEditOpen) return;
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowSize(ImVec2(std::min(vp->WorkSize.x * 0.9f, 720 * g.dpi * kUiScale), 0), ImGuiCond_Appearing);
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x / 2, vp->WorkPos.y + vp->WorkSize.y * 0.12f),
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x / 2, vp->WorkPos.y + vp->WorkSize.y * 0.06f),
                             ImGuiCond_Appearing, ImVec2(0.5f, 0));
+    // en pantallas bajas no se sale: se desplaza por dentro
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, vp->WorkSize.y * 0.9f));
     if (!ImGui::Begin("Falso color · escalas", &g.fcEditOpen, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
                                                                    ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::End();
