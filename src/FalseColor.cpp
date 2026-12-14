@@ -316,6 +316,53 @@ std::vector<FcScale> FcBuiltinScales() {
         Band(90, 0.95f, 0.90f, 0.15f),
     };
     v.push_back(r);
+
+    // Escalas IRE con los umbrales que publican los fabricantes (para señales Rec 709). Fuera de sus
+    // tramos, la imagen en gris, como en las cámaras. El rojo va como aviso de quemado (margen 1 punto:
+    // empieza en 99 %), así también avisa de un canal quemado.
+    FcScale a;
+    a.id = "arri709";
+    a.name = "Escala de cámaras ARRI (Rec 709)";  // ARRI: Pu 0-2,5 · B 2,5-4 · G 38-42 · Pk 52-56 · Y 97-99 · R 99-100
+    a.stops = false;
+    a.builtin = true;
+    a.clipMargin = 1;
+    a.clipRgb[0] = 0.89f; a.clipRgb[1] = 0; a.clipRgb[2] = 0;
+    a.floorOn = false;
+    a.bands = {
+        Band(-1e9f, 0.68f, 0.0f, 0.87f),           // morado: 0-2,5
+        Band(2.5f, 0.0f, 0.0f, 0.87f),             // azul: 2,5-4
+        Band(4, 0.5f, 0.5f, 0.5f, true),
+        Band(38, 0.0f, 0.87f, 0.0f),               // verde: 38-42
+        Band(42, 0.5f, 0.5f, 0.5f, true),
+        Band(52, 1.0f, 0.8f, 1.0f),                // rosa: 52-56
+        Band(56, 0.5f, 0.5f, 0.5f, true),
+        Band(97, 0.87f, 0.87f, 0.0f),              // amarillo: 97-99
+    };
+    v.push_back(a);
+
+    FcScale rd;
+    rd.id = "red709";
+    rd.name = "Escala de cámaras RED (modo vídeo)";  // RED: Pu 0-4 · B 5 · T 10-12 · G 41-48 · Pk 61-70 · St 92-93 · Y 94-95 · O 96-98 · R 99-100
+    rd.stops = false;
+    rd.builtin = true;
+    rd.clipMargin = 1;
+    rd.clipRgb[0] = 1; rd.clipRgb[1] = 0; rd.clipRgb[2] = 0;
+    rd.floorOn = false;
+    rd.bands = {
+        Band(-1e9f, 0.5f, 0.0f, 0.6f),             // morado: 0-4
+        Band(5, 0.0f, 0.0f, 1.0f),                 // azul: 5
+        Band(6, 0.5f, 0.5f, 0.5f, true),
+        Band(10, 0.0f, 0.6f, 0.6f),                // verde azulado: 10-12
+        Band(13, 0.5f, 0.5f, 0.5f, true),
+        Band(41, 0.0f, 0.8f, 0.0f),                // verde: 41-48
+        Band(49, 0.5f, 0.5f, 0.5f, true),
+        Band(61, 1.0f, 0.6f, 0.8f),                // rosa: 61-70
+        Band(71, 0.5f, 0.5f, 0.5f, true),
+        Band(92, 0.9f, 0.85f, 0.55f),              // paja: 92-93
+        Band(94, 1.0f, 1.0f, 0.0f),                // amarillo: 94-95
+        Band(96, 1.0f, 0.55f, 0.0f),               // naranja: 96-98
+    };
+    v.push_back(rd);
     return v;
 }
 
@@ -324,7 +371,11 @@ void FcEnsureScales(AppConfig& c) {
         bool have = false;
         for (FcScale& s : c.fcScales)
             if (s.id == b.id) { have = true; s.builtin = true; }
-        if (!have) c.fcScales.insert(c.fcScales.begin() + std::min<size_t>(c.fcScales.size(), b.id == "ire" ? 1 : 0), b);
+        if (!have) {
+            size_t at = 0;  // en el orden de serie, delante de las del usuario
+            while (at < c.fcScales.size() && c.fcScales[at].builtin) ++at;
+            c.fcScales.insert(c.fcScales.begin() + at, b);
+        }
     }
 }
 
