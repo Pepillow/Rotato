@@ -748,10 +748,10 @@ static std::string SlotStatus(int s, ImVec4& col) {
             std::string s = src + st.modeName + (st.interlaced ? " (entrelazado)" : "");
             if (!st.sampling.empty()) s += "  ·  " + st.sampling;
             bool full = g.ui.inputs.count(s_slot) && g.ui.inputs[s_slot].fullLevels;
-            s += full ? " Full" : " Vídeo";
+            s += full ? " Full" : " Legal";
             if ((st.looksFull && !full) || (st.looksLegal && full)) {
                 col = kAmber;
-                s += "  ·  revisa los niveles";
+                s += "  ·  revisa el rango de la señal (legal/full)";
             }
             if (SourceStutters(st)) {
                 col = kAmber;
@@ -861,19 +861,21 @@ static void InputsPanel(std::vector<void*>& refs) {
                 auto stt = g.conns[c].cap->GetStatus();
                 if (!stt.note.empty()) Wrapped(kAmber, "%s", stt.note.c_str());
                 if (stt.signal) {
-                    Field("Niveles");
+                    Field("Rango de la señal");
                     int lv = ic.fullLevels ? 1 : 0;
-                    const char* lvs[] = {"Vídeo (64-940)", "Full (0-1023)"};
+                    const char* lvs[] = {"Legal (64-940)", "Full (0-1023)"};
                     ImGui::SetNextItemWidth(-1);
                     if (ImGui::Combo("##niveles", &lv, lvs, 2)) { ic.fullLevels = lv == 1; MarkDirty(); }
-                    Tip("Cómo codifica el equipo de origen la señal. Lo normal en SDI es Vídeo, sobre todo en YUV. "
-                        "Si los negros se ven aplastados y los blancos quemados, prueba Full; si se ve lavada, Vídeo.");
+                    Tip("Cómo codifica el equipo de origen la señal. Lo normal en SDI es legal; Sony en log suele salir en full "
+                        "salvo que la cámara o un conversor la pase a legal. Si los negros se ven aplastados y los blancos quemados, "
+                        "prueba Full; si se ve lavada, Legal. El LUT y el falso color trabajan sobre la señal ya leída con este rango: "
+                        "si el LUT se ve bien, el falso color también está bien.");
                     if (stt.looksFull && !ic.fullLevels)
                         Wrapped(kAmber, stt.sampling == "RGB 4:4:4"
                                             ? "La imagen tiene valores fuera de 64-940: probablemente llega en Full."
-                                            : "Los negros bajan bastante de 64: probablemente llega en Full.");
+                                            : "Los negros bajan bastante de 64: probablemente llega en full.");
                     if (stt.looksLegal && ic.fullLevels)
-                        Wrapped(kAmber, "Nada pasa de 64-940 y la imagen se recorta justo en 940 o 64: probablemente llega en Vídeo.");
+                        Wrapped(kAmber, "Nada pasa de 64-940 y la imagen se recorta justo en 940 o 64: probablemente llega en legal.");
                 }
                 if (stt.signal && stt.contentBits == 8)
                     Hint("La señal SDI va en 10 bits, pero lo que llega solo usa 8: el equipo de origen está sacando 8 bits.");

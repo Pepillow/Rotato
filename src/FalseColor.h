@@ -38,9 +38,8 @@ const std::vector<int>& FcCurveEIs(int curve, int camera = 0);
 double FcDecode(int curve, int ei, double e);
 double FcEncode(int curve, int ei, double lin);  // inversa (por bisección; la curva es creciente)
 
-// Señal tal como la lee Rotato (0..1 con los niveles de la entrada) -> valor de la curva. Sony,
-// Panasonic, Canon y DJI definen la curva en códigos de 10 bits (el gris de S-Log3 es el código 420);
-// ARRI, RED, Apple y Blackmagic la definen sobre el rango 0..1 de la señal (en SDI Vídeo, 0 = código 64).
+// Señal tal como la lee Rotato (0..1 con el rango de la entrada) -> valor de la curva: es la misma
+// señal que recibe el LUT, sin conversiones por fabricante.
 double FcSignalToCurve(int curve, bool fullLevels, double v);
 double FcCurveToSignal(int curve, bool fullLevels, double e);
 // Diafragmas respecto al gris medio de una señal v (-30 si no hay luz).

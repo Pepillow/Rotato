@@ -18,20 +18,19 @@ namespace {
 struct CurveDef {
     const char* key;
     const char* name;
-    bool code10;  // la curva está definida en códigos de 10 bits (ver FcSignalToCurve)
 };
 const CurveDef kCurves[kCurveCount] = {
-    {"rec709", "Rec 709 (IRE)", false},
-    {"logc3", "ARRI LogC3", false},
-    {"logc4", "ARRI LogC4", false},
-    {"slog3", "Sony S-Log3", true},
-    {"vlog", "Panasonic V-Log", true},
-    {"clog2", "Canon Log 2", true},
-    {"clog3", "Canon Log 3", true},
-    {"log3g10", "RED Log3G10", false},
-    {"applelog", "Apple Log", false},
-    {"dlog", "DJI D-Log", true},
-    {"bmdgen5", "Blackmagic Film Gen 5", false},
+    {"rec709", "Rec 709 (IRE)"},
+    {"logc3", "ARRI LogC3"},
+    {"logc4", "ARRI LogC4"},
+    {"slog3", "Sony S-Log3"},
+    {"vlog", "Panasonic V-Log"},
+    {"clog2", "Canon Log 2"},
+    {"clog3", "Canon Log 3"},
+    {"log3g10", "RED Log3G10"},
+    {"applelog", "Apple Log"},
+    {"dlog", "DJI D-Log"},
+    {"bmdgen5", "Blackmagic Film Gen 5"},
 };
 
 // ARRI LogC3 (SUP 3.x, "Linear Scene Exposure Factor"): cut, a, b, c, d, e, f por EI.
@@ -179,14 +178,11 @@ double FcEncode(int curve, int ei, double lin) {
     return 0.5 * (a + b);
 }
 
-double FcSignalToCurve(int curve, bool full, double v) {
-    if (!full && curve >= 0 && curve < kCurveCount && kCurves[curve].code10) return (64.0 + 876.0 * v) / 1023.0;
-    return v;
-}
-double FcCurveToSignal(int curve, bool full, double e) {
-    if (!full && curve >= 0 && curve < kCurveCount && kCurves[curve].code10) return (e * 1023.0 - 64.0) / 876.0;
-    return e;
-}
+// La curva se aplica a la señal tal como la recibe el LUT: ya leída con el rango de la entrada (legal
+// o full). Así, si el LUT del fabricante se ve bien, el falso color también. Una Sony que sale en full
+// va con la entrada en Full; convertida a legal (en la cámara o en un conversor), en Legal.
+double FcSignalToCurve(int, bool, double v) { return v; }
+double FcCurveToSignal(int, bool, double e) { return e; }
 
 double FcStopsAt(int curve, int ei, bool full, double v) {
     const double lin = FcDecode(curve, ei, FcSignalToCurve(curve, full, v));
