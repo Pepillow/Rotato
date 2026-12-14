@@ -144,10 +144,11 @@ const std::vector<FcCamera>& FcCameras(int c) {
             for (auto& p : kX9) e.push_back(p.ei);
             table[kCurveDLog].push_back({"Zenmuse X9-6K", e, {800, 5000}, {}, nullptr, 0, 0,
                                          "Quemado publicado por DJI para cada EI."});
+            // Ronin 4D 8K e Inspire 3 (X9-8K Air): mismo sensor. En el Air el modo va solo según la cadencia
+            // (activado a 8K 30 fps o menos).
             table[kCurveDLog].push_back({"Zenmuse X9-8K", Range(e, 200, 6400), {320, 1600}, {800, 4000}, "DR Expansion / Boost", 0, 0,
-                                         "Quemado publicado por DJI con DR Expansion activado; sin él, mídelo."});
-            table[kCurveDLog].push_back({"Zenmuse X9-8K Air (Inspire 3)", gen, {}, {}, nullptr, 0, 0,
-                                         "Sin datos publicados de quemado: mídelo."});
+                                         "Ronin 4D 8K e Inspire 3 (X9-8K Air). Quemado publicado por DJI con DR Expansion "
+                                         "activado; sin él, mídelo. En el Inspire 3 el modo va solo: activado a 8K 30 fps o menos."});
         }
         table[kCurveFLog2].push_back({"Fujifilm GFX ETERNA 55", gen, {800, 3200}, {}, nullptr, 0, 0,
                                       "Sin datos publicados de quemado: mídelo."});

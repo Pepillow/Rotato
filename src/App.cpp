@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -204,12 +205,12 @@ static std::string FcSignature(const FcScale& s, const InputConfig& in) {
     return r;
 }
 
-// Escala que se usa de verdad: la de la capa si es del modo de la entrada (Stops con curva log, IRE con
-// Rec 709); si no, la escala por defecto de ese modo. Nunca se mezclan.
+// Escala que se usa de verdad: la de la capa si vale para la entrada (con curva log, Stops o IRE; con
+// Rec 709, solo IRE); si no, la escala por defecto.
 static std::string FcResolve(const AppConfig& c, const std::string& id, const InputConfig& in) {
     const bool log = FcCurveIsLog(in.curve);
     const FcScale* s = FcFindScale(c, id);
-    if (s && s->stops == log) return id;
+    if (s && (log || !s->stops)) return id;  // una señal log se puede medir en Stops o en IRE; Rec 709 solo en IRE
     const std::string& d = log ? c.fcDefaultStops : c.fcDefaultIre;
     const FcScale* ds = FcFindScale(c, d);
     return ds && ds->stops == log ? d : log ? "rotato" : "ire";
@@ -2092,6 +2093,44 @@ static void FcFixLayerModes(int inputId) {
     for (auto& L : g.ui.templates) { fix(L.layers); fix(L.saved); }
 }
 
+// Registro de medidas: cada medida se añade a "Mediciones False Color.csv" en la carpeta de ajustes, con la
+// cámara, el EI, el modo y la señal, para poder pasar los datos de cada ISO a la tabla de Rotato.
+static void LogMeasure(const InputConfig& ic, int slot, const char* what, double v, const double* ch, int w, int h,
+                       const CaptureStatus& st) {
+    const std::string path = plat::ConfigPath("Mediciones False Color.csv");
+    FILE* test = plat::OpenFile(path, "rb");
+    const bool fresh = !test;
+    if (test) fclose(test);
+    FILE* f = plat::OpenFile(path, "ab");
+    if (!f) return;
+    if (fresh)
+        fputs("fecha;entrada;curva;camara;EI;modo;rango;medida;senal_pct;codigo_10bit;R_pct;G_pct;B_pct;stops;"
+              "publicado_stops;resolucion;fps;muestreo\r\n", f);
+    char date[32] = "";
+    const std::time_t t = std::time(nullptr);
+    if (const std::tm* lt = std::localtime(&t)) std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", lt);
+    const FcCamera& cam = FcCameraOf(ic);
+    InputConfig pub = ic;  // valor publicado en ese EI (sin medidas)
+    pub.measures.clear();
+    const FcLimits P = FcInputLimits(pub);
+    const bool clip = what[0] == 'q';
+    const double pubV = clip ? (P.clipFrom == 1 ? P.clipV : -1) : (P.floorFrom == 1 ? P.floorV : -1);
+    const double code = ic.fullLevels ? v * 1023.0 : 64.0 + v * 876.0;
+    auto n = [](double x, int d) {  // con coma decimal, como lo abre Excel en español
+        if (x < -1e8) return std::string();
+        std::string r = Num(x, d);
+        std::replace(r.begin(), r.end(), '.', ',');
+        return r;
+    };
+    fprintf(f, "%s;%s;%s;%s;%d;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%dx%d;%s;%s\r\n", date, SlotName(slot).c_str(), FcCurveName(ic.curve),
+            cam.name, ic.ei, FcModeActive(ic) ? cam.mode : "-", ic.fullLevels ? "Full" : "Legal", clip ? "quemado" : "ruido",
+            n(v * 100, 2).c_str(), n(code, 1).c_str(), n(ch ? ch[0] * 100 : -1e9, 2).c_str(), n(ch ? ch[1] * 100 : -1e9, 2).c_str(),
+            n(ch ? ch[2] * 100 : -1e9, 2).c_str(), n(FcStopsAt(ic.curve, ic.ei, ic.fullLevels, v), 2).c_str(),
+            n(pubV >= 0 ? FcStopsAt(ic.curve, ic.ei, ic.fullLevels, pubV) : -1e9, 2).c_str(), w, h, n(st.fps, 3).c_str(),
+            st.sampling.c_str());
+    fclose(f);
+}
+
 // Curva de una entrada, cámara, EI, modo y quemado/ruido (panel de entradas).
 static void InputCurveSection(int s, InputConfig& ic, int c) {
     const int inputId = s;  // las entradas se guardan por su id
@@ -2177,11 +2216,15 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
     else Hint(("Ruido de fondo" + at + ": sin medir.").c_str());
     const bool live = c >= 0 && c < (int)g.conns.size() && g.conns[c].cap && g.conns[c].cap->GetStatus().signal;
     double ch[3] = {-1, -1, -1};
+    int fw = 0, fh = 0;
     auto measure = [&](bool floor) {
         double r = -1;
         g.conns[c].cap->WithLatestFrame(~0ull, [&](const uint8_t* p, int w, int h, int rb, bool, int fmt) {
+            fw = w;
+            fh = h;
             r = floor ? FcMeasureFloor(p, w, h, rb, fmt, ic.fullLevels) : FcMeasureClip(p, w, h, rb, fmt, ic.fullLevels, ch);
         });
+        if (r >= 0) LogMeasure(ic, s, floor ? "ruido" : "quemado", r, floor ? nullptr : ch, fw, fh, g.conns[c].cap->GetStatus());
         return r;
     };
     {
@@ -2207,7 +2250,8 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
     }
     Tip("Quita la óptica o pon en cuadro algo que se queme del todo, con mucha luz, y pulsa. Rotato busca en cada canal R, G "
         "y B el nivel donde se apilan los píxeles: ese es el quemado de esta cámara con este EI (el balance de blancos "
-        "puede dejar cada canal en uno distinto). Sustituye al valor publicado para este EI.");
+        "puede dejar cada canal en uno distinto). Sustituye al valor publicado para este EI. Cada medida se apunta "
+        "también en \"Mediciones False Color.csv\", en la carpeta de ajustes de Rotato.");
     ImGui::SameLine();
     if (ImGui::SmallButton("Medir ruido")) {
         const double r = measure(true);
@@ -2245,6 +2289,16 @@ static std::string FcRuntimeNote(int inputId, const std::string& scale) {
     return it != g.fcRt.end() ? it->second.note : std::string();
 }
 
+// Lista de escalas para un desplegable: con una entrada log, las de Stops y debajo las de IRE; con Rec 709,
+// solo las de IRE.
+template <class F> static void FcScaleList(const std::string& cur, bool log, F pick) {
+    for (int pass = log ? 0 : 1; pass < 2; ++pass) {
+        if (log) ImGui::SeparatorText(pass == 0 ? "Stops" : "IRE");
+        for (const FcScale& x : g.ui.fcScales)
+            if (x.stops == (pass == 0) && ImGui::Selectable(x.name.c_str(), x.id == cur)) pick(x.id);
+    }
+}
+
 // Combo de escalas de una capa: solo las del modo de su entrada (Stops con curva log, IRE con Rec 709).
 // Mientras el editor está abierto para esta capa, la escala se elige allí.
 static void FcScaleCombo(const char* id, LayerConfig& l, const InputConfig& in, float width) {
@@ -2255,32 +2309,29 @@ static void FcScaleCombo(const char* id, LayerConfig& l, const InputConfig& in, 
     ImGui::BeginDisabled(ruled);
     ImGui::SetNextItemWidth(width);
     if (ImGui::BeginCombo(id, cs ? cs->name.c_str() : "Elegir escala...")) {
-        for (const FcScale& x : g.ui.fcScales)
-            if (x.stops == log && ImGui::Selectable(x.name.c_str(), x.id == cur)) { l.fc = x.id; MarkDirty(); }
+        FcScaleList(cur, log, [&](const std::string& id) { l.fc = id; MarkDirty(); });
         ImGui::EndCombo();
     }
     ImGui::EndDisabled();
     if (ruled) Tip("Mientras la ventana False Color está abierta, la escala de esta capa se elige allí.");
-    else Tip(log ? "Escalas en Stops (la entrada tiene curva log). Las de IRE solo valen para entradas Rec 709."
-                 : "Escalas en IRE (la entrada es Rec 709). Las de Stops necesitan la curva log de la cámara: elígela en la entrada.");
+    else Tip(log ? "Con curva log se puede medir en Stops respecto al gris medio o en IRE (% de la señal log)."
+                 : "La entrada es Rec 709: solo escalas IRE. Las de Stops necesitan la curva log de la cámara: elígela en la entrada.");
 }
 
 // Vista de la capa: imagen normal o False Color, con su escala.
 static void FalseColorSection(LayerConfig& l) {
     const InputConfig in = FcRefInput(l.input);
-    Field("Vista");
-    if (ImGui::RadioButton("Imagen", l.fc.empty()) && !l.fc.empty()) { l.fc.clear(); MarkDirty(); }
-    Tip("La imagen de la entrada, con su LUT si tiene.");
-    ImGui::SameLine();
-    if (ImGui::RadioButton("False Color", !l.fc.empty()) && l.fc.empty()) {
-        l.fc = FcDefaultFor(in);
+    bool on = !l.fc.empty();
+    if (ImGui::Checkbox("False Color", &on)) {
+        if (on) l.fc = FcDefaultFor(in);
+        else l.fc.clear();
         MarkDirty();
     }
-    Tip("Colorea la imagen según su exposición: en Stops respecto al gris medio con una curva log, o en IRE con "
-        "Rec 709. La curva se elige en la entrada. Se calcula píxel a píxel, sin LUT intermedio.");
+    Tip("Colorea la imagen según su exposición: en Stops respecto al gris medio o en IRE con una curva log, solo en IRE "
+        "con Rec 709. La curva se elige en la entrada. Se calcula píxel a píxel, sin LUT intermedio.");
     if (l.fc.empty()) return;
     if (l.fc != FcResolve(g.ui, l.fc, in)) { l.fc = FcResolve(g.ui, l.fc, in); MarkDirty(); }
-    Field(FcCurveIsLog(in.curve) ? "Escala (Stops)" : "Escala (IRE)");
+    Field("Escala");
     const float bw = ImGui::CalcTextSize("Editar").x + ImGui::GetStyle().FramePadding.x * 2;
     FcScaleCombo("##fcscale", l, in, ImGui::GetContentRegionAvail().x - bw - ImGui::GetStyle().ItemSpacing.x);
     ImGui::SameLine();
@@ -2363,25 +2414,21 @@ static void FalseColorEditor() {
     const InputConfig in = FcRefInput(g.fcEditInput);
     const bool refLog = FcCurveIsLog(in.curve);
     if (link && link->fc != g.fcEditScale) { g.fcEditScale = link->fc; g.fcSel = -1; }
-    {   // nunca una escala de un modo con una entrada del otro
-        const FcScale* x = FcFindScale(g.ui, g.fcEditScale);
-        if (!x || x->stops != refLog) FcEditSelect(FcResolve(g.ui, g.fcEditScale, in));
-    }
+    if (FcResolve(g.ui, g.fcEditScale, in) != g.fcEditScale) FcEditSelect(FcResolve(g.ui, g.fcEditScale, in));  // Stops con Rec 709
     FcScale* s = FcEditable(g.fcEditScale);
     if (!s) { ImGui::End(); return; }
     const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
 
     // ---- escala y entrada de referencia
     ImGui::BeginGroup();
-    Field(refLog ? "Escala (Stops)" : "Escala (IRE)");
+    Field("Escala");
     ImGui::SetNextItemWidth(half);
     if (ImGui::BeginCombo("##escala", s->name.c_str())) {
-        for (const FcScale& x : g.ui.fcScales)
-            if (x.stops == refLog && ImGui::Selectable(x.name.c_str(), x.id == s->id)) FcEditSelect(x.id);
+        FcScaleList(s->id, refLog, [](const std::string& id) { FcEditSelect(id); });
         ImGui::EndCombo();
     }
     Tip(link ? "La escala que elijas aquí es la de la capa que abrió esta ventana."
-             : "Escalas del modo de la entrada de referencia: Stops con curva log, IRE con Rec 709.");
+             : "Con una entrada log, escalas en Stops o en IRE; con Rec 709, solo en IRE.");
     ImGui::EndGroup();
     ImGui::SameLine();
     ImGui::BeginGroup();
@@ -2502,8 +2549,9 @@ static void FalseColorEditor() {
         s = FcEditable(g.fcEditScale);
         if (!s) { ImGui::End(); return; }
     }
-    Hint(s->stops ? "Mide en Stops respecto al gris medio: la entrada tiene curva log."
-                  : "Mide en IRE (% de la señal de vídeo): la entrada es Rec 709. El 100 % es el blanco; hasta 109 % es superblanco.");
+    Hint(s->stops ? "Mide en Stops respecto al gris medio."
+                  : refLog ? "Mide en IRE: % de la señal log tal como llega. El quemado está donde se quema el sensor, no en el 100 %."
+                           : "Mide en IRE: % de la señal Rec 709. El 100 % es el blanco; hasta 109 % es superblanco.");
 
     // ---- la barra
     ImGui::Dummy(ImVec2(0, 6 * g.dpi));
@@ -2705,7 +2753,7 @@ static void FalseColorEditor() {
                 if (std::fabs(m - opts[q]) < 0.01f) k = q;
             if (ImGui::Combo(id, &k, labs, 4)) { m = opts[k]; MarkDirty(); }
         } else {
-            if (ImGui::SliderFloat(id, &m, 0, 10, "%.0f IRE antes")) MarkDirty();
+            if (ImGui::SliderFloat(id, &m, 0, 10, below ? "%.0f IRE antes" : "%.0f IRE por encima")) MarkDirty();
         }
     };
     const FcLimits refL = FcInputLimits(in);
@@ -2722,7 +2770,7 @@ static void FalseColorEditor() {
     Tip("Cuánto antes del quemado empieza el aviso por luminancia. El aviso de canal quemado va siempre justo en el quemado.");
     ImGui::EndDisabled();
     ImGui::EndGroup();
-    if (s->stops) {  // en Rec 709 no hay ruido de fondo que medir: los negros se marcan con los primeros tramos
+    if (refLog) {  // en Rec 709 no hay ruido de fondo que medir: los negros se marcan con los primeros tramos
         ImGui::SameLine(0, 24 * g.dpi);
         ImGui::BeginGroup();
         if (ImGui::Checkbox("Sin información", &s->floorOn)) MarkDirty();
@@ -3088,7 +3136,7 @@ static void RightPanel(std::vector<void*>& refs) {
         if (l.kind == 1) {  // leyenda: solo la escala (la entrada da la curva y el quemado)
             const InputConfig lin = FcRefInput(l.input);
             if (l.fc.empty() || l.fc != FcResolve(g.ui, l.fc, lin)) { l.fc = FcResolve(g.ui, l.fc, lin); MarkDirty(); }
-            Field(FcCurveIsLog(lin.curve) ? "Escala (Stops)" : "Escala (IRE)");
+            Field("Escala");
             FcScaleCombo("##leyendaEscala", l, lin, -1);
             Tip("La barra muestra esta escala con la curva, el EI y el quemado de la entrada elegida arriba.");
             if (ImGui::Button("Editar escala")) FcOpenEditor(l.fc, l.input, l.id);
@@ -3989,15 +4037,22 @@ static void RunRenderChecks(SelfTest& st) {
             InputConfig r709;
             AppConfig cfg;
             FcEnsureScales(cfg);
-            const bool res = FcResolve(cfg, "rotato", r709) == "ire" && FcResolve(cfg, "ire", a4) == "rotato" &&
-                             FcResolve(cfg, "arri709", r709) == "arri709";
+            const bool res = FcResolve(cfg, "rotato", r709) == "ire" && FcResolve(cfg, "ire", a4) == "ire" &&
+                             FcResolve(cfg, "rotato", a4) == "rotato" && FcResolve(cfg, "arri709", r709) == "arri709";
+            // IRE sobre una señal log: el aviso va donde se quema el sensor (ALEXA 35 EI 800), no en el 100 %
+            bool ireLog = false;
+            if (const FcScale* i2 = FcFindScale(cfg, "ire")) {
+                const std::vector<FcBand> e2 = FcEffectiveBands(*i2, a4);
+                ireLog = std::fabs(e2.back().lo - (FcInputLimits(a4).clipV * 100 - i2->clipMargin)) < 1e-3;
+            }
             const FcScale* ire = FcFindScale(cfg, "ire");
             bool red = false;
             if (ire) {
                 const std::vector<FcBand> eff = FcEffectiveBands(*ire, r709);
                 red = std::fabs(eff.back().lo - (100 - ire->clipMargin)) < 1e-3 && FcInputLimits(r709).clipV == 1.0;
             }
-            st.Check(res && red, "False Color: Rec 709 solo con escalas IRE (aviso desde el 100 % menos el margen); log solo con Stops");
+            st.Check(res && red && ireLog, "False Color: Rec 709 solo con escalas IRE (aviso desde el 100 % menos el margen); log en "
+                                           "Stops o IRE (aviso en el quemado del sensor)");
         }
         // .tfc4 de OmniScope (extracto de una escala LogC4: puntos en el gris medio y a +1)
         const char* tfc =
