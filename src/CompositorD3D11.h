@@ -25,6 +25,8 @@ public:
     void InputSize(int slot, int& w, int& h) const override;
 
     bool Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes) override;
+    bool RenderView(const std::vector<LayerDraw>& layers, int w, int h) override;
+    void* ViewNativeTexture() override { return viewOut_; }
     int OutputWidth() const override { return outW_; }
     int OutputHeight() const override { return outH_; }
 
@@ -112,6 +114,14 @@ private:
     ID3D11Buffer* cbFc_ = nullptr;
     // key >= 0: LUT; key <= -2: falso color -(key + 2)
     ID3D11ShaderResourceView* GradedInput(int slot, int key);
+    void ComposeLayers(const std::vector<LayerDraw>& layers, ID3D11RenderTargetView* rtv, int W, int H);
+    // Vista aparte (ventana externa): composición y su imagen RGBA 8 bits al tamaño de la ventana.
+    ID3D11Texture2D* viewComp_ = nullptr;
+    ID3D11RenderTargetView* viewCompRTV_ = nullptr;
+    ID3D11ShaderResourceView* viewCompSRV_ = nullptr;
+    ID3D11Texture2D* viewOut_ = nullptr;
+    ID3D11RenderTargetView* viewOutRTV_ = nullptr;
+    int viewW_ = 0, viewH_ = 0;
 
     int outW_ = 0, outH_ = 0;
     ID3D11Texture2D* comp_ = nullptr;               // RGBA16F

@@ -50,6 +50,8 @@ public:
     int CreateFalseColor(const FcBuilt& fc, std::string& err) override;
     void DestroyFalseColor(int id) override;
     bool Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes) override;
+    bool RenderView(const std::vector<LayerDraw>& layers, int w, int h) override;
+    void* ViewNativeTexture() override { return (__bridge void*)viewOut_; }
     int OutputWidth() const override { return outW_; }
     int OutputHeight() const override { return outH_; }
     void* AcquireOutputTexture() override { return preview_ ? (void*)CFBridgingRetain(preview_) : nullptr; }
@@ -82,6 +84,10 @@ private:
     // key >= 0: LUT; key <= -2: falso color -(key + 2)
     id<MTLTexture> GradedInput(id<MTLCommandBuffer> cb, int slot, int key);
     static void Draw(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> p, int vw, int vh);
+    void ComposeLayers(id<MTLCommandBuffer> cb, const std::vector<LayerDraw>& layers, id<MTLTexture> target, int W, int H);
+    id<MTLTexture> viewComp_, viewOut_;  // vista aparte (ventana externa)
+    int viewW_ = 0, viewH_ = 0;
+    id<MTLRenderPipelineState> psPreviewBGRA_;
 
     id<MTLDevice> dev_;
     id<MTLCommandQueue> queue_;
@@ -137,7 +143,8 @@ bool CompositorMetal::Init(std::string& err) {
         !(psLayer_ = Pipeline(@"PSLayer", F16, err)) || !(psScaleH_ = Pipeline(@"PSScaleH", F16, err)) ||
         !(psScaleV_ = Pipeline(@"PSScaleV", F16, err)) || !(psEncode_ = Pipeline(@"PSEncode", MTLPixelFormatRGBA8Unorm, err)) ||
         !(psEncodeV210_ = Pipeline(@"PSEncodeV210", MTLPixelFormatRGB10A2Unorm, err)) ||
-        !(psPreview_ = Pipeline(@"PSPreview", MTLPixelFormatRGBA8Unorm, err)))
+        !(psPreview_ = Pipeline(@"PSPreview", MTLPixelFormatRGBA8Unorm, err)) ||
+        !(psPreviewBGRA_ = Pipeline(@"PSPreview", MTLPixelFormatBGRA8Unorm, err)))
         return false;
     return true;
 }
@@ -333,87 +340,115 @@ static MTLScissorRect Clip(const float* dest, int ow, int oh) {
     return MTLScissorRect{(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)std::max(0, x1 - x0), (NSUInteger)std::max(0, y1 - y0)};
 }
 
+void CompositorMetal::ComposeLayers(id<MTLCommandBuffer> cb, const std::vector<LayerDraw>& layers, id<MTLTexture> target, int W, int H) {
+    // 0) LUTs y falso color: cada combinación entrada + LUT (o escala) que se usa, una vez
+    auto keyOf = [](const LayerDraw& l) { return l.fc >= 0 ? -(l.fc + 2) : l.lut; };
+    std::map<std::pair<int, int>, id<MTLTexture>> graded;
+    for (const LayerDraw& l : layers)
+        if (keyOf(l) != -1 && HasInput(l.slot) && !graded.count({l.slot, keyOf(l)}))
+            graded[{l.slot, keyOf(l)}] = GradedInput(cb, l.slot, keyOf(l));
+
+    // 1) composición: el fondo a negro y cada capa encima, recortada a su rectángulo
+    bool cleared = false;
+    auto compPass = [&]() {
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:Pass(target, !cleared)];
+        cleared = true;
+        return e;
+    };
+    for (const LayerDraw& l : layers) {
+        if (!HasInput(l.slot)) continue;
+        const InputTex& t = inputs_[l.slot];
+        id<MTLTexture> src = t.rgb;
+        if (keyOf(l) != -1) {
+            auto gs = graded.find({l.slot, keyOf(l)});
+            if (gs != graded.end() && gs->second) src = gs->second;
+        }
+        const MTLScissorRect r = Clip(l.dest, W, H);
+        if (r.width == 0 || r.height == 0) continue;
+        const bool swap = l.rotation == 90 || l.rotation == 270;
+        const int destS = (int)(swap ? l.dest[3] : l.dest[2]), destT = (int)(swap ? l.dest[2] : l.dest[3]);
+        const int lim0x = (int)std::floor(l.crop[0] * t.w), lim0y = (int)std::floor(l.crop[1] * t.h);
+        const int lim1x = (int)std::ceil((l.crop[0] + l.crop[2]) * t.w) - 1, lim1y = (int)std::ceil((l.crop[1] + l.crop[3]) * t.h) - 1;
+        const int rows = lim1y - lim0y + 1;
+
+        if (l.scaler != 1 && destS > 0 && destT > 0 && rows > 0 && EnsureMid(destS, rows)) {
+            ScaleCB sc = {};
+            memcpy(sc.dest, l.dest, sizeof(sc.dest));
+            memcpy(sc.crop, l.crop, sizeof(sc.crop));
+            sc.size[0] = (float)t.w; sc.size[1] = (float)t.h;
+            sc.k[0] = l.kscale[0]; sc.k[1] = l.kscale[1];
+            sc.rot = l.rotation;
+            sc.scaler = l.scaler;
+            sc.anti = l.antiRing;
+            sc.sharp = l.sharpen;
+            sc.lim0[0] = lim0x; sc.lim0[1] = lim0y; sc.lim1[0] = lim1x; sc.lim1[1] = lim1y;
+            sc.destST[0] = (float)destS; sc.destST[1] = (float)destT;
+            sc.rows = rows;
+            // pasada s: fuente -> intermedia
+            id<MTLRenderCommandEncoder> eh = [cb renderCommandEncoderWithDescriptor:Pass(mid_, false)];
+            [eh setFragmentTexture:src atIndex:0];
+            [eh setFragmentBytes:&sc length:sizeof(sc) atIndex:0];
+            Draw(eh, psScaleH_, destS, rows);
+            [eh endEncoding];
+            // pasada t: intermedia -> salida, en el rectángulo de la capa
+            id<MTLRenderCommandEncoder> ev = compPass();
+            [ev setFragmentTexture:mid_ atIndex:0];
+            [ev setFragmentBytes:&sc length:sizeof(sc) atIndex:0];
+            [ev setScissorRect:r];
+            Draw(ev, psScaleV_, W, H);
+            [ev endEncoding];
+            continue;
+        }
+        // Píxel exacto (o caso límite): una pasada, sin interpolar.
+        LayerCB c = {};
+        memcpy(c.dest, l.dest, sizeof(c.dest));
+        memcpy(c.crop, l.crop, sizeof(c.crop));
+        c.size[0] = (float)t.w; c.size[1] = (float)t.h;
+        c.kscale[0] = l.kscale[0]; c.kscale[1] = l.kscale[1];
+        c.rotation = l.rotation;
+        c.scaler = l.scaler;
+        c.antiRing = l.antiRing;
+        c.sharpen = l.scaler == 1 ? 0.0f : l.sharpen;
+        id<MTLRenderCommandEncoder> e = compPass();
+        [e setFragmentTexture:src atIndex:0];
+        [e setFragmentBytes:&c length:sizeof(c) atIndex:0];
+        [e setScissorRect:r];
+        Draw(e, psLayer_, W, H);
+        [e endEncoding];
+    }
+    if (!cleared) [compPass() endEncoding];  // sin capas: negro
+
+}
+
+bool CompositorMetal::RenderView(const std::vector<LayerDraw>& layers, int w, int h) {
+    if (w <= 0 || h <= 0) return false;
+    @autoreleasepool {
+        if (w != viewW_ || h != viewH_ || !viewComp_) {
+            viewComp_ = MakeTex(w, h, MTLPixelFormatRGBA16Float, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            viewOut_ = MakeTex(w, h, MTLPixelFormatBGRA8Unorm, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            if (!viewComp_ || !viewOut_) { viewW_ = viewH_ = 0; return false; }
+            viewW_ = w;
+            viewH_ = h;
+        }
+        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+        ComposeLayers(cb, layers, viewComp_, w, h);
+        EncodeCB ec = {{w, h}, 0, 0};
+        id<MTLRenderCommandEncoder> ep = [cb renderCommandEncoderWithDescriptor:Pass(viewOut_, false)];
+        [ep setFragmentTexture:viewComp_ atIndex:0];
+        [ep setFragmentBytes:&ec length:sizeof(ec) atIndex:0];
+        Draw(ep, psPreviewBGRA_, w, h);
+        [ep endEncoding];
+        [cb commit];
+    }
+    return true;
+}
+
 bool CompositorMetal::Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes) {
     if (!comp_) return false;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [queue_ commandBuffer];
 
-        // 0) LUTs y falso color: cada combinación entrada + LUT (o escala) que se usa, una vez
-        auto keyOf = [](const LayerDraw& l) { return l.fc >= 0 ? -(l.fc + 2) : l.lut; };
-        std::map<std::pair<int, int>, id<MTLTexture>> graded;
-        for (const LayerDraw& l : layers)
-            if (keyOf(l) != -1 && HasInput(l.slot) && !graded.count({l.slot, keyOf(l)}))
-                graded[{l.slot, keyOf(l)}] = GradedInput(cb, l.slot, keyOf(l));
-
-        // 1) composición: el fondo a negro y cada capa encima, recortada a su rectángulo
-        bool cleared = false;
-        auto compPass = [&]() {
-            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:Pass(comp_, !cleared)];
-            cleared = true;
-            return e;
-        };
-        for (const LayerDraw& l : layers) {
-            if (!HasInput(l.slot)) continue;
-            const InputTex& t = inputs_[l.slot];
-            id<MTLTexture> src = t.rgb;
-            if (keyOf(l) != -1) {
-                auto gs = graded.find({l.slot, keyOf(l)});
-                if (gs != graded.end() && gs->second) src = gs->second;
-            }
-            const MTLScissorRect r = Clip(l.dest, outW_, outH_);
-            if (r.width == 0 || r.height == 0) continue;
-            const bool swap = l.rotation == 90 || l.rotation == 270;
-            const int destS = (int)(swap ? l.dest[3] : l.dest[2]), destT = (int)(swap ? l.dest[2] : l.dest[3]);
-            const int lim0x = (int)std::floor(l.crop[0] * t.w), lim0y = (int)std::floor(l.crop[1] * t.h);
-            const int lim1x = (int)std::ceil((l.crop[0] + l.crop[2]) * t.w) - 1, lim1y = (int)std::ceil((l.crop[1] + l.crop[3]) * t.h) - 1;
-            const int rows = lim1y - lim0y + 1;
-
-            if (l.scaler != 1 && destS > 0 && destT > 0 && rows > 0 && EnsureMid(destS, rows)) {
-                ScaleCB sc = {};
-                memcpy(sc.dest, l.dest, sizeof(sc.dest));
-                memcpy(sc.crop, l.crop, sizeof(sc.crop));
-                sc.size[0] = (float)t.w; sc.size[1] = (float)t.h;
-                sc.k[0] = l.kscale[0]; sc.k[1] = l.kscale[1];
-                sc.rot = l.rotation;
-                sc.scaler = l.scaler;
-                sc.anti = l.antiRing;
-                sc.sharp = l.sharpen;
-                sc.lim0[0] = lim0x; sc.lim0[1] = lim0y; sc.lim1[0] = lim1x; sc.lim1[1] = lim1y;
-                sc.destST[0] = (float)destS; sc.destST[1] = (float)destT;
-                sc.rows = rows;
-                // pasada s: fuente -> intermedia
-                id<MTLRenderCommandEncoder> eh = [cb renderCommandEncoderWithDescriptor:Pass(mid_, false)];
-                [eh setFragmentTexture:src atIndex:0];
-                [eh setFragmentBytes:&sc length:sizeof(sc) atIndex:0];
-                Draw(eh, psScaleH_, destS, rows);
-                [eh endEncoding];
-                // pasada t: intermedia -> salida, en el rectángulo de la capa
-                id<MTLRenderCommandEncoder> ev = compPass();
-                [ev setFragmentTexture:mid_ atIndex:0];
-                [ev setFragmentBytes:&sc length:sizeof(sc) atIndex:0];
-                [ev setScissorRect:r];
-                Draw(ev, psScaleV_, outW_, outH_);
-                [ev endEncoding];
-                continue;
-            }
-            // Píxel exacto (o caso límite): una pasada, sin interpolar.
-            LayerCB c = {};
-            memcpy(c.dest, l.dest, sizeof(c.dest));
-            memcpy(c.crop, l.crop, sizeof(c.crop));
-            c.size[0] = (float)t.w; c.size[1] = (float)t.h;
-            c.kscale[0] = l.kscale[0]; c.kscale[1] = l.kscale[1];
-            c.rotation = l.rotation;
-            c.scaler = l.scaler;
-            c.antiRing = l.antiRing;
-            c.sharpen = l.scaler == 1 ? 0.0f : l.sharpen;
-            id<MTLRenderCommandEncoder> e = compPass();
-            [e setFragmentTexture:src atIndex:0];
-            [e setFragmentBytes:&c length:sizeof(c) atIndex:0];
-            [e setScissorRect:r];
-            Draw(e, psLayer_, outW_, outH_);
-            [e endEncoding];
-        }
-        if (!cleared) [compPass() endEncoding];  // sin capas: negro
+        ComposeLayers(cb, layers, comp_, outW_, outH_);
 
         // 2) RGB -> UYVY / v210
         EncodeCB ec = {{outW_, outH_}, opt.sharpen, 0};

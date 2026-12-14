@@ -378,7 +378,114 @@ void EndFrame(std::mutex& gpu, const std::string& screenshot) {
     gSwap->Present(1, 0);
 }
 
+// ---- ventana externa
+namespace {
+HWND gExt = nullptr;
+IDXGISwapChain1* gExtSwap = nullptr;
+int gExtW = 0, gExtH = 0;
+bool gExtFull = false;
+RECT gExtRestore = {};
+LONG gExtStyle = 0;
+
+void ExtFullscreen(bool on) {
+    if (!gExt || on == gExtFull) return;
+    if (on) {
+        GetWindowRect(gExt, &gExtRestore);
+        gExtStyle = GetWindowLongW(gExt, GWL_STYLE);
+        MONITORINFO mi = {sizeof(mi)};
+        GetMonitorInfoW(MonitorFromWindow(gExt, MONITOR_DEFAULTTONEAREST), &mi);
+        SetWindowLongW(gExt, GWL_STYLE, (gExtStyle & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+        SetWindowPos(gExt, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    } else {
+        SetWindowLongW(gExt, GWL_STYLE, gExtStyle);
+        SetWindowPos(gExt, nullptr, gExtRestore.left, gExtRestore.top, gExtRestore.right - gExtRestore.left,
+                     gExtRestore.bottom - gExtRestore.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
+    }
+    gExtFull = on;
+}
+
+LRESULT WINAPI ExtProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_LBUTTONDBLCLK: ExtFullscreen(!gExtFull); return 0;
+    case WM_KEYDOWN:
+        if (wp == 'F') ExtFullscreen(!gExtFull);
+        if (wp == VK_ESCAPE) ExtFullscreen(false);
+        return 0;
+    case WM_CLOSE: ShowWindow(h, SW_HIDE); return 0;  // se oculta; Rotato la da por cerrada
+    case WM_ERASEBKGND: return 1;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+}  // namespace
+
+bool ExtWindowOpen() {
+    if (!gExt) {
+        HICON icon = LoadIconW(gInst, MAKEINTRESOURCEW(1));
+        WNDCLASSEXW wc = {sizeof(wc), CS_DBLCLKS, ExtProc, 0, 0, gInst, icon, LoadCursor(nullptr, IDC_ARROW),
+                          (HBRUSH)GetStockObject(BLACK_BRUSH), nullptr, L"RotatoVentana", icon};
+        RegisterClassExW(&wc);
+        gExt = CreateWindowW(L"RotatoVentana", L"Rotato · ventana (doble clic: pantalla completa)", WS_OVERLAPPEDWINDOW,
+                             CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720, nullptr, nullptr, gInst, nullptr);
+        if (!gExt) return false;
+        IDXGIDevice* dxgiDev = nullptr;
+        IDXGIAdapter* adapter = nullptr;
+        IDXGIFactory2* factory = nullptr;
+        if (FAILED(gDev->QueryInterface(IID_PPV_ARGS(&dxgiDev)))) return false;
+        dxgiDev->GetAdapter(&adapter);
+        adapter->GetParent(IID_PPV_ARGS(&factory));
+        DXGI_SWAP_CHAIN_DESC1 sd = {};
+        sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.SampleDesc.Count = 1;
+        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sd.BufferCount = 2;
+        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        HRESULT hr = factory->CreateSwapChainForHwnd(gDev, gExt, &sd, nullptr, nullptr, &gExtSwap);
+        factory->Release();
+        adapter->Release();
+        dxgiDev->Release();
+        if (FAILED(hr)) { DestroyWindow(gExt); gExt = nullptr; return false; }
+    }
+    ShowWindow(gExt, SW_SHOWNORMAL);
+    return true;
+}
+
+void ExtWindowClose() {
+    if (gExt) ShowWindow(gExt, SW_HIDE);
+}
+
+bool ExtWindowIsOpen() { return gExt && IsWindowVisible(gExt); }
+
+void ExtWindowSize(int& w, int& h) {
+    w = h = 0;
+    if (!ExtWindowIsOpen() || IsIconic(gExt)) return;
+    RECT r;
+    GetClientRect(gExt, &r);
+    w = r.right - r.left;
+    h = r.bottom - r.top;
+}
+
+bool ExtWindowFullscreen() { return gExtFull; }
+void ExtWindowSetFullscreen(bool on) { ExtFullscreen(on); }
+
+void ExtWindowPresent(void* viewTexture, int w, int h) {
+    if (!gExtSwap || !viewTexture || w <= 0 || h <= 0) return;
+    if (w != gExtW || h != gExtH) {
+        gCtx->OMSetRenderTargets(0, nullptr, nullptr);
+        gExtSwap->ResizeBuffers(0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0);
+        gExtW = w;
+        gExtH = h;
+    }
+    ID3D11Texture2D* bb = nullptr;
+    if (FAILED(gExtSwap->GetBuffer(0, IID_PPV_ARGS(&bb)))) return;
+    gCtx->CopyResource(bb, (ID3D11Texture2D*)viewTexture);
+    bb->Release();
+    gExtSwap->Present(0, 0);  // sin esperar al refresco: la interfaz ya marca el ritmo
+}
+
 void DestroyMainWindow() {
+    if (gExtSwap) { gExtSwap->Release(); gExtSwap = nullptr; }
+    if (gExt) { DestroyWindow(gExt); gExt = nullptr; }
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     if (gRTV) { gRTV->Release(); gRTV = nullptr; }

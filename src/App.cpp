@@ -109,9 +109,18 @@ struct App {
         int handle = -1;
         std::string sig;
         std::string note;        // aviso para la interfaz (escala que no cuadra con la entrada)
-        bool used = false;
+        int idle = 0;            // composiciones seguidas sin usarse (se libera al rato)
     };
     std::map<std::string, FcRuntime> fcRt;
+    // Leyendas: imagen subida como una entrada más (ranura kLegendSlot0 + n), por escala + entrada
+    struct LegendRuntime {
+        int slot = -1;
+        std::string sig;
+        int idle = 0;
+    };
+    std::map<std::string, LegendRuntime> legendRt;
+    // Ventana externa
+    bool extShown = false;
     // Editor de escalas de falso color (ventana aparte)
     bool fcEditOpen = false;
     std::string fcEditScale = "rotato";  // escala que se edita
@@ -200,7 +209,7 @@ static int FalseColorHandle(const AppConfig& c, int inputId, const InputConfig& 
     std::string sig = FcSignature(*s, in);
     if (s->stops && !FcCurveIsLog(in.curve) && ire) sig += "#" + FcSignature(*ire, in);
     App::FcRuntime& rt = g.fcRt[std::to_string(inputId) + "|" + scaleId];
-    rt.used = true;
+    rt.idle = 0;
     if (rt.handle >= 0 && rt.sig == sig) return rt.handle;
     if (rt.handle >= 0) g.comp->DestroyFalseColor(rt.handle);
     const FcBuilt b = FcBuild(*s, in, ire);
@@ -209,6 +218,99 @@ static int FalseColorHandle(const AppConfig& c, int inputId, const InputConfig& 
     rt.sig = sig;
     rt.note = rt.handle >= 0 ? b.note : err;
     return rt.handle;
+}
+
+static const int kLegendSlot0 = 48;  // ranuras del compositor para las leyendas (las entradas usan 0..)
+static const int kLegendW = 1600, kLegendH = 96;
+
+// Leyenda de una escala con una entrada, subida como textura (con 'gpu' tomado). Devuelve la ranura.
+static int LegendSlot(const AppConfig& c, int inputId, const InputConfig& in, const std::string& scaleId) {
+    const FcScale* s = FcFindScale(c, scaleId);
+    if (!s) return -1;
+    const FcScale* shown = s->stops && !FcCurveIsLog(in.curve) ? FcFindScale(c, "ire") : s;
+    if (!shown) return -1;
+    const std::string sig = FcSignature(*shown, in);
+    App::LegendRuntime& rt = g.legendRt[std::to_string(inputId) + "|" + scaleId];
+    rt.idle = 0;
+    if (rt.slot < 0) {
+        std::set<int> used;
+        for (auto& [k, r] : g.legendRt) used.insert(r.slot);
+        rt.slot = kLegendSlot0;
+        while (used.count(rt.slot)) ++rt.slot;
+    }
+    if (rt.sig != sig) {
+        const std::vector<uint8_t> img = FcLegendImage(*shown, in, kLegendW, kLegendH);
+        g.comp->UploadInput(rt.slot, img.data(), kLegendW, kLegendH, ((kLegendW + 63) / 64) * 256, false, 2, true);
+        rt.sig = sig;
+    }
+    return rt.slot;
+}
+
+// Capas de un layout listas para el compositor a ow x oh (con 'gpu' tomado). Sin señal no se dibuja nada:
+// nunca una imagen congelada que parezca buena.
+static std::vector<LayerDraw> BuildDraws(const std::vector<LayerConfig>& layers, const std::map<int, InputConfig>& slots,
+                                         const AppConfig& presets, const std::vector<std::pair<int, ICapture*>>& caps, int ow,
+                                         int oh) {
+    std::vector<LayerDraw> draws;
+    for (const LayerConfig& l : layers) {
+        auto it = slots.find(l.input);
+        int c = -1;
+        InputConfig legendIn;  // la leyenda va entera, sin el recorte de la entrada
+        const InputConfig* place = &legendIn;
+        if (l.kind == 1) {
+            if (l.fc.empty()) continue;
+            c = LegendSlot(presets, l.input, it != slots.end() ? it->second : InputConfig(), l.fc);
+            if (c < 0) continue;
+        } else {
+            if (it == slots.end() || it->second.device < 0) continue;
+            c = it->second.device;
+            bool live = c < (int)g.conns.size() && g.conns[c].demoPattern >= 0;
+            for (auto& p : caps) live |= p.first == c && p.second->GetStatus().signal;
+            if (!live) continue;
+            place = &it->second;
+        }
+        int sw, sh;
+        g.comp->InputSize(c, sw, sh);
+        LayerPlacement pl;
+        if (!sw || !PlaceLayer(l, *place, sw, sh, ow, oh, pl)) continue;
+        LayerDraw d;
+        d.slot = c;
+        memcpy(d.dest, pl.dest, sizeof(d.dest));
+        memcpy(d.crop, pl.crop, sizeof(d.crop));
+        d.kscale[0] = pl.kscale[0];
+        d.kscale[1] = pl.kscale[1];
+        d.rotation = pl.rotation;
+        const ScaleSettings ss = ResolveScale(presets, l, pl.zoom);
+        d.scaler = ss.scaler;
+        d.antiRing = ss.antiRing;
+        d.sharpen = l.kind == 1 ? 0.0f : ss.sharpen;
+        if (l.kind == 0) {
+            if (!l.lut.empty()) {
+                auto lr = g.lutRt.find(l.lut);
+                if (lr != g.lutRt.end()) d.lut = lr->second.handle;
+            }
+            if (!l.fc.empty()) d.fc = FalseColorHandle(presets, l.input, it->second, l.fc);
+        }
+        draws.push_back(d);
+    }
+    return draws;
+}
+
+// Libera falsos colores y leyendas que nadie usa desde hace un rato (con 'gpu' tomado). La salida y la
+// ventana externa componen por separado: se espera unos segundos antes de soltar nada.
+static void CollectIdle() {
+    for (auto it = g.fcRt.begin(); it != g.fcRt.end();) {
+        if (++it->second.idle > 600) {
+            if (it->second.handle >= 0) g.comp->DestroyFalseColor(it->second.handle);
+            it = g.fcRt.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = g.legendRt.begin(); it != g.legendRt.end();) {
+        if (++it->second.idle > 600) it = g.legendRt.erase(it);
+        else ++it;
+    }
 }
 
 // Lo llama el hilo de la tarjeta (con salida) o la interfaz (sin salida).
@@ -244,48 +346,36 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
                 g.comp->UploadInput(c, p, w, h, rb, il, fmt, full);
             });
         }
-        std::vector<LayerDraw> draws;
-        const int ow = g.comp->OutputWidth(), oh = g.comp->OutputHeight();
-        for (const LayerConfig& l : layers) {
-            auto it = slots.find(l.input);
-            if (it == slots.end() || it->second.device < 0) continue;
-            int c = it->second.device;
-            // Sin señal no se dibuja nada: nunca una imagen congelada que parezca buena.
-            bool live = c < (int)g.conns.size() && g.conns[c].demoPattern >= 0;
-            for (auto& p : caps) live |= p.first == c && p.second->GetStatus().signal;
-            int sw, sh;
-            g.comp->InputSize(c, sw, sh);
-            LayerPlacement pl;
-            if (!live || !sw || !PlaceLayer(l, it->second, sw, sh, ow, oh, pl)) continue;
-            LayerDraw d;
-            d.slot = c;
-            memcpy(d.dest, pl.dest, sizeof(d.dest));
-            memcpy(d.crop, pl.crop, sizeof(d.crop));
-            d.kscale[0] = pl.kscale[0];
-            d.kscale[1] = pl.kscale[1];
-            d.rotation = pl.rotation;
-            const ScaleSettings ss = ResolveScale(presets, l, pl.zoom);
-            d.scaler = ss.scaler;
-            d.antiRing = ss.antiRing;
-            d.sharpen = ss.sharpen;
-            if (!l.lut.empty()) {
-                auto lr = g.lutRt.find(l.lut);
-                if (lr != g.lutRt.end()) d.lut = lr->second.handle;
-            }
-            if (!l.fc.empty()) d.fc = FalseColorHandle(presets, l.input, it->second, l.fc);
-            draws.push_back(d);
-        }
+        const std::vector<LayerDraw> draws =
+            BuildDraws(layers, slots, presets, caps, g.comp->OutputWidth(), g.comp->OutputHeight());
         g.comp->Render(draws, opt, dst, rowBytes);
-        // los que ya no usa ninguna capa se liberan
-        for (auto it = g.fcRt.begin(); it != g.fcRt.end();) {
-            if (!it->second.used) {
-                if (it->second.handle >= 0) g.comp->DestroyFalseColor(it->second.handle);
-                it = g.fcRt.erase(it);
-            } else {
-                it->second.used = false;
-                ++it;
-            }
-        }
+        CollectIdle();
+    }
+    for (auto& p : caps) p.second->Drop();
+}
+
+// Ventana externa: el layout elegido, compuesto al tamaño de la ventana (lo llama la interfaz).
+static void RenderExtWindow() {
+    int w = 0, h = 0;
+    plat::ExtWindowSize(w, h);
+    if (w <= 0 || h <= 0) return;
+    std::vector<std::pair<int, ICapture*>> caps;
+    std::vector<LayerConfig> layers;
+    std::map<int, InputConfig> slots;
+    AppConfig presets;
+    {
+        std::lock_guard<std::mutex> lk(g.state);
+        for (auto& [c, in] : g.caps) { in->Retain(); caps.push_back({c, in}); }
+        for (const LayoutConfig& L : g.cfg.layouts)
+            if (L.name == g.cfg.extLayout) { layers = L.layers; break; }
+        slots = g.cfg.inputs;
+        presets.scalePresets = g.cfg.scalePresets;
+        presets.fcScales = g.cfg.fcScales;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g.gpu);
+        const std::vector<LayerDraw> draws = BuildDraws(layers, slots, presets, caps, w, h);
+        if (g.comp->RenderView(draws, w, h)) plat::ExtWindowPresent(g.comp->ViewNativeTexture(), w, h);
     }
     for (auto& p : caps) p.second->Drop();
 }
@@ -1135,13 +1225,50 @@ static void PushPanelScrollbar(bool scrolls) {
     ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(1, 1, 1, .32f * a));
 }
 
+// Ventana externa: otro layout en un monitor del ordenador (para tener aparte el falso color, por ejemplo).
+static void ExtWindowSection() {
+    ImGui::Spacing();
+    Section("Ventana externa");
+    bool on = g.ui.extOpen;
+    if (ImGui::Checkbox("Mostrar en otra ventana", &on)) {
+        g.ui.extOpen = on;
+        if (on && g.ui.extLayout.empty() && !g.ui.layouts.empty()) g.ui.extLayout = g.ui.layouts[0].name;
+        MarkDirty();
+    }
+    Tip("Abre una ventana con otro layout, para llevarla a otro monitor del ordenador (HDMI o DisplayPort). "
+        "Arrástrala a ese monitor y haz doble clic (o pulsa F) para ponerla a pantalla completa; Esc la devuelve a "
+        "ventana. El lienzo toma el tamaño de la ventana, también en monitores panorámicos. La salida SDI sigue "
+        "con el layout que tengas seleccionado.");
+    if (!g.ui.extOpen) return;
+    Field("Layout de la ventana");
+    ImGui::SetNextItemWidth(-1);
+    const bool found = std::any_of(g.ui.layouts.begin(), g.ui.layouts.end(),
+                                   [](const LayoutConfig& L) { return L.name == g.ui.extLayout; });
+    if (ImGui::BeginCombo("##extlayout", found ? g.ui.extLayout.c_str() : "Elegir layout...")) {
+        for (const LayoutConfig& L : g.ui.layouts)
+            if (ImGui::Selectable(L.name.c_str(), L.name == g.ui.extLayout)) { g.ui.extLayout = L.name; MarkDirty(); }
+        ImGui::EndCombo();
+    }
+    int w = 0, h = 0;
+    plat::ExtWindowSize(w, h);
+    if (w > 0) Hint(("Lienzo " + std::to_string(w) + " × " + std::to_string(h) + (plat::ExtWindowFullscreen() ? " · pantalla completa" : "")).c_str());
+    if (ImGui::SmallButton(plat::ExtWindowFullscreen() ? "Salir de pantalla completa" : "Pantalla completa"))
+        plat::ExtWindowSetFullscreen(!plat::ExtWindowFullscreen());
+    Tip("Pantalla completa en el monitor donde esté la ventana.");
+}
+
 static void LeftPanel(std::vector<void*>& refs) {
     InputsPanel(refs);
     OutputSection();
+    ExtWindowSection();
 }
 
 // ============================================================ editor (centro)
 static std::string LayerLabel(const LayerConfig& l) {
+    if (l.kind == 1) {
+        const FcScale* sc = FcFindScale(g.ui, l.fc);
+        return "Capa " + std::to_string(l.id) + " · Leyenda" + (sc ? " · " + sc->name : std::string());
+    }
     std::string s = "Capa " + std::to_string(l.id) + " · " + SlotShort(l.input);
     if (l.cropMode && l.cropOn) s += " (recorte)";
     return s;
@@ -2650,6 +2777,20 @@ static void RightPanel(std::vector<void*>& refs) {
         MarkDirty();
     }
     ImGui::SameLine();
+    if (ImGui::Button("+ Leyenda")) {
+        LayerConfig l;
+        l.kind = 1;
+        l.input = g.ui.inputs.empty() ? 0 : g.ui.inputs.begin()->first;
+        l.fc = FcDefaultFor(FcRefInput(l.input));
+        l.cell[0] = 0.05f; l.cell[1] = 0.9f; l.cell[2] = 0.9f; l.cell[3] = 0.08f;
+        l.id = NextLayerId(*L);
+        L->layers.push_back(l);
+        g.selLayer = (int)L->layers.size() - 1;
+        MarkDirty();
+    }
+    Tip("Añade la barra del falso color (colores y diafragmas o %) como una capa más: se mueve y se escala como "
+        "cualquier capa, en la salida SDI o en la ventana externa.");
+    ImGui::SameLine();
     ImGui::BeginDisabled(g.selLayer < 0);
     if (IconButton("duplicarCapa", ICON_COPY, "Duplicar",
                    "Duplicar la capa con todos sus ajustes (" KEY_MOD "+D). " KEY_MOD "+C y " KEY_MOD "+V copian y pegan, también en otro layout."))
@@ -2693,6 +2834,23 @@ static void RightPanel(std::vector<void*>& refs) {
             MarkDirty();
         }
         ImGui::PopItemWidth();
+
+        if (l.kind == 1) {  // leyenda: solo la escala (la entrada da la curva y el quemado)
+            Field("Escala");
+            const FcScale* cur = FcFindScale(g.ui, l.fc);
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::BeginCombo("##leyendaEscala", cur ? cur->name.c_str() : "Elegir escala...")) {
+                for (const FcScale& sc : g.ui.fcScales)
+                    if (ImGui::Selectable((sc.name + (sc.stops ? "   · diafragmas" : "   · IRE")).c_str(), sc.id == l.fc)) {
+                        l.fc = sc.id;
+                        MarkDirty();
+                    }
+                ImGui::EndCombo();
+            }
+            Tip("La barra muestra esta escala con la curva, el EI y el quemado de la entrada elegida arriba.");
+            if (ImGui::Button("Editar escala")) FcOpenEditor(l.fc, l.input);
+            return;
+        }
 
         Field("Zona de la entrada");
         if (ImGui::Button("Dividir multiview...")) ImGui::OpenPopup("dividir");
@@ -3527,6 +3685,44 @@ static void RunRenderChecks(SelfTest& st) {
         st.Check(rt, "falso color: .tfc4 exportado y vuelto a leer da la misma escala");
     }
 
+    // Leyenda del falso color como capa: la barra de la escala de serie con LogC4 a toda la anchura; el gris
+    // medio (0) sale verde. Y la vista aparte (ventana externa) compone el mismo layout a otro tamaño.
+    {
+        const InputConfig before = g.ui.inputs[0];
+        g.ui.inputs[0].curve = kCurveLogC4;
+        g.ui.inputs[0].ei = 800;
+        LayoutConfig LL;
+        LL.name = "prueba leyenda";
+        LayerConfig lg;
+        lg.kind = 1;
+        lg.input = 0;
+        lg.fc = "rotato";
+        lg.id = 1;
+        LL.layers.push_back(lg);
+        g.ui.layouts.push_back(LL);
+        renderLayout((int)g.ui.layouts.size() - 1);
+        // leyenda 1600x96 encajada en 1920 de ancho (x1,2), centrada en vertical; escala de -9 a +11
+        const float k = 1920.0f / kLegendW, top = (1080 - kLegendH * k) / 2;
+        const int x0 = 18, x1 = kLegendW - 18;
+        const int xg = (int)((x0 + (0.0 + 9.0) / 20.0 * (x1 - x0)) * k), yg = (int)(top + 25 * k);
+        char what[200];
+        float c[3];
+        UyvyToRgb(buf.data(), RB, xg, yg, c);
+        snprintf(what, sizeof(what), "leyenda como capa: el gris medio sale verde (%.2f %.2f %.2f en %d,%d)", c[0], c[1], c[2], xg, yg);
+        st.Check(IsColor(buf.data(), RB, xg, yg, 0.15f, 0.85f, 0.20f), what);
+        bool viewOk = false;
+        {
+            std::vector<std::pair<int, ICapture*>> none;
+            std::lock_guard<std::mutex> lk(g.gpu);
+            const std::vector<LayerDraw> d = BuildDraws(LL.layers, g.ui.inputs, g.ui, none, 2560, 720);
+            viewOk = !d.empty() && g.comp->RenderView(d, 2560, 720) && g.comp->ViewNativeTexture() != nullptr;
+        }
+        st.Check(viewOk, "ventana externa: el layout se compone aparte a 2560x720 (monitor panorámico)");
+        g.ui.layouts.pop_back();
+        g.ui.inputs[0] = before;
+        SyncToRender();
+    }
+
     // LUTs de fabricante incluidas con la app: se encuentran y todas se leen bien.
     {
         const std::vector<LutFile> luts = ScanLuts(plat::BundledPath("LUTs"));
@@ -4209,6 +4405,13 @@ int RotatoMain(int argc, char** argv) {
                 g.ui.inputs[0].curve = kCurveLogC4;
                 g.ui.inputs[0].ei = 800;
                 g.ui.layouts[sc.layout].layers[sc.sel].fc = "rotato";
+                LayerConfig lg;  // y la leyenda como capa, abajo
+                lg.kind = 1;
+                lg.input = 0;
+                lg.fc = "rotato";
+                lg.cell[0] = 0.05f; lg.cell[1] = 0.9f; lg.cell[2] = 0.9f; lg.cell[3] = 0.08f;
+                lg.id = NextLayerId(g.ui.layouts[sc.layout]);
+                g.ui.layouts[sc.layout].layers.push_back(lg);
                 g.editing.insert(0);
                 FcOpenEditor("rotato", 0);
                 g.fcSel = 10;
@@ -4325,6 +4528,13 @@ int RotatoMain(int argc, char** argv) {
         StatusBar();
         ImGui::End();
         FalseColorEditor();
+        // ventana externa: abrirla, cerrarla y componer su layout (no en la autoprueba)
+        if (!st.log) {
+            if (g.ui.extOpen && !g.extShown) g.extShown = plat::ExtWindowOpen();
+            else if (!g.ui.extOpen && g.extShown) { plat::ExtWindowClose(); g.extShown = false; }
+            else if (g.extShown && !plat::ExtWindowIsOpen()) { g.extShown = false; g.ui.extOpen = false; MarkDirty(); }
+            if (g.extShown) RenderExtWindow();
+        }
 
         ImGui::Render();
         {

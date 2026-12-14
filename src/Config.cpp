@@ -53,6 +53,8 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
             l.lut = tok.substr(4);
         } else if (tok.rfind("fc=", 0) == 0) {
             l.fc = tok.substr(3);
+        } else if (tok == "legend") {
+            l.kind = 1;
         } else if (tok.rfind("scale=", 0) == 0) {
             l.scale = tok.substr(6);
         } else if (tok.rfind("scalecustom=", 0) == 0) {
@@ -203,6 +205,8 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             else if (key == "autopreview") c.autoPreview = atoi(val.c_str()) != 0;
             else if (key == "fc_default_stops") c.fcDefaultStops = Lower(val);
             else if (key == "fc_default_ire") c.fcDefaultIre = Lower(val);
+            else if (key == "ext_open") c.extOpen = atoi(val.c_str()) != 0;
+            else if (key == "ext_layout") c.extLayout = val;
             else if (key == "released") {
                 std::istringstream rs(val);
                 int d;
@@ -304,8 +308,9 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     FILE* f = fopen(tmp.c_str(), "w");
     if (!f) return false;
     fprintf(f, "; Rotato - configuración (se guarda sola desde la aplicación)\n\n");
-    fprintf(f, "[general]\nversion = 2\nstart_layout = %d\nautopreview = %d\nfc_default_stops = %s\nfc_default_ire = %s\nreleased =",
+    fprintf(f, "[general]\nversion = 2\nstart_layout = %d\nautopreview = %d\nfc_default_stops = %s\nfc_default_ire = %s",
             c.startLayout + 1, c.autoPreview ? 1 : 0, c.fcDefaultStops.c_str(), c.fcDefaultIre.c_str());
+    fprintf(f, "\next_open = %d\next_layout = %s\nreleased =", c.extOpen ? 1 : 0, c.extLayout.c_str());
     for (int d : c.released) fprintf(f, " %d", d);
     fprintf(f, "\n\n");
     fprintf(f, "[output]\ndevice = %d\nconnector = %s\nmode = %s\npreroll = %d\nbits = %d\n\n",
@@ -355,6 +360,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (l.scale != "auto") fprintf(f, " scale=%s", l.scale.c_str());
         if (!l.lut.empty()) fprintf(f, " lut=%s", l.lut.c_str());
         if (!l.fc.empty()) fprintf(f, " fc=%s", l.fc.c_str());
+        if (l.kind == 1) fprintf(f, " legend");
         if (l.scaleCustom)
             fprintf(f, " scalecustom=%s,%.2f,%.3f", l.custom.scaler == 1 ? "pixel" : l.custom.scaler == 2 ? "lanczos4" : "lanczos",
                     l.custom.antiRing, l.custom.sharpen);
@@ -418,7 +424,7 @@ bool SameLayers(const std::vector<LayerConfig>& a, const std::vector<LayerConfig
     for (size_t i = 0; i < a.size(); ++i) {
         const LayerConfig &p = a[i], &q = b[i];
         if (p.input != q.input || p.rotation != q.rotation || p.fit != q.fit || p.cropMode != q.cropMode || p.cropOn != q.cropOn) return false;
-        if (p.scale != q.scale || p.scaleCustom != q.scaleCustom || p.lut != q.lut) return false;
+        if (p.scale != q.scale || p.scaleCustom != q.scaleCustom || p.lut != q.lut || p.fc != q.fc || p.kind != q.kind) return false;
         if (p.scaleCustom && (p.custom.scaler != q.custom.scaler || !eq(p.custom.antiRing, q.custom.antiRing, 1e-3f) ||
                               !eq(p.custom.sharpen, q.custom.sharpen, 1e-3f)))
             return false;

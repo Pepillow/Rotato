@@ -99,6 +99,9 @@ struct LayerConfig {
     ScaleSettings custom;
     std::string lut;               // LUT de la biblioteca ("l1"...), vacío = sin LUT
     std::string fc;                // escala de falso color ("rotato"...), vacío = imagen normal
+    // 0 = imagen de la entrada; 1 = leyenda del falso color (barra con los colores y los diafragmas de la
+    // escala 'fc', con la curva y el quemado de la entrada 'input').
+    int kind = 0;
 };
 
 // LUT de la biblioteca: los .cube cargados alguna vez, para elegirlos rápido en cualquier capa.
@@ -138,6 +141,9 @@ struct AppConfig {
     std::vector<FcScale> fcScales;          // escalas de falso color (de serie y del usuario)
     std::string fcDefaultStops = "rotato";  // escala que sale al activar el falso color (curva log)
     std::string fcDefaultIre = "ire";       // ... y con Rec 709
+    // Ventana externa: abierta al arrancar y el layout que muestra (por nombre)
+    bool extOpen = false;
+    std::string extLayout;
 };
 
 // Presets de escalado de serie, con sus valores de fábrica.

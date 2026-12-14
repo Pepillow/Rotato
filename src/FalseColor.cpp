@@ -911,3 +911,114 @@ bool FcScaleFromText(const std::string& text, FcScale& out) {
     out = s;
     return true;
 }
+
+// ------------------------------------------------------------------ leyenda como imagen
+namespace {
+// Letra de 5 x 7 píxeles: una fila por byte, bit 4 = columna izquierda.
+const uint8_t* Glyph(char c) {
+    static const uint8_t digits[10][7] = {
+        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
+        {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F}, {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E},
+        {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
+        {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
+        {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}, {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}};
+    static const uint8_t plus[7] = {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00};
+    static const uint8_t minus[7] = {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00};
+    static const uint8_t pct[7] = {0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03};
+    static const uint8_t blank[7] = {0, 0, 0, 0, 0, 0, 0};
+    if (c >= '0' && c <= '9') return digits[c - '0'];
+    return c == '+' ? plus : c == '-' ? minus : c == '%' ? pct : blank;
+}
+}  // namespace
+
+std::vector<uint8_t> FcLegendImage(const FcScale& s, const InputConfig& in, int W, int H) {
+    std::vector<float> rgb((size_t)W * H * 3, 0.0f);
+    auto px = [&](int x, int y, float r, float g, float b) {
+        if (x < 0 || y < 0 || x >= W || y >= H) return;
+        float* p = &rgb[((size_t)y * W + x) * 3];
+        p[0] = r; p[1] = g; p[2] = b;
+    };
+    const std::vector<FcBand> eff = FcEffectiveBands(s, in);
+    const bool stops = s.stops;
+    const int curve = FcCurveIsLog(in.curve) ? in.curve : kCurveLogC4;
+    const FcLimits L = FcInputLimits(in);
+    double lo, hi;
+    if (stops) {
+        const double clipS = FcStopsAt(curve, in.ei, in.fullLevels, L.clipV);
+        const double floorS = L.floorV >= 0 ? FcStopsAt(curve, in.ei, in.fullLevels, L.floorV) : -8.0;
+        lo = std::max(-14.0, std::floor(std::min(floorS, -6.0)) - 1);
+        hi = std::min(16.0, std::ceil(clipS) + 1);
+    } else {
+        lo = 0;
+        hi = std::max(110.0, L.clipV * 100.0 + 5);
+    }
+    const int scale = std::max(1, H / 32);             // tamaño de la letra
+    const int barH = H - scale * 7 - scale * 6;          // barra, marcas y números
+    const int x0 = scale * 6, x1 = W - scale * 6;        // margen para que quepan los números de los extremos
+    auto X = [&](double v) { return x0 + (int)std::lround((v - lo) / (hi - lo) * (x1 - x0)); };
+    auto colorAt = [&](double v, float out[3]) {
+        size_t i = 0;
+        for (size_t k = 1; k < eff.size(); ++k)
+            if (v >= eff[k].lo) i = k;
+        auto bandCol = [&](size_t k, float o[3]) {
+            if (eff[k].gray) {
+                const double sig = stops ? FcSignalAtStops(curve, in.ei, in.fullLevels, v) : v / 100.0;
+                o[0] = o[1] = o[2] = (float)std::clamp(sig, 0.0, 1.0);
+            } else {
+                for (int q = 0; q < 3; ++q) o[q] = eff[k].rgb[q];
+            }
+        };
+        bandCol(i, out);
+        if (eff[i].blend && i + 1 < eff.size()) {
+            const double a = std::max<double>(eff[i].lo, eff[i + 1].lo - 1.0);
+            const float t = (float)std::clamp((v - a) / (eff[i + 1].lo - a), 0.0, 1.0);
+            float o2[3];
+            bandCol(i + 1, o2);
+            for (int q = 0; q < 3; ++q) out[q] += (o2[q] - out[q]) * t;
+        }
+    };
+    for (int x = x0; x < x1; ++x) {
+        const double v = lo + (x - x0 + 0.5) / (double)(x1 - x0) * (hi - lo);
+        float c[3];
+        colorAt(v, c);
+        for (int y = 0; y < barH; ++y) px(x, y, c[0], c[1], c[2]);
+    }
+    // marcas y números: cada diafragma (o cada 10 %); con poco sitio, uno de cada dos
+    const double step = stops ? 1.0 : 10.0;
+    const int labelW = scale * 6 * 3;
+    const int every = (x1 - x0) / ((hi - lo) / step) < labelW + scale * 2 ? 2 : 1;
+    for (double v = std::ceil(lo / step) * step; v <= hi + 1e-9; v += step) {
+        const int x = X(v);
+        const bool zero = stops && std::fabs(v) < 1e-9;
+        const float tc = zero ? 1.0f : 0.75f;
+        for (int y = barH; y < barH + scale * 3; ++y)
+            for (int dx = 0; dx < std::max(1, scale / 2); ++dx) px(x + dx, y, tc, tc, tc);
+        if (((long)std::lround(v / step)) % every != 0) continue;
+        char t[16];
+        if (stops) snprintf(t, sizeof(t), zero ? "0" : "%+d", (int)std::lround(v));
+        else snprintf(t, sizeof(t), "%d", (int)std::lround(v));
+        const int tw = (int)strlen(t) * scale * 6 - scale;
+        int tx = std::clamp(x - tw / 2, 0, W - tw);
+        const int ty = barH + scale * 4;
+        for (const char* c = t; *c; ++c, tx += scale * 6) {
+            const uint8_t* gl = Glyph(*c);
+            for (int r = 0; r < 7; ++r)
+                for (int col = 0; col < 5; ++col)
+                    if (gl[r] & (0x10 >> col))
+                        for (int a = 0; a < scale; ++a)
+                            for (int b = 0; b < scale; ++b) px(tx + col * scale + b, ty + r * scale + a, tc, tc, tc);
+        }
+    }
+    // a r210: 2 bits libres + R10 G10 B10, big-endian, niveles Full
+    const int rb = ((W + 63) / 64) * 256;
+    std::vector<uint8_t> out((size_t)rb * H, 0);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            const float* p = &rgb[((size_t)y * W + x) * 3];
+            auto q = [](float f) { return (uint32_t)std::lround(std::clamp(f, 0.0f, 1.0f) * 1023.0f); };
+            const uint32_t v = q(p[0]) << 20 | q(p[1]) << 10 | q(p[2]);
+            uint8_t* d = &out[(size_t)y * rb + (size_t)x * 4];
+            d[0] = (uint8_t)(v >> 24); d[1] = (uint8_t)(v >> 16); d[2] = (uint8_t)(v >> 8); d[3] = (uint8_t)v;
+        }
+    return out;
+}

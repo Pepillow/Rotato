@@ -55,6 +55,10 @@ public:
     // Compone las capas y deja el resultado en dst (rowBytes de la tarjeta).
     // Con dst == nullptr solo compone (para la vista previa sin salida).
     virtual bool Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes) = 0;
+    // Vista aparte (la ventana externa): compone otro layout a w x h sin tocar la salida. La imagen queda en
+    // ViewNativeTexture (ID3D11Texture2D* RGBA8 / id<MTLTexture> BGRA8), lista para copiarla a la ventana.
+    virtual bool RenderView(const std::vector<LayerDraw>& layers, int w, int h) = 0;
+    virtual void* ViewNativeTexture() = 0;
     virtual int OutputWidth() const = 0;
     virtual int OutputHeight() const = 0;
 

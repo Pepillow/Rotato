@@ -271,7 +271,122 @@ void EndFrame(std::mutex& gpu, const std::string& screenshot) {
     }
 }
 
+// ---- ventana externa
+namespace {
+GLFWwindow* gExt = nullptr;
+CAMetalLayer* gExtLayer;
+bool gExtFull = false;
+int gExtX = 100, gExtY = 100, gExtWw = 1280, gExtWh = 720;
+double gExtLastClick = 0;
+
+GLFWmonitor* MonitorOf(GLFWwindow* w) {
+    int wx, wy, ww, wh;
+    glfwGetWindowPos(w, &wx, &wy);
+    glfwGetWindowSize(w, &ww, &wh);
+    const int cx = wx + ww / 2, cy = wy + wh / 2;
+    int n = 0;
+    GLFWmonitor** ms = glfwGetMonitors(&n);
+    for (int i = 0; i < n; ++i) {
+        int mx, my;
+        glfwGetMonitorPos(ms[i], &mx, &my);
+        const GLFWvidmode* m = glfwGetVideoMode(ms[i]);
+        if (m && cx >= mx && cx < mx + m->width && cy >= my && cy < my + m->height) return ms[i];
+    }
+    return glfwGetPrimaryMonitor();
+}
+
+void ExtFullscreen(bool on) {
+    if (!gExt || on == gExtFull) return;
+    if (on) {
+        glfwGetWindowPos(gExt, &gExtX, &gExtY);
+        glfwGetWindowSize(gExt, &gExtWw, &gExtWh);
+        GLFWmonitor* m = MonitorOf(gExt);
+        const GLFWvidmode* v = glfwGetVideoMode(m);
+        glfwSetWindowMonitor(gExt, m, 0, 0, v->width, v->height, v->refreshRate);
+    } else {
+        glfwSetWindowMonitor(gExt, nullptr, gExtX, gExtY, gExtWw, gExtWh, 0);
+    }
+    gExtFull = on;
+}
+
+void ExtKey(GLFWwindow*, int key, int, int action, int) {
+    if (action != GLFW_PRESS) return;
+    if (key == GLFW_KEY_F) ExtFullscreen(!gExtFull);
+    if (key == GLFW_KEY_ESCAPE) ExtFullscreen(false);
+}
+
+void ExtClick(GLFWwindow*, int button, int action, int) {
+    if (button != GLFW_MOUSE_BUTTON_LEFT || action != GLFW_PRESS) return;
+    const double t = glfwGetTime();
+    if (t - gExtLastClick < 0.35) { ExtFullscreen(!gExtFull); gExtLastClick = 0; }
+    else gExtLastClick = t;
+}
+}  // namespace
+
+bool ExtWindowOpen() {
+    if (!gExt) {
+        glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+        glfwWindowHint(GLFW_MAXIMIZED, GLFW_FALSE);
+        gExt = glfwCreateWindow(1280, 720, "Rotato · ventana (doble clic: pantalla completa)", nullptr, nullptr);
+        if (!gExt) return false;
+        glfwSetKeyCallback(gExt, ExtKey);
+        glfwSetMouseButtonCallback(gExt, ExtClick);
+        NSWindow* nsw = glfwGetCocoaWindow(gExt);
+        gExtLayer = [CAMetalLayer layer];
+        gExtLayer.device = gDev;
+        gExtLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        gExtLayer.framebufferOnly = NO;  // se copia con un blit
+        nsw.contentView.layer = gExtLayer;
+        nsw.contentView.wantsLayer = YES;
+    }
+    glfwSetWindowShouldClose(gExt, GLFW_FALSE);
+    glfwShowWindow(gExt);
+    return true;
+}
+
+void ExtWindowClose() {
+    if (gExt) { ExtFullscreen(false); glfwHideWindow(gExt); }
+}
+
+bool ExtWindowIsOpen() {
+    if (!gExt) return false;
+    if (glfwWindowShouldClose(gExt)) {  // cerrada con el botón: se oculta
+        glfwSetWindowShouldClose(gExt, GLFW_FALSE);
+        ExtFullscreen(false);
+        glfwHideWindow(gExt);
+    }
+    return glfwGetWindowAttrib(gExt, GLFW_VISIBLE) != 0;
+}
+
+void ExtWindowSize(int& w, int& h) {
+    w = h = 0;
+    if (!ExtWindowIsOpen() || glfwGetWindowAttrib(gExt, GLFW_ICONIFIED)) return;
+    glfwGetFramebufferSize(gExt, &w, &h);
+}
+
+bool ExtWindowFullscreen() { return gExtFull; }
+void ExtWindowSetFullscreen(bool on) { ExtFullscreen(on); }
+
+void ExtWindowPresent(void* viewTexture, int w, int h) {
+    if (!gExt || !viewTexture || w <= 0 || h <= 0) return;
+    @autoreleasepool {
+        gExtLayer.drawableSize = CGSizeMake(w, h);
+        id<CAMetalDrawable> d = [gExtLayer nextDrawable];
+        if (!d) return;
+        id<MTLTexture> src = (__bridge id<MTLTexture>)viewTexture;
+        if ((int)d.texture.width != w || (int)d.texture.height != h || (int)src.width != w || (int)src.height != h) return;
+        id<MTLCommandBuffer> cb = [gQueue commandBuffer];
+        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                 toTexture:d.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b endEncoding];
+        [cb presentDrawable:d];
+        [cb commit];
+    }
+}
+
 void DestroyMainWindow() {
+    if (gExt) { glfwDestroyWindow(gExt); gExt = nullptr; }
     ImGui_ImplMetal_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     if (gWin) glfwDestroyWindow(gWin);

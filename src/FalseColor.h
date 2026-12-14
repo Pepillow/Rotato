@@ -100,6 +100,9 @@ double FcClipX(const FcScale& s, const InputConfig& in);
 inline double FcBandAbs(const FcBand& b, double clipX) { return b.fromClip ? clipX + b.lo : b.lo; }
 // Ordena: primero los anclados al gris (el primero sin inicio), luego los anclados al quemado.
 void FcSortBands(FcScale& s);
+// Leyenda de la escala (barra de colores con los diafragmas o los % debajo) como imagen RGB 10 bits en
+// formato r210 (big-endian, niveles Full), para subirla como una entrada más y dibujarla como capa.
+std::vector<uint8_t> FcLegendImage(const FcScale& s, const InputConfig& in, int W, int H);
 // Escala como texto (mismo formato que en rotato.ini) para guardarla en un archivo propio.
 std::string FcScaleToText(const FcScale& s);
 bool FcScaleFromText(const std::string& text, FcScale& out);

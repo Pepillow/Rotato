@@ -38,6 +38,7 @@ CompositorD3D11::~CompositorD3D11() {
     for (auto& [k, l] : luts_) { SafeRelease(l.tex); SafeRelease(l.srv); }
     for (auto& [k, f] : fcs_) { SafeRelease(f.tex); SafeRelease(f.srv); }
     SafeRelease(psLut_); SafeRelease(cbLut_); SafeRelease(psFc_); SafeRelease(cbFc_);
+    SafeRelease(viewComp_); SafeRelease(viewCompRTV_); SafeRelease(viewCompSRV_); SafeRelease(viewOut_); SafeRelease(viewOutRTV_);
     SafeRelease(psScaleH_); SafeRelease(psScaleV_); SafeRelease(cbScale_);
     SafeRelease(mid_); SafeRelease(midRTV_); SafeRelease(midSRV_);
     ReleaseOutput();
@@ -400,13 +401,10 @@ ID3D11ShaderResourceView* CompositorD3D11::GradedInput(int slot, int key) {
     return gr.srv;
 }
 
-bool CompositorD3D11::Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes) {
-    if (!comp_) return false;
+// Compone las capas en 'rtv' (W x H): LUTs y falso color, escalado y recorte de cada capa.
+void CompositorD3D11::ComposeLayers(const std::vector<LayerDraw>& layers, ID3D11RenderTargetView* rtv, int W, int H) {
     ID3D11ShaderResourceView* nullSRV = nullptr;
     const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};  // RGB 0 -> negro legal (código 16)
-
-    ResetState();
-
     // 0) LUTs y falso color: cada combinación entrada + LUT (o escala) que se usa, una vez
     auto keyOf = [](const LayerDraw& l) { return l.fc >= 0 ? -(l.fc + 2) : l.lut; };
     std::map<std::pair<int, int>, ID3D11ShaderResourceView*> gradedSrv;
@@ -415,9 +413,9 @@ bool CompositorD3D11::Render(const std::vector<LayerDraw>& layers, const RenderO
             gradedSrv[{l.slot, keyOf(l)}] = GradedInput(l.slot, keyOf(l));
 
     // 1) composición
-    ctx_->OMSetRenderTargets(1, &compRTV_, nullptr);
-    ctx_->ClearRenderTargetView(compRTV_, black);
-    SetViewport(ctx_, outW_, outH_);
+    ctx_->OMSetRenderTargets(1, &rtv, nullptr);
+    ctx_->ClearRenderTargetView(rtv, black);
+    SetViewport(ctx_, W, H);
     ctx_->RSSetState(rsScissor_);
     ctx_->PSSetShader(psLayer_, nullptr, 0);
     ctx_->PSSetConstantBuffers(0, 1, &cbLayer_);
@@ -462,8 +460,8 @@ bool CompositorD3D11::Render(const std::vector<LayerDraw>& layers, const RenderO
             ctx_->Draw(3, 0);
             ctx_->PSSetShaderResources(0, 1, &nullSRV);
 
-            ctx_->OMSetRenderTargets(1, &compRTV_, nullptr);
-            SetViewport(ctx_, outW_, outH_);
+            ctx_->OMSetRenderTargets(1, &rtv, nullptr);
+            SetViewport(ctx_, W, H);
             ctx_->RSSetState(rsScissor_);
             ctx_->RSSetScissorRects(1, &r);
             ctx_->PSSetShader(psScaleV_, nullptr, 0);
@@ -484,8 +482,8 @@ bool CompositorD3D11::Render(const std::vector<LayerDraw>& layers, const RenderO
         cb.antiRing = l.antiRing;
         cb.sharpen = l.scaler == 1 ? 0.0f : l.sharpen;
         UpdateCB(cbLayer_, cb);
-        ctx_->OMSetRenderTargets(1, &compRTV_, nullptr);
-        SetViewport(ctx_, outW_, outH_);
+        ctx_->OMSetRenderTargets(1, &rtv, nullptr);
+        SetViewport(ctx_, W, H);
         ctx_->RSSetState(rsScissor_);
         ctx_->RSSetScissorRects(1, &r);
         ctx_->PSSetShader(psLayer_, nullptr, 0);
@@ -494,6 +492,49 @@ bool CompositorD3D11::Render(const std::vector<LayerDraw>& layers, const RenderO
         ctx_->Draw(3, 0);
     }
     ctx_->PSSetShaderResources(0, 1, &nullSRV);
+
+}
+
+bool CompositorD3D11::RenderView(const std::vector<LayerDraw>& layers, int w, int h) {
+    if (w <= 0 || h <= 0) return false;
+    if (w != viewW_ || h != viewH_ || !viewComp_) {
+        SafeRelease(viewComp_); SafeRelease(viewCompRTV_); SafeRelease(viewCompSRV_);
+        SafeRelease(viewOut_); SafeRelease(viewOutRTV_);
+        viewComp_ = MakeTex(dev_, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
+                            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
+        viewOut_ = MakeTex(dev_, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT,
+                           D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
+        if (!viewComp_ || !viewOut_) { viewW_ = viewH_ = 0; return false; }
+        dev_->CreateRenderTargetView(viewComp_, nullptr, &viewCompRTV_);
+        dev_->CreateShaderResourceView(viewComp_, nullptr, &viewCompSRV_);
+        dev_->CreateRenderTargetView(viewOut_, nullptr, &viewOutRTV_);
+        viewW_ = w;
+        viewH_ = h;
+    }
+    ResetState();
+    ComposeLayers(layers, viewCompRTV_, w, h);
+    ID3D11ShaderResourceView* nullSRV = nullptr;
+    ctx_->RSSetState(rsNoScissor_);
+    EncodeCB ecb = {{w, h}, 0, 0};
+    UpdateCB(cbEncode_, ecb);
+    ctx_->OMSetRenderTargets(1, &viewOutRTV_, nullptr);
+    SetViewport(ctx_, w, h);
+    ctx_->PSSetShader(psPreview_, nullptr, 0);
+    ctx_->PSSetConstantBuffers(0, 1, &cbEncode_);
+    ctx_->PSSetShaderResources(0, 1, &viewCompSRV_);
+    ctx_->Draw(3, 0);
+    ctx_->PSSetShaderResources(0, 1, &nullSRV);
+    ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+    return true;
+}
+
+bool CompositorD3D11::Render(const std::vector<LayerDraw>& layers, const RenderOptions& opt, uint8_t* dst, int dstRowBytes) {
+    if (!comp_) return false;
+    ID3D11ShaderResourceView* nullSRV = nullptr;
+
+    ResetState();
+
+    ComposeLayers(layers, compRTV_, outW_, outH_);
 
     // 2) pre-enfoque + RGB -> UYVY
     ctx_->RSSetState(rsNoScissor_);
