@@ -2154,10 +2154,11 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
         "SDI aunque grabe en log, elige Rec 709. Solo afecta al False Color, no a la imagen.");
     const std::vector<FcCamera>& cams = FcCameras(ic.curve);
     if (cams.empty()) return;  // Rec 709: el 100 % es el blanco, no hay nada que elegir ni medir
-    Field("Cámara");
-    ImGui::SetNextItemWidth(-1);
     const int cam = std::clamp(ic.camera, 0, (int)cams.size() - 1);
-    if (ImGui::BeginCombo("##camara", cams[cam].name)) {
+    const bool pickCamera = cams.size() > 1 || cams[0].name[0];
+    if (pickCamera) Field("Cámara");
+    if (pickCamera) ImGui::SetNextItemWidth(-1);
+    if (pickCamera && ImGui::BeginCombo("##camara", cams[cam].name)) {
         for (int k = 0; k < (int)cams.size(); ++k)
             if (ImGui::Selectable(cams[k].name, k == cam) && k != cam) {
                 ic.camera = k;
@@ -2171,9 +2172,9 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
             }
         ImGui::EndCombo();
     }
-    Tip("Cámaras de esta curva. Las que tienen el quemado publicado por el fabricante lo traen ya; en el resto (y en "
-        "\"Genérica\", que vale para cualquier cámara con esta curva) hay que medirlo. Las ISO nativas de cada cámara "
-        "salen marcadas en la lista de EI.");
+    if (pickCamera)
+        Tip("Cámaras de esta curva. Las que tienen el quemado publicado por el fabricante lo traen ya; en el resto hay que "
+            "medirlo. Las ISO nativas de cada cámara salen marcadas en la lista de EI.");
     const FcCamera& camera = cams[cam];
     if (camera.note) Hint(camera.note);
     // Modo de la cámara (solo si lo tiene)
@@ -3901,6 +3902,12 @@ static void RunRenderChecks(SelfTest& st) {
         char what[200];
         snprintf(what, sizeof(what), "falso color: 13 curvas de cámara iguales a las fórmulas publicadas (error relativo máx. %.1e)", worst);
         st.Check(worst < 1e-6, what);
+        {   // GoPro GP-Log2 (gopro.github.io/labs/log): el gris del 18 % en el código 554 (señal 0,542)
+            const double gp = FcEncode(kCurveGPLog2, 800, 0.18), top = FcStopsAt(kCurveGPLog2, 800, true, 1.0);
+            snprintf(what, sizeof(what), "False Color: GoPro GP-Log2, gris medio en código %.1f (GoPro: 554), señal 100 %% a %+.2f Stops",
+                     gp * 1023, top);
+            st.Check(std::fabs(gp * 1023 - 554) < 1.0 && std::fabs(top - std::log2(1 / 0.0517)) < 0.01, what);
+        }
         const double g4 = FcEncode(kCurveLogC4, 800, 0.18), s3 = FcEncode(kCurveSLog3, 800, 0.18) * 1023;
         snprintf(what, sizeof(what), "falso color: gris medio LogC4 %.4f (ARRI: 0,2784) y S-Log3 código %.1f (Sony: 420)", g4, s3);
         st.Check(std::fabs(g4 - 0.2784) < 2e-4 && std::fabs(s3 - 420) < 0.2, what);
@@ -3916,7 +3923,7 @@ static void RunRenderChecks(SelfTest& st) {
         // DJI X9-6K: quemado en el código 948 al EI nativo, 868 a EI 400 (un Stop menos)
         InputConfig x9;
         x9.curve = kCurveDLog;
-        x9.camera = 1;
+        x9.camera = 0;
         x9.ei = 800;
         const double n800 = FcStopsAt(kCurveDLog, 800, false, FcInputLimits(x9).clipV);
         x9.ei = 400;
@@ -3930,7 +3937,7 @@ static void RunRenderChecks(SelfTest& st) {
         {
             InputConfig e8;
             e8.curve = kCurveDLog;
-            e8.camera = 2;
+            e8.camera = 1;
             e8.ei = 800;
             const bool offUnmeasured = FcInputLimits(e8).clipFrom == 0 && FcIsNativeEI(e8, 320) && FcIsNativeEI(e8, 1600) &&
                                        !FcIsNativeEI(e8, 800);
@@ -4012,7 +4019,7 @@ static void RunRenderChecks(SelfTest& st) {
             };
             InputConfig x6;
             x6.curve = kCurveDLog;
-            x6.camera = 1;
+            x6.camera = 0;
             x6.ei = 800;
             double ea = 0, ex = 0;
             const double ya = yellowAt(a4, ea), yx = yellowAt(x6, ex);

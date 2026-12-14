@@ -24,6 +24,7 @@ enum FcCurve {
     kCurveLLog,
     kCurveFLog,
     kCurveFLog2,
+    kCurveGPLog2,
     kCurveCount
 };
 

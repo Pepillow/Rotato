@@ -35,6 +35,7 @@ const CurveDef kCurves[kCurveCount] = {
     {"llog", "Leica L-Log"},
     {"flog", "Fujifilm F-Log"},
     {"flog2", "Fujifilm F-Log2 / F-Log2 C"},
+    {"gplog2", "GoPro GP-Log2"},
 };
 
 // ARRI LogC3 (SUP 3.x, "Linear Scene Exposure Factor"): cut, a, b, c, d, e, f por EI.
@@ -119,7 +120,8 @@ const std::vector<FcCamera>& FcCameras(int c) {
     if (!built) {
         built = true;
         const std::vector<int> gen = GenericEIs();
-        for (int k = 1; k < kCurveCount; ++k) table[k] = {{"Genérica", gen, {}, {}, nullptr, 0, 0,
+        // Curvas sin cámaras con datos: una entrada sin nombre (no se muestra el desplegable de cámara).
+        for (int k = 1; k < kCurveCount; ++k) table[k] = {{"", gen, {}, {}, nullptr, 0, 0,
                                                            "Sin datos publicados de quemado: mídelo en la entrada."}};
         {
             std::vector<int> e;
@@ -134,11 +136,15 @@ const std::vector<FcCamera>& FcCameras(int c) {
             table[kCurveLogC4] = {{"ARRI ALEXA 35", e, {800}, {800}, "Enhanced Sensitivity (ES)", 2560, 6400,
                                    "Quemado y ruido publicados por ARRI para cada EI (el ruido, hasta EI 3200 y sin ES)."}};
         }
+        table[kCurveSLog3].clear();
+        table[kCurveVLog].clear();
+        table[kCurveDLog].clear();
+        table[kCurveFLog2].clear();
         table[kCurveSLog3].push_back({"Sony VENICE", gen, {500, 2500}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
         table[kCurveSLog3].push_back({"Sony VENICE 2 8K", gen, {800, 3200}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
         table[kCurveSLog3].push_back({"Sony VENICE 2 6K", gen, {500, 2500}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
-        table[kCurveVLog].push_back({"Panasonic con Dynamic Range Boost (p. ej. GH6)", gen, {250}, {2000}, "DR Expansion / Boost", 0, 0,
-                                     "Sin datos publicados de quemado: mídelo con y sin el modo."});
+        table[kCurveVLog].push_back({"Panasonic", gen, {}, {}, "DR Expansion / Boost", 0, 0,
+                                     "Sin datos publicados de quemado: mídelo (con y sin Dynamic Range Boost si la cámara lo tiene)."});
         {
             std::vector<int> e;
             for (auto& p : kX9) e.push_back(p.ei);
@@ -150,6 +156,9 @@ const std::vector<FcCamera>& FcCameras(int c) {
                                          "Ronin 4D 8K e Inspire 3 (X9-8K Air). Quemado publicado por DJI con DR Expansion "
                                          "activado; sin él, mídelo. En el Inspire 3 el modo va solo: activado a 8K 30 fps o menos."});
         }
+        table[kCurveGPLog2] = {{"", gen, {}, {}, nullptr, 0, 0,
+                                "GP-Log2 llega como mucho a +4,3 Stops sobre el gris (señal 100 %); el quemado del sensor "
+                                "no está publicado: mídelo."}};
         table[kCurveFLog2].push_back({"Fujifilm GFX ETERNA 55", gen, {800, 3200}, {}, nullptr, 0, 0,
                                       "Sin datos publicados de quemado: mídelo."});
     }
@@ -231,6 +240,8 @@ double FcDecode(int curve, int ei, double y) {
     case kCurveFLog:  // Fujifilm, "F-Log Data Sheet"
         return y < 0.100537775223865 ? (y - 0.092864) / 8.735631
                                      : std::pow(10.0, (y - 0.790453) / 0.344676) / 0.555556 - 0.009468 / 0.555556;
+    case kCurveGPLog2:  // GoPro, "GP-Log2 & Logarithmic Exposure": L = (600^v - 1) / 599, gris del 18 % en L = 0,0517
+        return (std::pow(600.0, y) - 1.0) / 599.0 * (0.18 / 0.0517);
     case kCurveFLog2:  // Fujifilm, "F-Log2 Data Sheet" (F-Log2 C usa la misma curva con otro gamut)
         return y < 0.100686685370811 ? (y - 0.092864) / 8.799461
                                      : std::pow(10.0, (y - 0.384316) / 0.245281) / 5.555556 - 0.064829 / 5.555556;
