@@ -147,6 +147,11 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             else if (key == "boost") in.boost = atoi(val.c_str()) != 0;
             else if (key == "clip_boost") in.clipVBoost = (float)atof(val.c_str());
             else if (key == "floor_boost") in.floorVBoost = (float)atof(val.c_str());
+            else if (key == "clip_rgb" || key == "clip_rgb_boost") {
+                float* d = key == "clip_rgb" ? in.clipCh : in.clipChBoost;
+                std::istringstream vs(val);
+                vs >> d[0] >> d[1] >> d[2];
+            }
             else if (key == "clip") in.clipV = (float)atof(val.c_str());
             else if (key == "floor") in.floorV = (float)atof(val.c_str());
             else if (key == "crop") {
@@ -185,27 +190,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
                 c.luts.back().path = p;
             }
         } else if (section == "false_color") {
-            FcScale& fs = c.fcScales.back();
-            std::istringstream vs(val);
-            if (key == "name") fs.name = val;
-            else if (key == "mode") fs.stops = Lower(val) != "ire";
-            else if (key == "clip") {
-                int on = 1;
-                vs >> on >> fs.clipMargin >> fs.clipRgb[0] >> fs.clipRgb[1] >> fs.clipRgb[2];
-                fs.clipOn = on != 0;
-            } else if (key == "floor") {
-                int on = 1;
-                vs >> on >> fs.floorMargin >> fs.floorRgb[0] >> fs.floorRgb[1] >> fs.floorRgb[2];
-                fs.floorOn = on != 0;
-            } else if (key == "band") {
-                FcBand b;
-                int flags = 0;
-                if (vs >> b.lo >> b.rgb[0] >> b.rgb[1] >> b.rgb[2] >> flags) {
-                    b.blend = (flags & 1) != 0;
-                    b.gray = (flags & 2) != 0;
-                    if ((int)fs.bands.size() < kFcMaxBands) fs.bands.push_back(b);
-                }
-            }
+            FcScaleSetKey(c.fcScales.back(), key, key == "mode" ? Lower(val) : val);
         } else if (section == "scale_preset") {
             ScalePreset& p = c.scalePresets.back();
             if (key == "name") p.name = val;
@@ -216,6 +201,8 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             if (key == "version") version = atoi(val.c_str());
             else if (key == "start_layout") c.startLayout = std::max(0, atoi(val.c_str()) - 1);
             else if (key == "autopreview") c.autoPreview = atoi(val.c_str()) != 0;
+            else if (key == "fc_default_stops") c.fcDefaultStops = Lower(val);
+            else if (key == "fc_default_ire") c.fcDefaultIre = Lower(val);
             else if (key == "released") {
                 std::istringstream rs(val);
                 int d;
@@ -242,6 +229,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
                                     [](const FcScale& s2) { return s2.id.empty() || s2.bands.empty(); }),
                      c.fcScales.end());
     FcEnsureScales(c);
+    for (FcScale& fs : c.fcScales) FcSortBands(fs);
     c.luts.erase(std::remove_if(c.luts.begin(), c.luts.end(), [](const LutEntry& e2) { return e2.id.empty() || e2.path.empty(); }),
                  c.luts.end());
     cfg = c;
@@ -316,7 +304,8 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     FILE* f = fopen(tmp.c_str(), "w");
     if (!f) return false;
     fprintf(f, "; Rotato - configuración (se guarda sola desde la aplicación)\n\n");
-    fprintf(f, "[general]\nversion = 2\nstart_layout = %d\nautopreview = %d\nreleased =", c.startLayout + 1, c.autoPreview ? 1 : 0);
+    fprintf(f, "[general]\nversion = 2\nstart_layout = %d\nautopreview = %d\nfc_default_stops = %s\nfc_default_ire = %s\nreleased =",
+            c.startLayout + 1, c.autoPreview ? 1 : 0, c.fcDefaultStops.c_str(), c.fcDefaultIre.c_str());
     for (int d : c.released) fprintf(f, " %d", d);
     fprintf(f, "\n\n");
     fprintf(f, "[output]\ndevice = %d\nconnector = %s\nmode = %s\npreroll = %d\nbits = %d\n\n",
@@ -335,7 +324,8 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
                 fs.id.c_str(), fs.name.c_str(), fs.stops ? "stops" : "ire", fs.clipOn ? 1 : 0, fs.clipMargin, fs.clipRgb[0],
                 fs.clipRgb[1], fs.clipRgb[2], fs.floorOn ? 1 : 0, fs.floorMargin, fs.floorRgb[0], fs.floorRgb[1], fs.floorRgb[2]);
         for (auto& b : fs.bands)
-            fprintf(f, "band = %.5g %.4f %.4f %.4f %d\n", b.lo, b.rgb[0], b.rgb[1], b.rgb[2], (b.blend ? 1 : 0) + (b.gray ? 2 : 0));
+            fprintf(f, "band = %.5g %.4f %.4f %.4f %d\n", b.lo, b.rgb[0], b.rgb[1], b.rgb[2],
+                    (b.blend ? 1 : 0) + (b.gray ? 2 : 0) + (b.fromClip ? 4 : 0));
         fprintf(f, "\n");
     }
     for (auto& [id, in] : c.inputs) {
@@ -350,6 +340,9 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (in.boost) fprintf(f, "boost = 1\n");
         if (in.clipVBoost >= 0) fprintf(f, "clip_boost = %.6f\n", in.clipVBoost);
         if (in.floorVBoost >= 0) fprintf(f, "floor_boost = %.6f\n", in.floorVBoost);
+        if (in.clipCh[0] >= 0) fprintf(f, "clip_rgb = %.6f %.6f %.6f\n", in.clipCh[0], in.clipCh[1], in.clipCh[2]);
+        if (in.clipChBoost[0] >= 0)
+            fprintf(f, "clip_rgb_boost = %.6f %.6f %.6f\n", in.clipChBoost[0], in.clipChBoost[1], in.clipChBoost[2]);
         fprintf(f, "\n");
     }
     auto writeLayer = [&](const char* key, const LayerConfig& l) {

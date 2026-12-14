@@ -28,7 +28,7 @@ struct ScaleCB {
     int32_t lim0[2]; int32_t lim1[2];
     float destST[2]; int32_t rows; int32_t pad;
 };
-static_assert(sizeof(FcParams) == 16 * (3 + 2 * kFcMaxBands), "FcCB en Metal");
+static_assert(sizeof(FcParams) == 16 * (4 + 2 * kFcMaxBands), "FcCB en Metal");
 static_assert(sizeof(DecodeCB) == 32 && sizeof(LayerCB) == 64 && sizeof(EncodeCB) == 16 && sizeof(LutCB) == 32 &&
               sizeof(ScaleCB) == 96, "mismo tamaño que en Metal");
 

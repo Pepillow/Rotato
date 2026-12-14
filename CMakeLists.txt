@@ -162,6 +162,22 @@ elseif(APPLE)
 endif()
 
 target_include_directories(rotato PRIVATE src "${CMAKE_BINARY_DIR}/generated" ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+
+# LUTs de fabricante (de su curva log a Rec 709), incluidas con la app: junto a Rotato.exe en Windows y en
+# Contents/Resources del .app en Mac. Van en un zip en el repositorio y se descomprimen al configurar.
+set(ROTATO_LUTS_DIR "${CMAKE_BINARY_DIR}/LUTs")
+if(EXISTS "${CMAKE_SOURCE_DIR}/resources/LUTs.zip")
+    if(NOT EXISTS "${ROTATO_LUTS_DIR}/709")
+        file(ARCHIVE_EXTRACT INPUT "${CMAKE_SOURCE_DIR}/resources/LUTs.zip" DESTINATION "${ROTATO_LUTS_DIR}")
+    endif()
+    if(APPLE)
+        add_custom_command(TARGET rotato POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${ROTATO_LUTS_DIR}" "$<TARGET_FILE_DIR:rotato>/../Resources/LUTs")
+    else()
+        add_custom_command(TARGET rotato POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${ROTATO_LUTS_DIR}" "$<TARGET_FILE_DIR:rotato>/LUTs")
+    endif()
+endif()
 if(ROTATO_AJA)
     target_sources(rotato PRIVATE src/AjaIO.cpp)
     target_compile_definitions(rotato PRIVATE ROTATO_WITH_AJA)

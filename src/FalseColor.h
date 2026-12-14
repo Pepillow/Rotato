@@ -21,6 +21,9 @@ enum FcCurve {
     kCurveAppleLog,
     kCurveDLog,
     kCurveBMDGen5,
+    kCurveLLog,
+    kCurveFLog,
+    kCurveFLog2,
     kCurveCount
 };
 
@@ -49,7 +52,8 @@ double FcSignalAtStops(int curve, int ei, bool fullLevels, double stops);
 
 // Límites de una entrada: dónde se quema el sensor y dónde acaba el ruido, como señal v.
 struct FcLimits {
-    double clipV = 1.0;
+    double clipV = 1.0;        // el más alto de los tres canales
+    double clipCh[3] = {1, 1, 1};  // por canal (iguales a clipV si no se han medido por separado)
     int clipFrom = 0;   // 0 = sin medir (valor teórico), 1 = publicado por el fabricante, 2 = medido
     double floorV = -1; // -1 = desconocido
     int floorFrom = 0;
@@ -64,8 +68,9 @@ static const float kFcTableMin = -0.08f, kFcTableMax = 1.10f;  // señal v cubie
 // Constantes del shader (cbuffer / constant buffer de Metal): mismo orden en los tres sitios.
 struct FcParams {
     float tab[4];               // vMin, vMax, tamaño de la tabla, número de tramos
-    float misc[4];              // modo (1 = diafragmas), señal de quemado, aviso de canal (0/1), 0
-    float clipRgb[4];
+    float misc[4];              // modo (1 = diafragmas), 0, aviso de canal (0/1), 0
+    float clipRgb[4];           // color de quemado
+    float clipCh[4];            // quemado de cada canal R, G, B (señal)
     float band[kFcMaxBands][4]; // inicio, opciones (1 = degradado, 2 = gris), 0, 0
     float col[kFcMaxBands][4];
 };
@@ -89,6 +94,16 @@ void FcEnsureScales(AppConfig& c);
 const FcScale* FcFindScale(const AppConfig& c, const std::string& id);
 // Tramos efectivos (con el quemado y el ruido ya colocados) para dibujar la leyenda.
 std::vector<FcBand> FcEffectiveBands(const FcScale& s, const InputConfig& in);
+// Posición del quemado de una entrada en las unidades de la escala (diafragmas o % IRE).
+double FcClipX(const FcScale& s, const InputConfig& in);
+// Inicio de un tramo en las unidades de la escala, con el quemado de la entrada ya aplicado.
+inline double FcBandAbs(const FcBand& b, double clipX) { return b.fromClip ? clipX + b.lo : b.lo; }
+// Ordena: primero los anclados al gris (el primero sin inicio), luego los anclados al quemado.
+void FcSortBands(FcScale& s);
+// Escala como texto (mismo formato que en rotato.ini) para guardarla en un archivo propio.
+std::string FcScaleToText(const FcScale& s);
+bool FcScaleFromText(const std::string& text, FcScale& out);
+bool FcScaleSetKey(FcScale& s, const std::string& key, const std::string& val);
 
 // ---- importar y exportar
 // .tfc4 de Nobe OmniScope: sus posiciones son % IRE de la señal, que se pasan a diafragmas con la
@@ -103,5 +118,5 @@ bool FcCubeText(const FcScale& s, const InputConfig& in, const FcScale* ireFallb
 // Medidas sobre un fotograma (fmt como en Compositor::UploadInput). Devuelven la señal v o -1.
 // Quemado: el código más alto en el que se apilan muestras (algo quemado en cuadro).
 // Ruido: percentil 99,5 de los canales con la tapa puesta.
-double FcMeasureClip(const uint8_t* p, int w, int h, int rb, int fmt, bool fullLevels);
+double FcMeasureClip(const uint8_t* p, int w, int h, int rb, int fmt, bool fullLevels, double perChannel[3] = nullptr);
 double FcMeasureFloor(const uint8_t* p, int w, int h, int rb, int fmt, bool fullLevels);

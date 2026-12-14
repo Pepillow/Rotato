@@ -157,6 +157,7 @@ struct FcCB {
     float4 tab;
     float4 misc;
     float4 clip;
+    float4 ch;
     float4 band[64];
     float4 col[64];
 };
@@ -190,7 +191,7 @@ fragment float4 PSFalseColor(VOut in [[stage_in]], texture2d<float, access::read
         float t = saturate((x - lo) / (c.band[i + 1].x - lo));
         o = o + (FcBandColor(c, i + 1, a) - o) * t;
     }
-    if (c.misc.z > 0.5 && max(s.r, max(s.g, s.b)) >= c.misc.y) o = c.clip.rgb;
+    if (c.misc.z > 0.5 && (s.r >= c.ch.r || s.g >= c.ch.g || s.b >= c.ch.b)) o = c.clip.rgb;
     return float4(o, 1);
 }
 

@@ -19,6 +19,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <filesystem>
 #include <set>
 #include <string>
 #include <vector>
@@ -177,8 +178,9 @@ static std::vector<uint8_t> MakePattern(int idx, int W, int H) {
 // ============================================================ render
 static std::string FcSignature(const FcScale& s, const InputConfig& in) {
     char b[160];
-    char b0[96];
-    snprintf(b0, sizeof(b0), "%d|%d|%.6f|%.6f|", in.camera, in.boost ? 1 : 0, in.clipVBoost, in.floorVBoost);
+    char b0[160];
+    snprintf(b0, sizeof(b0), "%d|%d|%.6f|%.6f|%.5f %.5f %.5f|%.5f %.5f %.5f|", in.camera, in.boost ? 1 : 0, in.clipVBoost,
+             in.floorVBoost, in.clipCh[0], in.clipCh[1], in.clipCh[2], in.clipChBoost[0], in.clipChBoost[1], in.clipChBoost[2]);
     snprintf(b, sizeof(b), "%d|%d|%d|%.6f|%.6f|%d|%d|%.5f|%.3f %.3f %.3f|%d|%.5f|%.3f %.3f %.3f|", in.curve, in.ei, in.fullLevels ? 1 : 0,
              in.clipV, in.floorV, s.stops ? 1 : 0, s.clipOn ? 1 : 0, s.clipMargin, s.clipRgb[0], s.clipRgb[1], s.clipRgb[2],
              s.floorOn ? 1 : 0, s.floorMargin, s.floorRgb[0], s.floorRgb[1], s.floorRgb[2]);
@@ -313,11 +315,105 @@ static void SyncConnectorIds(int device, std::string& conn) {
     else if (ConnectorIndex(conn) >= 0) conn.clear();  // se quitó a propósito
 }
 
+// ---- carpetas propias de Rotato (dentro de la de ajustes): LUTs del usuario y escalas de falso color
+namespace fsys = std::filesystem;
+
+static fsys::path U8Path(const std::string& s) {
+#if defined(_WIN32)
+    return fsys::u8path(s);
+#else
+    return fsys::path(s);
+#endif
+}
+static std::string PathU8(const fsys::path& p) {
+    auto u = p.u8string();
+    return std::string(u.begin(), u.end());
+}
+
+static std::string FcFolder() { return plat::ConfigPath("Falso color"); }
+static std::string UserLutFolder() { return plat::ConfigPath("LUTs"); }
+
+static std::string SafeFileName(std::string n) {
+    for (char& ch : n)
+        if (strchr("\\/:*?\"<>|", ch) || (unsigned char)ch < 32) ch = '_';
+    while (!n.empty() && (n.back() == ' ' || n.back() == '.')) n.pop_back();
+    return n.empty() ? std::string("escala") : n;
+}
+
+// Escalas de la carpeta "Falso color" que aún no están (por nombre): copiadas desde otro ordenador.
+static void LoadFcFolder() {
+    std::error_code ec;
+    for (const auto& e : fsys::directory_iterator(U8Path(FcFolder()), ec)) {
+        if (!e.is_regular_file() || e.path().extension() != ".rfc") continue;
+        std::string err, text;
+        if (FILE* f = plat::OpenFile(PathU8(e.path()), "rb")) {
+            char buf[65536];
+            size_t r;
+            while ((r = fread(buf, 1, sizeof(buf), f)) > 0 && text.size() < (1u << 20)) text.append(buf, r);
+            fclose(f);
+        }
+        FcScale sc;
+        if (!FcScaleFromText(text, sc)) continue;
+        if (sc.name.empty()) sc.name = PathU8(e.path().stem());
+        bool have = false;
+        for (const FcScale& x : g.ui.fcScales) have |= x.name == sc.name;
+        if (have) continue;
+        for (int n = 1;; ++n) {
+            sc.id = "f" + std::to_string(n);
+            if (!FcFindScale(g.ui, sc.id)) break;
+        }
+        sc.builtin = false;
+        g.ui.fcScales.push_back(sc);
+    }
+}
+
+// Cada escala del usuario en su archivo (para copiarla a otro ordenador); los de escalas borradas se quitan.
+static void SaveFcFolder() {
+    std::set<std::string> keep;
+    for (const FcScale& sc : g.ui.fcScales) {
+        if (sc.builtin) continue;
+        const std::string file = SafeFileName(sc.name) + ".rfc";
+        keep.insert(file);
+        const std::string text = FcScaleToText(sc);
+        if (FILE* f = plat::OpenFile(FcFolder() + "/" + file, "wb")) {
+            fwrite(text.data(), 1, text.size(), f);
+            fclose(f);
+        }
+    }
+    std::error_code ec;
+    for (const auto& e : fsys::directory_iterator(U8Path(FcFolder()), ec))
+        if (e.is_regular_file() && e.path().extension() == ".rfc" && !keep.count(PathU8(e.path().filename())))
+            fsys::remove(e.path(), ec);
+}
+
+struct LutFile { std::string group, name, path; };
+// .cube de una carpeta y sus subcarpetas; 'group' = subcarpeta (el fabricante).
+static std::vector<LutFile> ScanLuts(const std::string& root) {
+    std::vector<LutFile> v;
+    std::error_code ec;
+    const fsys::path base = U8Path(root);
+    for (auto it = fsys::recursive_directory_iterator(base, ec); !ec && it != fsys::recursive_directory_iterator(); it.increment(ec)) {
+        const fsys::path& p = it->path();
+        std::string ext = PathU8(p.extension());
+        for (auto& ch : ext) ch = (char)tolower((unsigned char)ch);
+        if (!it->is_regular_file(ec) || ext != ".cube") continue;
+        LutFile f;
+        f.group = PathU8(p.parent_path().filename());
+        if (p.parent_path() == base) f.group.clear();
+        f.name = PathU8(p.stem());
+        f.path = PathU8(p);
+        v.push_back(f);
+    }
+    std::sort(v.begin(), v.end(), [](const LutFile& a, const LutFile& b) { return a.group != b.group ? a.group < b.group : a.name < b.name; });
+    return v;
+}
+
 static void Save() {
     for (auto& [s, ic] : g.ui.inputs) SyncConnectorIds(ic.device, ic.conn);
     SyncConnectorIds(g.ui.output.device, g.ui.output.conn);
     g.ui.startLayout = g.uiLayout;
     SaveConfig(g.cfgPath, g.ui);
+    if (!g.demo) SaveFcFolder();
     g.dirty = false;
 }
 
@@ -1575,7 +1671,12 @@ static FcScale* FcEditable(const std::string& id) {
     return nullptr;
 }
 
-static std::string FcDefaultFor(const InputConfig& in) { return FcCurveIsLog(in.curve) ? "rotato" : "ire"; }
+// Escala que sale al activar el falso color: la elegida como "por defecto" para curvas log o para Rec 709.
+static std::string FcDefaultFor(const InputConfig& in) {
+    const std::string& id = FcCurveIsLog(in.curve) ? g.ui.fcDefaultStops : g.ui.fcDefaultIre;
+    const FcScale* s = FcFindScale(g.ui, id);
+    return s ? id : FcCurveIsLog(in.curve) ? "rotato" : "ire";
+}
 
 // Unidades de la escala en texto: "+1 1/3" o "45 %".
 static std::string FcUnitText(const FcScale& s, double x) {
@@ -1637,10 +1738,12 @@ static int FcBar(const FcScale& s, const InputConfig& in, float h, int sel, bool
                         zero ? IM_COL32(255, 255, 255, 255) : ImGui::GetColorU32(ImGuiCol_TextDisabled), t.c_str());
         }
     }
-    // tramo seleccionado
-    std::vector<FcBand> bs = s.bands;
+    // tramo seleccionado (posiciones con el quemado de esta entrada)
+    const std::vector<FcBand>& bs = s.bands;
+    const double clipX = FcClipX(s, in);
+    auto startOf = [&](int i) { return i == 0 && !bs[0].fromClip ? -1e9 : FcBandAbs(bs[i], clipX); };
     if (sel >= 0 && sel < (int)bs.size()) {
-        const double a = sel == 0 ? lo : bs[sel].lo, b = sel + 1 < (int)bs.size() ? bs[sel + 1].lo : hi;
+        const double a = std::max(lo, startOf(sel)), b = sel + 1 < (int)bs.size() ? startOf(sel + 1) : hi;
         dl->AddRect(ImVec2(X(a) - 1, p0.y - 2), ImVec2(X(b) + 1, p0.y + h + 2), IM_COL32(255, 255, 255, 255), 2, 0, 2.0f);
     }
     int clicked = -1;
@@ -1649,7 +1752,7 @@ static int FcBar(const FcScale& s, const InputConfig& in, float h, int sel, bool
         const double v = lo + (ImGui::GetIO().MousePos.x - p0.x) / w * (hi - lo);
         int k = 0;
         for (int i = 1; i < (int)bs.size(); ++i)
-            if (v >= bs[i].lo) k = i;
+            if (v >= startOf(i)) k = i;
         std::string tip = FcUnitText(s, v);
         if (stops && FcCurveIsLog(in.curve))
             tip += "  ·  señal " + Num(FcSignalAtStops(in.curve, in.ei, in.fullLevels, v) * 100.0, 1) + " %";
@@ -1661,10 +1764,7 @@ static int FcBar(const FcScale& s, const InputConfig& in, float h, int sel, bool
 }
 
 // Ordena los tramos y deja el primero sin inicio.
-static void FcNormalize(FcScale& s) {
-    std::stable_sort(s.bands.begin(), s.bands.end(), [](const FcBand& a, const FcBand& b) { return a.lo < b.lo; });
-    if (!s.bands.empty()) s.bands[0].lo = -1e9f;
-}
+static void FcNormalize(FcScale& s) { FcSortBands(s); }
 
 static void FcOpenEditor(const std::string& scale, int inputSlot) {
     g.fcEditOpen = true;
@@ -1684,6 +1784,7 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
                 ic.curve = k;
                 ic.camera = 0;
                 ic.clipV = ic.floorV = ic.clipVBoost = ic.floorVBoost = -1;  // las medidas eran de otra curva
+                for (int q = 0; q < 3; ++q) ic.clipCh[q] = ic.clipChBoost[q] = -1;
                 g.fcMeasureMsg.erase(s);
                 MarkDirty();
             }
@@ -1702,6 +1803,7 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
                 if (ImGui::Selectable(cams[k].c_str(), k == cam) && k != cam) {
                     ic.camera = k;
                     ic.clipV = ic.floorV = ic.clipVBoost = ic.floorVBoost = -1;
+                    for (int q = 0; q < 3; ++q) ic.clipCh[q] = ic.clipChBoost[q] = -1;
                     MarkDirty();
                 }
             ImGui::EndCombo();
@@ -1717,6 +1819,7 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
                 if (ImGui::Selectable(std::to_string(e).c_str(), e == ic.ei) && e != ic.ei) {
                     ic.ei = e;
                     ic.clipV = ic.floorV = -1;
+                    for (int q = 0; q < 3; ++q) ic.clipCh[q] = -1;
                     MarkDirty();
                 }
             ImGui::EndCombo();
@@ -1749,10 +1852,11 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
         else Hint("Ruido de fondo: sin medir.");
     }
     const bool live = c >= 0 && c < (int)g.conns.size() && g.conns[c].cap && g.conns[c].cap->GetStatus().signal;
+    double ch[3] = {-1, -1, -1};
     auto measure = [&](bool floor) {
         double r = -1;
         g.conns[c].cap->WithLatestFrame(~0ull, [&](const uint8_t* p, int w, int h, int rb, bool, int fmt) {
-            r = floor ? FcMeasureFloor(p, w, h, rb, fmt, ic.fullLevels) : FcMeasureClip(p, w, h, rb, fmt, ic.fullLevels);
+            r = floor ? FcMeasureFloor(p, w, h, rb, fmt, ic.fullLevels) : FcMeasureClip(p, w, h, rb, fmt, ic.fullLevels, ch);
         });
         return r;
     };
@@ -1761,13 +1865,20 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
         const double r = measure(false);
         if (r < 0) g.fcMeasureMsg[s] = "No hay nada quemado en cuadro: pon una luz que se queme del todo.";
         else {
-            (ic.boost && log ? ic.clipVBoost : ic.clipV) = (float)r;
-            g.fcMeasureMsg[s] = "Quemado medido" + std::string(ic.boost && log ? " (con Dynamic Range Boost)" : "") + ": " + where(r) + ".";
+            const bool bo = ic.boost && log;
+            (bo ? ic.clipVBoost : ic.clipV) = (float)r;
+            float* dst = bo ? ic.clipChBoost : ic.clipCh;
+            for (int k = 0; k < 3; ++k) dst[k] = (float)ch[k];
+            std::string m = "Quemado medido" + std::string(bo ? " (con Dynamic Range Boost)" : "") + ": " + where(r) + ".";
+            if (std::fabs(ch[0] - ch[2]) > 0.002 || std::fabs(ch[1] - ch[2]) > 0.002 || std::fabs(ch[0] - ch[1]) > 0.002)
+                m += " Por canal: R " + Num(ch[0] * 100, 1) + " %, G " + Num(ch[1] * 100, 1) + " %, B " + Num(ch[2] * 100, 1) + " %.";
+            g.fcMeasureMsg[s] = m;
             MarkDirty();
         }
     }
-    Tip("Pon en cuadro algo que se queme del todo (una bombilla, un reflejo del sol) y pulsa. Rotato busca el nivel más "
-        "alto donde se apilan píxeles: ese es el quemado de esta cámara con estos ajustes. Sustituye al valor publicado.");
+    Tip("Quita la óptica o pon en cuadro algo que se queme del todo, con mucha luz, y pulsa. Rotato busca en cada canal R, G "
+        "y B el nivel donde se apilan los píxeles: ese es el quemado de esta cámara con estos ajustes (el balance de blancos "
+        "puede dejar cada canal en uno distinto). Sustituye al valor publicado.");
     ImGui::SameLine();
     if (ImGui::SmallButton("Medir ruido")) {
         const double r = measure(true);
@@ -1785,6 +1896,7 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
         ImGui::SameLine();
         if (ImGui::SmallButton("Olvidar medidas")) {
             ic.clipV = ic.floorV = ic.clipVBoost = ic.floorVBoost = -1;
+            for (int k = 0; k < 3; ++k) ic.clipCh[k] = ic.clipChBoost[k] = -1;
             g.fcMeasureMsg.erase(s);
             MarkDirty();
         }
@@ -1990,6 +2102,59 @@ static void FalseColorEditor() {
         Tip("Borra esta escala. Las capas que la usaban pasan a la de serie.");
     }
 
+    // ---- por defecto y copiar las altas luces
+    {
+        const bool isDef = s->id == (s->stops ? g.ui.fcDefaultStops : g.ui.fcDefaultIre);
+        ImGui::BeginDisabled(isDef);
+        if (ImGui::Button(isDef ? "Es la escala por defecto" : "Usar por defecto")) {
+            (s->stops ? g.ui.fcDefaultStops : g.ui.fcDefaultIre) = s->id;
+            MarkDirty();
+        }
+        ImGui::EndDisabled();
+        Tip(s->stops ? "La que sale al activar el falso color en una capa cuya entrada tiene curva log."
+                     : "La que sale al activar el falso color en una capa cuya entrada es Rec 709.");
+        ImGui::SameLine();
+        int nAnch = 0;
+        for (const FcBand& b : s->bands) nAnch += b.fromClip;
+        ImGui::BeginDisabled(nAnch == 0);
+        if (ImGui::Button("Copiar altas luces a...")) ImGui::OpenPopup("##copiaraltas");
+        ImGui::EndDisabled();
+        Tip("Copia los tramos anclados al quemado de esta escala (las altas luces) a otras escalas que elijas. En esas "
+            "escalas sustituyen a sus propios tramos anclados; el resto de sus tramos no cambia.");
+        if (ImGui::BeginPopup("##copiaraltas")) {
+            static std::set<std::string> pick;
+            ImGui::TextDisabled("Copiar %d tramos anclados al quemado a:", nAnch);
+            for (const FcScale& o : g.ui.fcScales) {
+                if (o.id == s->id || o.stops != s->stops) continue;
+                bool on = pick.count(o.id) > 0;
+                if (ImGui::Checkbox(o.name.c_str(), &on)) { if (on) pick.insert(o.id); else pick.erase(o.id); }
+            }
+            ImGui::BeginDisabled(pick.empty());
+            if (ImGui::Button("Copiar")) {
+                std::vector<FcBand> hi;
+                for (const FcBand& b : s->bands)
+                    if (b.fromClip) hi.push_back(b);
+                for (FcScale& o : g.ui.fcScales) {
+                    if (!pick.count(o.id)) continue;
+                    o.bands.erase(std::remove_if(o.bands.begin(), o.bands.end(), [](const FcBand& b) { return b.fromClip; }),
+                                  o.bands.end());
+                    o.bands.insert(o.bands.end(), hi.begin(), hi.end());
+                    if ((int)o.bands.size() > kFcMaxBands) o.bands.resize(kFcMaxBands);
+                    FcSortBands(o);
+                }
+                g.fcMsg = "Altas luces copiadas a " + std::to_string(pick.size()) + (pick.size() == 1 ? " escala." : " escalas.");
+                g.fcMsgErr = false;
+                pick.clear();
+                MarkDirty();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndDisabled();
+            ImGui::EndPopup();
+        }
+        s = FcEditable(g.fcEditScale);
+        if (!s) { ImGui::End(); return; }
+    }
+
     // ---- medida
     Field("Mide en");
     int mode = s->stops ? 0 : 1;
@@ -2005,10 +2170,23 @@ static void FalseColorEditor() {
     if (mode != oldMode) {
         // se pasan los tramos de unas unidades a otras con la curva de referencia
         const int curve = refLog ? in.curve : kCurveLogC4;
-        for (size_t i = 1; i < s->bands.size(); ++i) {
-            float& v = s->bands[i].lo;
-            v = mode == 1 ? (float)std::round(FcSignalAtStops(curve, in.ei, in.fullLevels, v) * 1000.0) / 10.0f
-                          : (float)(std::round(FcStopsAt(curve, in.ei, in.fullLevels, v / 100.0) * 3.0) / 3.0);
+        FcScale tmp = *s;
+        tmp.stops = true;
+        const double clipS = FcClipX(tmp, in);
+        tmp.stops = false;
+        const double clipI = FcClipX(tmp, in);
+        auto conv = [&](double v) {
+            return mode == 1 ? std::round(FcSignalAtStops(curve, in.ei, in.fullLevels, v) * 1000.0) / 10.0
+                             : std::round(FcStopsAt(curve, in.ei, in.fullLevels, v / 100.0) * 3.0) / 3.0;
+        };
+        for (size_t i = 0; i < s->bands.size(); ++i) {
+            FcBand& b = s->bands[i];
+            if (b.fromClip) {  // se convierte la posición real y se vuelve a medir desde el quemado
+                const double abs = (mode == 1 ? clipS : clipI) + b.lo;
+                b.lo = (float)std::min(0.0, conv(abs) - (mode == 1 ? clipI : clipS));
+            } else if (i > 0) {
+                b.lo = (float)conv(b.lo);
+            }
         }
         s->stops = mode == 0;
         s->clipMargin = s->stops ? 1.0f / 3.0f : 3.0f;
@@ -2032,11 +2210,20 @@ static void FalseColorEditor() {
         const int i = g.fcSel;
         FcBand& b = s->bands[i];
         const bool last = i + 1 == (int)s->bands.size();
-        std::string range = i == 0 ? "por debajo de " + FcUnitText(*s, s->bands.size() > 1 ? s->bands[1].lo : 0)
-                            : last ? "desde " + FcUnitText(*s, b.lo) + " hacia arriba"
-                                   : "de " + FcUnitText(*s, b.lo) + " a " + FcUnitText(*s, s->bands[i + 1].lo);
-        if (s->stops && refLog && i > 0)
-            range += "  (señal desde " + Num(FcSignalAtStops(in.curve, in.ei, in.fullLevels, b.lo) * 100.0, 1) + " %)";
+        const double clipX = FcClipX(*s, in);
+        auto startOf = [&](int k) { return k == 0 && !s->bands[0].fromClip ? -1e9 : FcBandAbs(s->bands[k], clipX); };
+        auto setStart = [&](FcBand& x, double abs) { x.lo = (float)(x.fromClip ? abs - clipX : abs); };
+        auto clipRel = [&](const FcBand& x) {  // "1/3 antes del quemado"
+            const double d = -x.lo;
+            return s->stops ? (d < 1e-3 ? std::string("en el quemado") : StopText(d).substr(1) + " antes del quemado")
+                            : Num(d, 0) + " puntos antes del quemado";
+        };
+        std::string range = i == 0 && !b.fromClip ? "por debajo de " + FcUnitText(*s, s->bands.size() > 1 ? startOf(1) : 0)
+                            : last ? "desde " + FcUnitText(*s, startOf(i)) + " hacia arriba"
+                                   : "de " + FcUnitText(*s, startOf(i)) + " a " + FcUnitText(*s, startOf(i + 1));
+        if (b.fromClip) range += "  ·  empieza " + clipRel(b);
+        if (s->stops && refLog && (i > 0 || b.fromClip))
+            range += "  (señal desde " + Num(FcSignalAtStops(in.curve, in.ei, in.fullLevels, startOf(i)) * 100.0, 1) + " %)";
         Field("Tramo");
         ImGui::TextUnformatted(range.c_str());
         ImGui::BeginDisabled(b.gray);
@@ -2051,32 +2238,59 @@ static void FalseColorEditor() {
         if (ImGui::Checkbox("Degradado al siguiente", &b.blend)) MarkDirty();
         ImGui::EndDisabled();
         Tip("El color pasa poco a poco al del tramo siguiente en vez de cambiar de golpe en el borde.");
+        ImGui::SameLine();
+        bool anchored = b.fromClip;
+        ImGui::BeginDisabled(i == 0 && !b.fromClip);
+        if (ImGui::Checkbox("Anclado al quemado", &anchored)) {
+            const double abs = startOf(i);
+            FcBand moved = b;
+            moved.fromClip = anchored;
+            if (anchored && abs > clipX) moved.lo = 0;  // por encima del quemado no tiene sentido
+            else setStart(moved, abs);
+            s->bands[i] = moved;
+            FcSortBands(*s);
+            for (int k = 0; k < (int)s->bands.size(); ++k)
+                if (s->bands[k].fromClip == moved.fromClip && s->bands[k].lo == moved.lo &&
+                    !memcmp(s->bands[k].rgb, moved.rgb, sizeof(moved.rgb)))
+                    g.fcSel = k;
+            MarkDirty();
+            ImGui::EndDisabled();
+            FcNormalize(*s);
+            ImGui::End();
+            return;
+        }
+        ImGui::EndDisabled();
+        Tip("El tramo se mide desde el quemado de cada cámara en vez de desde el gris medio. Úsalo para las altas luces: "
+            "un amarillo a 1 diafragma del quemado, un naranja a 1/3... caen siempre justo debajo del quemado, también "
+            "en cámaras con menos margen que la de referencia. Donde se pisan con los del gris medio, mandan estos.");
 
         const float u = s->stops ? 1.0f / 3.0f : 1.0f;  // paso para mover el inicio
-        ImGui::BeginDisabled(i == 0);
+        ImGui::BeginDisabled(i == 0 && !b.fromClip);
         if (ImGui::SmallButton("< Inicio")) {
-            const float minLo = i > 1 ? s->bands[i - 1].lo + u * 0.5f : -1e8f;
-            b.lo = std::max(minLo, b.lo - u);
+            const double minAbs = i > 0 && s->bands[i - 1].fromClip == b.fromClip ? startOf(i - 1) + u * 0.5 : -1e8;
+            setStart(b, std::max(minAbs, startOf(i) - u));
             MarkDirty();
         }
         Tip(s->stops ? "Adelanta el inicio del tramo 1/3 de diafragma." : "Adelanta el inicio del tramo 1 %.");
         ImGui::SameLine();
         if (ImGui::SmallButton("Inicio >")) {
-            const float maxLo = last ? 1e8f : s->bands[i + 1].lo - u * 0.5f;
-            b.lo = std::min(maxLo, b.lo + u);
+            double maxAbs = !last && s->bands[i + 1].fromClip == b.fromClip ? startOf(i + 1) - u * 0.5 : 1e8;
+            if (b.fromClip) maxAbs = std::min(maxAbs, clipX);
+            setStart(b, std::min(maxAbs, startOf(i) + u));
             MarkDirty();
         }
         Tip(s->stops ? "Retrasa el inicio del tramo 1/3 de diafragma." : "Retrasa el inicio del tramo 1 %.");
         ImGui::EndDisabled();
         ImGui::SameLine();
         auto split = [&](int n) {
-            const float a = i == 0 ? (s->bands.size() > 1 ? s->bands[1].lo : 0) - (s->stops ? 1.0f : 10.0f) : b.lo;
-            const float e = last ? b.lo + (s->stops ? 1.0f : 10.0f) : s->bands[i + 1].lo;
-            FcBand copy = b;
+            const double step = s->stops ? 1.0 : 10.0;
+            const double a = i == 0 && !b.fromClip ? (s->bands.size() > 1 ? startOf(1) : 0) - step : startOf(i);
+            double e = last ? (b.fromClip ? clipX : startOf(i) + step) : startOf(i + 1);
+            if (e <= a) e = a + step;
             std::vector<FcBand> add;
             for (int k = 1; k < n; ++k) {
-                FcBand x = copy;
-                x.lo = a + (e - a) * k / n;
+                FcBand x = b;
+                setStart(x, a + (e - a) * k / n);
                 add.push_back(x);
             }
             if ((int)(s->bands.size() + add.size()) > kFcMaxBands) return;
@@ -2244,6 +2458,33 @@ static void LutSection(LayerConfig& l) {
         }
         if (!toRemove.empty()) RemoveLut(toRemove);
         ImGui::Separator();
+        auto lutMenu = [&](const char* title, const std::vector<LutFile>& files, const char* empty) {
+            if (!ImGui::BeginMenu(title)) return;
+            if (files.empty()) ImGui::TextDisabled("%s", empty);
+            for (size_t i = 0; i < files.size();) {
+                const std::string grp = files[i].group;
+                size_t j = i;
+                while (j < files.size() && files[j].group == grp) ++j;
+                const bool open = grp.empty() || ImGui::BeginMenu(grp.c_str());
+                if (open) {
+                    for (size_t k = i; k < j; ++k)
+                        if (ImGui::MenuItem(files[k].name.c_str())) { l.lut = AddLut(files[k].path); MarkDirty(); }
+                    if (!grp.empty()) ImGui::EndMenu();
+                }
+                i = j;
+            }
+            ImGui::EndMenu();
+        };
+        static std::vector<LutFile> bundled, mine;
+        static double scanned = -10;
+        if (Now() - scanned > 2.0) {  // se vuelven a mirar al abrir la lista
+            bundled = ScanLuts(plat::BundledPath("LUTs"));
+            mine = ScanLuts(UserLutFolder());
+            scanned = Now();
+        }
+        lutMenu("LUTs de fabricante", bundled, "No hay LUTs incluidas en esta copia de Rotato.");
+        lutMenu("Mi carpeta de LUTs", mine, "Vacía: copia tus .cube en la carpeta LUTs de los ajustes de Rotato.");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", UserLutFolder().c_str());
         if (ImGui::Selectable("Cargar .cube...")) {
             std::string p = ChooseCubeFile();
             if (!p.empty()) { l.lut = AddLut(p); MarkDirty(); }
@@ -2621,6 +2862,11 @@ static void ScaleSection(LayerConfig& l) {
     Tip("Automático elige según cuánto se escala la capa: Neutro a 1:1, Reducción al reducir y Ampliación al ampliar. "
         "Los presets están enlazados: si cambias uno, cambian todas las capas que lo usan, en todos los layouts.");
     Hint(known ? ("Esta capa: " + ZoomText(zoom)).c_str() : "Esta capa: escala desconocida (sin señal)");
+    // un preset de serie elegido a mano que ya no es el que toca (p. ej. Neutro en una capa ampliada)
+    const ScalePreset* fixedP = l.scale != "auto" ? FindScalePreset(g.ui, l.scale) : nullptr;
+    if (known && fixedP && fixedP->builtin && l.scale != AutoScalePresetId(zoom) && FindScalePreset(g.ui, AutoScalePresetId(zoom)))
+        Wrapped(kAmber, "Fijado en %s; en Automático usaría %s.", ScalePresetName(l.scale).c_str(),
+                ScalePresetName(AutoScalePresetId(zoom)).c_str());
 
     // Ajustes: tocarlos deja esta capa con valores propios ("modificado").
     if (ImGui::SmallButton(editOpen ? "Ocultar ajustes" : "Ajustar...")) editOpen = !editOpen;
@@ -3195,13 +3441,16 @@ static void RunRenderChecks(SelfTest& st) {
             {kCurveAppleLog, {-0.0104245657, 0.0178424722, 0.0830760227, 0.45947685, 3.55025187}},
             {kCurveDLog, {0.00117842324, 0.0393436382, 0.18212768, 1.15024162, 10.9269303}},
             {kCurveBMDGen5, {0.000909537059, 0.034413796, 0.218613102, 2.23143423, 39.6814304}},
+            {kCurveLLog, {0.00125, 0.0300368986, 0.130892291, 0.760384615, 6.47723792}},
+            {kCurveFLog, {0.000816884321, 0.0316284897, 0.115532259, 0.487288486, 2.66233819}},
+            {kCurveFLog2, {0.000810958762, 0.0393427354, 0.196883309, 1.35167897, 14.2393506}},
         };
         double worst = 0;
         for (const Ref& r : refs)
             for (int i = 0; i < 5; ++i)
                 worst = std::max(worst, std::fabs(FcDecode(r.c, 800, E[i]) - r.v[i]) / std::max(1e-3, std::fabs(r.v[i])));
         char what[200];
-        snprintf(what, sizeof(what), "falso color: 10 curvas de cámara iguales a las fórmulas publicadas (error relativo máx. %.1e)", worst);
+        snprintf(what, sizeof(what), "falso color: 13 curvas de cámara iguales a las fórmulas publicadas (error relativo máx. %.1e)", worst);
         st.Check(worst < 1e-6, what);
         const double g4 = FcEncode(kCurveLogC4, 800, 0.18), s3 = FcEncode(kCurveSLog3, 800, 0.18) * 1023;
         snprintf(what, sizeof(what), "falso color: gris medio LogC4 %.4f (ARRI: 0,2784) y S-Log3 código %.1f (Sony: 420)", g4, s3);
@@ -3230,6 +3479,34 @@ static void RunRenderChecks(SelfTest& st) {
         snprintf(what, sizeof(what), "falso color: DJI X9 quema a %+.2f diafragmas a EI 800 y %+.2f a EI 400; con Boost, solo lo medido",
                  n800, n400);
         st.Check(std::fabs(n800 - 6.92) < 0.02 && std::fabs(n800 - n400 - 1) < 0.03 && boostUnmeasured && boostMeasured, what);
+        // Tramo anclado al quemado: un amarillo a 1 diafragma del quemado cae a +8,35 en la ALEXA 35 (quema a +9,35)
+        // y a +5,92 en la X9 6K (quema a +6,92); donde se pisa con los del gris medio, manda él.
+        {
+            FcScale an = FcBuiltinScales()[0];
+            FcBand y;
+            y.lo = -1;
+            y.fromClip = true;
+            y.rgb[0] = 1; y.rgb[1] = 1; y.rgb[2] = 0;
+            an.bands.push_back(y);
+            FcSortBands(an);
+            auto yellowAt = [&](const InputConfig& in) {
+                for (const FcBand& b : FcEffectiveBands(an, in))
+                    if (b.rgb[0] == 1 && b.rgb[1] == 1 && b.rgb[2] == 0) return (double)b.lo;
+                return 99.0;
+            };
+            InputConfig x6;
+            x6.curve = kCurveDLog;
+            x6.camera = 1;
+            x6.ei = 800;
+            const double ya = yellowAt(a4), yx = yellowAt(x6);
+            snprintf(what, sizeof(what), "falso color: tramo anclado al quemado a %+.2f en ALEXA 35 y %+.2f en DJI X9 (esperado +8,35 y +5,92)",
+                     ya, yx);
+            st.Check(std::fabs(ya - 8.35) < 0.02 && std::fabs(yx - 5.92) < 0.02, what);
+            FcScale back;
+            const bool rt2 = FcScaleFromText(FcScaleToText(an), back) && back.bands.size() == an.bands.size() &&
+                             back.bands.back().fromClip && std::fabs(back.bands.back().lo + 1) < 1e-6;
+            st.Check(rt2, "falso color: escala guardada como archivo y vuelta a leer, con su tramo anclado");
+        }
         // .tfc4 de OmniScope (extracto de una escala LogC4: puntos en el gris medio y a +1)
         const char* tfc =
             "{ \"mode\": \"0\", \"ranges\": ["
@@ -3248,6 +3525,22 @@ static void RunRenderChecks(SelfTest& st) {
         const bool rt = ok && FcTfc4Text(imp, a4, back, err) && FcParseTfc4(back, "x", kCurveLogC4, 800, again, err) &&
                         again.bands.size() == imp.bands.size() && std::fabs(again.bands[2].lo - imp.bands[2].lo) < 1e-4;
         st.Check(rt, "falso color: .tfc4 exportado y vuelto a leer da la misma escala");
+    }
+
+    // LUTs de fabricante incluidas con la app: se encuentran y todas se leen bien.
+    {
+        const std::vector<LutFile> luts = ScanLuts(plat::BundledPath("LUTs"));
+        int ok = 0;
+        std::string bad;
+        for (const LutFile& f : luts) {
+            Lut3D lut;
+            std::string err;
+            if (LoadCube(f.path, lut, err)) ++ok;
+            else bad += " " + f.name + " (" + err + ")";
+        }
+        char what[300];
+        snprintf(what, sizeof(what), "LUTs de fabricante incluidas: %d de %d se leen bien%s", ok, (int)luts.size(), bad.c_str());
+        st.Check(!luts.empty() && ok == (int)luts.size(), what);
     }
 
     // Falso color en la GPU contra FcShade: rampa de grises de 10 bits (r210) con LogC4 y la escala de
@@ -3337,6 +3630,20 @@ static void RunRenderChecks(SelfTest& st) {
         const double mv = FcMeasureClip(in.data(), W, H, RBR, 2, false);
         snprintf(what, sizeof(what), "falso color: medir quemado encuentra el código %.0f (esperado 900)", mv * 876 + 64);
         st.Check(std::fabs(mv * 876 + 64 - 900) < 0.5, what);
+        // Sensor saturado entero con el balance de blancos dejando cada canal en su código: R 1000, G 940, B 880
+        for (int y = 0; y < H; ++y) {
+            uint8_t* row = &in[(size_t)y * RBR];
+            for (int x = 0; x < W; ++x) {
+                const uint32_t v = 1000u << 20 | 940u << 10 | 880u;
+                row[x * 4 + 0] = (uint8_t)(v >> 24); row[x * 4 + 1] = (uint8_t)(v >> 16); row[x * 4 + 2] = (uint8_t)(v >> 8); row[x * 4 + 3] = (uint8_t)v;
+            }
+        }
+        double ch[3] = {0, 0, 0};
+        const double mx = FcMeasureClip(in.data(), W, H, RBR, 2, false, ch);
+        snprintf(what, sizeof(what), "falso color: quemado por canal R %.0f, G %.0f, B %.0f (esperado 1000, 940, 880), máx. %.0f",
+                 ch[0] * 876 + 64, ch[1] * 876 + 64, ch[2] * 876 + 64, mx * 876 + 64);
+        st.Check(std::fabs(ch[0] * 876 + 64 - 1000) < 0.5 && std::fabs(ch[1] * 876 + 64 - 940) < 0.5 &&
+                     std::fabs(ch[2] * 876 + 64 - 880) < 0.5 && std::fabs(mx * 876 + 64 - 1000) < 0.5, what);
     }
 
     // Copiar, pegar y duplicar capas: se copia todo; en otro layout va en la misma posición, en el
@@ -3801,6 +4108,10 @@ int RotatoMain(int argc, char** argv) {
                 g.ui.inputs[s].name = std::string("Cam ") + (char)('A' + s);
             }
     }
+    // carpetas propias dentro de la de ajustes: LUTs del usuario y escalas de falso color
+    plat::MakeDir(UserLutFolder());
+    plat::MakeDir(FcFolder());
+    if (!g.demo && st.dir.empty()) LoadFcFolder();
     for (auto& L : g.ui.layouts) L.uid = g.nextUid++;
     g.uiLayout = std::clamp(g.ui.startLayout, 0, (int)g.ui.layouts.size() - 1);
     g.forceTab = g.uiLayout;

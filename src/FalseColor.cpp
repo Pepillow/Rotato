@@ -31,6 +31,9 @@ const CurveDef kCurves[kCurveCount] = {
     {"applelog", "Apple Log"},
     {"dlog", "DJI D-Log"},
     {"bmdgen5", "Blackmagic Film Gen 5"},
+    {"llog", "Leica L-Log"},
+    {"flog", "Fujifilm F-Log"},
+    {"flog2", "Fujifilm F-Log2 / F-Log2 C"},
 };
 
 // ARRI LogC3 (SUP 3.x, "Linear Scene Exposure Factor"): cut, a, b, c, d, e, f por EI.
@@ -164,6 +167,14 @@ double FcDecode(int curve, int ei, double y) {
                      D = 8.283605932402494, E = 0.09246575342465753;
         return y < D * 0.005 + E ? (y - E) / D : std::exp((y - C) / A) - B;
     }
+    case kCurveLLog:  // Leica, "L-Log Reference Manual"
+        return y <= 0.138 ? (y - 0.09) / 8.0 : (std::pow(10.0, (y - 0.6) / 0.27) - 0.0115) / 1.3;
+    case kCurveFLog:  // Fujifilm, "F-Log Data Sheet"
+        return y < 0.100537775223865 ? (y - 0.092864) / 8.735631
+                                     : std::pow(10.0, (y - 0.790453) / 0.344676) / 0.555556 - 0.009468 / 0.555556;
+    case kCurveFLog2:  // Fujifilm, "F-Log2 Data Sheet" (F-Log2 C usa la misma curva con otro gamut)
+        return y < 0.100686685370811 ? (y - 0.092864) / 8.799461
+                                     : std::pow(10.0, (y - 0.384316) / 0.245281) / 5.555556 - 0.064829 / 5.555556;
     default:
         return y;  // Rec 709: no se usa en diafragmas
     }
@@ -194,7 +205,7 @@ double FcSignalAtStops(int curve, int ei, bool full, double stops) {
     return FcCurveToSignal(curve, full, FcEncode(curve, ei, 0.18 * std::pow(2.0, stops)));
 }
 
-FcLimits FcInputLimits(const InputConfig& in) {
+static FcLimits LimitsNoCh(const InputConfig& in) {
     FcLimits L;
     const int c = in.curve;
     // Sin dato publicado ni medida: el máximo que puede llevar la señal (código 1019), es decir, el
@@ -238,6 +249,18 @@ FcLimits FcInputLimits(const InputConfig& in) {
     }
     if (in.clipV >= 0) { L.clipV = in.clipV; L.clipFrom = 2; }
     if (in.floorV >= 0) { L.floorV = in.floorV; L.floorFrom = 2; }
+    return L;
+}
+
+static void PerChannel(FcLimits& L, const float* ch) {
+    for (int k = 0; k < 3; ++k) L.clipCh[k] = L.clipV;
+    if (L.clipFrom == 2 && ch[0] >= 0 && ch[1] >= 0 && ch[2] >= 0)
+        for (int k = 0; k < 3; ++k) L.clipCh[k] = ch[k];
+}
+
+FcLimits FcInputLimits(const InputConfig& in) {
+    FcLimits L = LimitsNoCh(in);
+    PerChannel(L, in.boost && FcCurveIsLog(in.curve) ? in.clipChBoost : in.clipCh);
     return L;
 }
 
@@ -311,18 +334,31 @@ const FcScale* FcFindScale(const AppConfig& c, const std::string& id) {
     return nullptr;
 }
 
-// Coloca el quemado y el ruido sobre los tramos de la escala (en las unidades de la escala).
+// Coloca el quemado y el ruido sobre los tramos de la escala (en las unidades de la escala). Los
+// tramos anclados al quemado se colocan desde el quemado hacia abajo y mandan sobre los del gris
+// donde se pisan.
 static std::vector<FcBand> Effective(const FcScale& s, double clipX, double floorX, bool floorKnown) {
-    std::vector<FcBand> in = s.bands, out;
+    std::vector<FcBand> grey, anch, in, out;
+    for (const FcBand& b : s.bands) (b.fromClip ? anch : grey).push_back(b);
+    if (grey.empty()) grey.push_back(Band(-1e9f, 0.5f, 0.5f, 0.5f, true));
+    std::sort(grey.begin(), grey.end(), [](const FcBand& a, const FcBand& b) { return a.lo < b.lo; });
+    std::sort(anch.begin(), anch.end(), [](const FcBand& a, const FcBand& b) { return a.lo < b.lo; });
+    grey[0].lo = -1e9f;
+    const double aStart = anch.empty() ? 1e9 : clipX + anch[0].lo;
+    for (const FcBand& b : grey)
+        if (b.lo < aStart || &b == &grey[0]) in.push_back(b);
+    for (FcBand b : anch) {
+        b.lo = (float)(clipX + b.lo);
+        b.fromClip = false;
+        while (in.size() > 1 && in.back().lo >= b.lo) in.pop_back();
+        if (in.size() == 1 && in[0].lo >= b.lo) in.clear();
+        in.push_back(b);
+    }
     if (in.empty()) in.push_back(Band(-1e9f, 0.5f, 0.5f, 0.5f, true));
-    std::sort(in.begin(), in.end(), [](const FcBand& a, const FcBand& b) { return a.lo < b.lo; });
     in[0].lo = -1e9f;
     const double top = s.clipOn ? clipX - s.clipMargin : 1e9;
     const double bottom = s.floorOn && floorKnown ? floorX + s.floorMargin : -1e9;
-    if (bottom > -1e9) {
-        FcBand f = Band(-1e9f, s.floorRgb[0], s.floorRgb[1], s.floorRgb[2]);
-        out.push_back(f);
-    }
+    if (bottom > -1e9) out.push_back(Band(-1e9f, s.floorRgb[0], s.floorRgb[1], s.floorRgb[2]));
     for (size_t i = 0; i < in.size(); ++i) {
         const double lo = in[i].lo, hi = i + 1 < in.size() ? in[i + 1].lo : 1e9;
         if (hi <= bottom || lo >= top) continue;
@@ -342,7 +378,22 @@ static std::vector<FcBand> Effective(const FcScale& s, double clipX, double floo
     return out;
 }
 
+void FcSortBands(FcScale& s) {
+    std::stable_sort(s.bands.begin(), s.bands.end(), [](const FcBand& a, const FcBand& b) {
+        if (a.fromClip != b.fromClip) return !a.fromClip;
+        return a.lo < b.lo;
+    });
+    if (!s.bands.empty() && !s.bands[0].fromClip) s.bands[0].lo = -1e9f;
+}
+
 static bool UseStops(const FcScale& s, const InputConfig& in) { return s.stops && FcCurveIsLog(in.curve); }
+
+double FcClipX(const FcScale& s, const InputConfig& in) {
+    const FcLimits L = FcInputLimits(in);
+    if (!s.stops) return L.clipV * 100.0;
+    const int c = FcCurveIsLog(in.curve) ? in.curve : kCurveLogC4;
+    return FcStopsAt(c, in.ei, in.fullLevels, L.clipV);
+}
 
 std::vector<FcBand> FcEffectiveBands(const FcScale& s, const InputConfig& in) {
     const FcLimits L = FcInputLimits(in);
@@ -383,8 +434,9 @@ FcBuilt FcBuild(const FcScale& scale, const InputConfig& in, const FcScale* ireF
     p.tab[2] = (float)b.table.size();
     p.tab[3] = (float)bands.size();
     p.misc[0] = stops ? 1.0f : 0.0f;
-    p.misc[1] = (float)L.clipV;
     p.misc[2] = s->clipOn ? 1.0f : 0.0f;
+    for (int k = 0; k < 3; ++k) p.clipCh[k] = (float)L.clipCh[k];
+    p.clipCh[3] = 0;
     for (int k = 0; k < 3; ++k) p.clipRgb[k] = s->clipRgb[k];
     p.clipRgb[3] = 1;
     for (size_t i = 0; i < bands.size(); ++i) {
@@ -433,8 +485,33 @@ void FcShade(const FcBuilt& b, const float c[3], float out[3]) {
         BandColor(p, i + 1, a, o2);
         for (int k = 0; k < 3; ++k) out[k] = out[k] + (o2[k] - out[k]) * t;
     }
-    if (p.misc[2] > 0.5f && std::max(c[0], std::max(c[1], c[2])) >= p.misc[1])
+    if (p.misc[2] > 0.5f && (c[0] >= p.clipCh[0] || c[1] >= p.clipCh[1] || c[2] >= p.clipCh[2]))
         for (int k = 0; k < 3; ++k) out[k] = p.clipRgb[k];
+}
+
+// Una línea "clave = valor" de una escala (archivo propio o sección de rotato.ini).
+bool FcScaleSetKey(FcScale& fs, const std::string& key, const std::string& val) {
+    std::istringstream vs(val);
+    if (key == "name") fs.name = val;
+    else if (key == "mode") fs.stops = val != "ire";
+    else if (key == "clip") {
+        int on = 1;
+        vs >> on >> fs.clipMargin >> fs.clipRgb[0] >> fs.clipRgb[1] >> fs.clipRgb[2];
+        fs.clipOn = on != 0;
+    } else if (key == "floor") {
+        int on = 1;
+        vs >> on >> fs.floorMargin >> fs.floorRgb[0] >> fs.floorRgb[1] >> fs.floorRgb[2];
+        fs.floorOn = on != 0;
+    } else if (key == "band") {
+        FcBand b;
+        int flags = 0;
+        if (!(vs >> b.lo >> b.rgb[0] >> b.rgb[1] >> b.rgb[2] >> flags)) return false;
+        b.blend = (flags & 1) != 0;
+        b.gray = (flags & 2) != 0;
+        b.fromClip = (flags & 4) != 0;
+        if ((int)fs.bands.size() < kFcMaxBands) fs.bands.push_back(b);
+    } else return false;
+    return true;
 }
 
 // ------------------------------------------------------------------ JSON mínimo (.tfc4)
@@ -658,21 +735,48 @@ bool FcCubeText(const FcScale& s, const InputConfig& in, const FcScale* ireFallb
 
 // ------------------------------------------------------------------ medidas
 
-static LevelHist RgbHist(const uint8_t* p, int w, int h, int rb, int fmt) {
-    if (fmt == 3) return HistDPX(p, w, h, rb, 2, 2);
-    if (fmt == 2) return HistR210(p, w, h, rb, 2, 2);
-    return fmt == 1 ? HistV210(p, w, h, rb, 2).rgb : HistUYVY(p, w, h, rb, 2).rgb;
+// Histograma de cada canal R, G, B en códigos de 10 bits (muestreado: una de cada dos líneas y columnas).
+static void ChannelHists(const uint8_t* p, int w, int h, int rb, int fmt, LevelHist H[3]) {
+    auto add = [&](double r, double g, double b) {
+        const double v[3] = {r, g, b};
+        for (int k = 0; k < 3; ++k) H[k].Add((uint32_t)std::clamp((int)std::lround(v[k]), 0, 1023));
+    };
+    auto yuv = [&](double Y, double cb, double cr) {
+        const double Cb = (cb - 512.0) / 896.0 * 876.0, Cr = (cr - 512.0) / 896.0 * 876.0;
+        add(Y + 1.5748 * Cr, Y - 0.1873 * Cb - 0.4681 * Cr, Y + 1.8556 * Cb);
+    };
+    for (int y = 0; y < h; y += 2) {
+        const uint8_t* row = p + (size_t)y * rb;
+        if (fmt >= 2) {
+            for (int x = 0; x < w; x += 2) {
+                const uint8_t* q = row + (size_t)x * 4;
+                uint32_t v = (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3];
+                if (fmt == 3) v >>= 2;
+                add((v >> 20) & 1023, (v >> 10) & 1023, v & 1023);
+            }
+        } else if (fmt == 1) {
+            const uint32_t* r = (const uint32_t*)row;
+            for (int g = 0; g * 6 + 5 < w; ++g) {
+                const uint32_t* q = r + g * 4;
+                yuv(q[0] >> 10 & 1023, q[0] & 1023, q[0] >> 20 & 1023);              // Y0 Cb0 Cr0
+                yuv(q[2] >> 10 & 1023, q[1] >> 10 & 1023, q[2] & 1023);              // Y3 Cb1 Cr1
+            }
+        } else {
+            for (int x = 0; x + 1 < w; x += 4) {
+                const uint8_t* q = row + (size_t)x * 2;
+                yuv(q[1] << 2, q[0] << 2, q[2] << 2);
+            }
+        }
+    }
 }
 
 static double CodeToV(int code, bool full) { return full ? code / 1023.0 : (code - 64.0) / 876.0; }
 
-double FcMeasureClip(const uint8_t* p, int w, int h, int rb, int fmt, bool full) {
-    if (!p || w <= 0 || h <= 0) return -1;
-    const LevelHist H = RgbHist(p, w, h, rb, fmt);
+// Lo quemado se apila en un código: el más alto donde se acumulan muchas más muestras que en los
+// códigos de justo debajo (un degradado, como un cielo, no se apila) y al menos un 0,05 % del total.
+// En YUV el RGB reconstruido reparte el quemado en dos o tres códigos: se cuentan de 3 en 3.
+static int PileCode(const LevelHist& H) {
     if (!H.total) return -1;
-    // Lo quemado se apila en un código: el más alto donde se acumulan muchas más muestras que en los
-    // códigos de justo debajo (un degradado, como un cielo, no se apila) y al menos un 0,05 % del total.
-    // En YUV el RGB reconstruido reparte el quemado en dos o tres códigos: se cuentan de 3 en 3.
     const double need = std::max(20.0, H.total * 0.0005);
     for (int c = 1023; c >= 80; --c) {
         const double pile = (double)H.h[c] + H.h[c - 1] + H.h[c - 2];
@@ -683,15 +787,35 @@ double FcMeasureClip(const uint8_t* p, int w, int h, int rb, int fmt, bool full)
             int best = c;
             for (int k = c - 2; k <= c; ++k)
                 if (H.h[k] > H.h[best]) best = k;
-            return CodeToV(best, full);
+            return best;
         }
     }
     return -1;
 }
 
+double FcMeasureClip(const uint8_t* p, int w, int h, int rb, int fmt, bool full, double perChannel[3]) {
+    if (!p || w <= 0 || h <= 0) return -1;
+    LevelHist H[3];
+    ChannelHists(p, w, h, rb, fmt, H);
+    int best = -1, ch[3];
+    for (int k = 0; k < 3; ++k) {
+        ch[k] = PileCode(H[k]);
+        best = std::max(best, ch[k]);
+    }
+    if (best < 0) return -1;
+    if (perChannel)
+        for (int k = 0; k < 3; ++k) perChannel[k] = ch[k] >= 0 ? CodeToV(ch[k], full) : CodeToV(best, full);
+    return CodeToV(best, full);
+}
+
 double FcMeasureFloor(const uint8_t* p, int w, int h, int rb, int fmt, bool full) {
     if (!p || w <= 0 || h <= 0) return -1;
-    const LevelHist H = RgbHist(p, w, h, rb, fmt);
+    LevelHist C[3], H;
+    ChannelHists(p, w, h, rb, fmt, C);
+    for (int k = 0; k < 3; ++k) {
+        for (int c = 0; c < 1024; ++c) H.h[c] += C[k].h[c];
+        H.total += C[k].total;
+    }
     if (!H.total) return -1;
     const double target = H.total * 0.995;
     double acc = 0;
@@ -700,4 +824,39 @@ double FcMeasureFloor(const uint8_t* p, int w, int h, int rb, int fmt, bool full
         if (acc >= target) return CodeToV(c, full);
     }
     return -1;
+}
+
+// ------------------------------------------------------------------ escala como texto
+std::string FcScaleToText(const FcScale& s) {
+    std::string o;
+    Appendf(o, "; Escala de falso color de Rotato\nname = %s\nmode = %s\n", s.name.c_str(), s.stops ? "stops" : "ire");
+    Appendf(o, "clip = %d %.4f %.4f %.4f %.4f\nfloor = %d %.4f %.4f %.4f %.4f\n", s.clipOn ? 1 : 0, s.clipMargin, s.clipRgb[0],
+            s.clipRgb[1], s.clipRgb[2], s.floorOn ? 1 : 0, s.floorMargin, s.floorRgb[0], s.floorRgb[1], s.floorRgb[2]);
+    for (const FcBand& b : s.bands)
+        Appendf(o, "band = %.5g %.4f %.4f %.4f %d\n", b.lo, b.rgb[0], b.rgb[1], b.rgb[2],
+                (b.blend ? 1 : 0) + (b.gray ? 2 : 0) + (b.fromClip ? 4 : 0));
+    return o;
+}
+
+bool FcScaleFromText(const std::string& text, FcScale& out) {
+    FcScale s;
+    s.bands.clear();
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == ';' || line[0] == '#' || line[0] == '[') continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        auto trim = [](std::string x) {
+            const size_t a = x.find_first_not_of(" \t"), b = x.find_last_not_of(" \t");
+            return a == std::string::npos ? std::string() : x.substr(a, b - a + 1);
+        };
+        const std::string key = trim(line.substr(0, eq)), val = trim(line.substr(eq + 1));
+        FcScaleSetKey(s, key, val);
+    }
+    if (s.bands.empty()) return false;
+    FcSortBands(s);
+    out = s;
+    return true;
 }

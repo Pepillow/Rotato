@@ -24,16 +24,24 @@ struct InputConfig {
     bool boost = false;
     float clipVBoost = -1;
     float floorVBoost = -1;
+    // Quemado medido por canal (R, G, B; -1 = sin medir): el balance de blancos puede dejar cada canal
+    // en un código distinto. clipV / clipVBoost guardan el más alto.
+    float clipCh[3] = {-1, -1, -1};
+    float clipChBoost[3] = {-1, -1, -1};
 };
 
 // Falso color: escala por tramos. Cada tramo empieza en 'lo' (diafragmas respecto al gris medio, o
 // % IRE en las escalas IRE) y llega hasta el siguiente. 'blend': degradado hasta el color del
 // tramo siguiente; 'gray': el tramo muestra la imagen en gris en vez de un color.
+// 'fromClip': el tramo va anclado al quemado de cada cámara en vez de al gris medio; 'lo' es entonces
+// la distancia al quemado (negativa: -1/3 = un tercio antes de quemar). Así unas altas luces con varios
+// colores caen siempre justo debajo del quemado, también en cámaras con menos margen.
 struct FcBand {
     float lo = 0;
     float rgb[3] = {0.5f, 0.5f, 0.5f};
     bool blend = false;
     bool gray = false;
+    bool fromClip = false;
 };
 
 struct FcScale {
@@ -128,6 +136,8 @@ struct AppConfig {
     std::vector<ScalePreset> scalePresets;  // de serie (quizá ajustados) y del usuario
     std::vector<LutEntry> luts;             // biblioteca de LUTs
     std::vector<FcScale> fcScales;          // escalas de falso color (de serie y del usuario)
+    std::string fcDefaultStops = "rotato";  // escala que sale al activar el falso color (curva log)
+    std::string fcDefaultIre = "ire";       // ... y con Rec 709
 };
 
 // Presets de escalado de serie, con sus valores de fábrica.

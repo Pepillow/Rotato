@@ -15,6 +15,7 @@ namespace plat {
 
 // ---- proceso y archivos
 std::string ConfigPath(const char* file);   // carpeta de ajustes del usuario (+ archivo)
+std::string BundledPath(const char* name);  // recurso incluido con la app (junto al .exe o dentro del .app)
 void MakeDir(const std::string& path);
 FILE* OpenFile(const std::string& utf8Path, const char* mode);  // rutas UTF-8 con acentos
 void SetNoDialogs(bool on);                 // autoprueba: sin ventanas modales

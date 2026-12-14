@@ -225,6 +225,14 @@ std::string ConfigPath(const char* file) {
 
 void MakeDir(const std::string& path) { CreateDirectoryW(Wide(path).c_str(), nullptr); }
 
+std::string BundledPath(const char* name) {
+    wchar_t p[MAX_PATH];
+    GetModuleFileNameW(nullptr, p, MAX_PATH);
+    std::string s = Utf8(p);
+    const size_t k = s.find_last_of("\\/");
+    return (k == std::string::npos ? std::string() : s.substr(0, k + 1)) + name;
+}
+
 FILE* OpenFile(const std::string& utf8Path, const char* mode) {
     return _wfopen(Wide(utf8Path).c_str(), Wide(mode).c_str());
 }

@@ -51,6 +51,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item build/Release/Rotato.exe out/
+          Copy-Item -Recurse build/Release/LUTs out/LUTs
           Copy-Item README.md out/LEEME.md
 
       - uses: actions/upload-artifact@v4

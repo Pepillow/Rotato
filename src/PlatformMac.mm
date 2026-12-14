@@ -123,6 +123,8 @@ std::string ConfigPath(const char* file) {
 
 void MakeDir(const std::string& path) { mkdir(path.c_str(), 0755); }
 
+std::string BundledPath(const char* name) { return ResourcePath(name); }
+
 FILE* OpenFile(const std::string& utf8Path, const char* mode) { return fopen(utf8Path.c_str(), mode); }
 
 void SetNoDialogs(bool on) { gNoDialogs = on; }

@@ -168,8 +168,9 @@ Texture2D<float4> gFcSrc : register(t0);
 Texture2D<float> gFcTable : register(t1);
 cbuffer FcCB : register(b0) {
     float4 gFcTab;    // vMin, vMax, tamaño de la tabla, número de tramos
-    float4 gFcMisc;   // modo (1 = diafragmas), señal de quemado, aviso de canal, 0
+    float4 gFcMisc;   // modo (1 = diafragmas), 0, aviso de canal, 0
     float4 gFcClip;   // color de quemado
+    float4 gFcCh;     // quemado de cada canal R, G, B
     float4 gFcBand[64];  // inicio, opciones (1 = degradado, 2 = gris)
     float4 gFcCol[64];
 };
@@ -202,7 +203,7 @@ float4 PSFalseColor(float4 pos : SV_Position) : SV_Target {
         float t = saturate((x - lo) / (gFcBand[i + 1].x - lo));
         o = o + (FcBandColor(i + 1, a) - o) * t;
     }
-    if (gFcMisc.z > 0.5 && max(c.r, max(c.g, c.b)) >= gFcMisc.y) o = gFcClip.rgb;
+    if (gFcMisc.z > 0.5 && (c.r >= gFcCh.r || c.g >= gFcCh.g || c.b >= gFcCh.b)) o = gFcClip.rgb;
     return float4(o, 1);
 }
 
