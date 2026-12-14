@@ -4,3 +4,6 @@ build/
 sdk/
 !third_party/decklink-sdk/
 .vs/
+
+# LUTs de fabricante incluidas con la app
+!resources/LUTs.zip
