@@ -31,10 +31,23 @@ const char* FcCurveName(int curve);      // "ARRI LogC4"...
 const char* FcCurveKey(int curve);       // para el archivo de configuración: "logc4"...
 int FcCurveFromKey(const std::string& key);
 bool FcCurveIsLog(int curve);
-// Cámaras de una curva con datos publicados (quemado según el EI). Vacío = no hay donde elegir.
-const std::vector<std::string>& FcCameras(int curve);
-// EI con datos publicados para esa curva y cámara (vacío = el EI no cambia nada).
-const std::vector<int>& FcCurveEIs(int curve, int camera = 0);
+// Cámaras de una curva: EI que se pueden elegir, los nativos (sin y con el modo) y el modo que tenga
+// (DR Expansion / Boost, Enhanced Sensitivity...). Toda curva log tiene al menos una ("Genérica").
+struct FcCamera {
+    const char* name;
+    std::vector<int> eis;
+    std::vector<int> nativeOff, nativeOn;
+    const char* mode = nullptr;      // nombre del modo, o nullptr si la cámara no lo tiene
+    int modeMinEi = 0, modeMaxEi = 0; // EI en los que existe el modo (0 = todos)
+    const char* note = nullptr;      // qué se sabe de esta cámara (para la interfaz)
+};
+const std::vector<FcCamera>& FcCameras(int curve);
+const FcCamera& FcCameraOf(const InputConfig& in);
+bool FcModeActive(const InputConfig& in);   // el modo está marcado, la cámara lo tiene y el EI lo admite
+bool FcIsNativeEI(const InputConfig& in, int ei);
+// Medida de la entrada para su EI y modo actuales (nullptr si no hay), y para escribirla.
+const FcMeasure* FcCurrentMeasure(const InputConfig& in);
+FcMeasure& FcCurrentMeasureRef(InputConfig& in);
 
 // Curva -> exposición de escena (reflectancia: el gris medio es 0,18). 'e' es el valor de la curva tal
 // como lo define el fabricante (0..1).
@@ -57,6 +70,7 @@ struct FcLimits {
     int clipFrom = 0;   // 0 = sin medir (valor teórico), 1 = publicado por el fabricante, 2 = medido
     double floorV = -1; // -1 = desconocido
     int floorFrom = 0;
+    bool modeOn = false;
 };
 FcLimits FcInputLimits(const InputConfig& in);
 
@@ -71,7 +85,7 @@ struct FcParams {
     float misc[4];              // modo (1 = diafragmas), 0, aviso de canal (0/1), 0
     float clipRgb[4];           // color de quemado
     float clipCh[4];            // quemado de cada canal R, G, B (señal)
-    float band[kFcMaxBands][4]; // inicio, opciones (1 = degradado, 2 = gris), 0, 0
+    float band[kFcMaxBands][4]; // inicio, opciones (1 = degradado, 2 = gris), parte del tramo en degradado, 0
     float col[kFcMaxBands][4];
 };
 

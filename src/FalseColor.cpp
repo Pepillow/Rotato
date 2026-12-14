@@ -2,6 +2,7 @@
 #include "Levels.h"
 
 #include <algorithm>
+#include <limits>
 #include <cmath>
 #include <cstdio>
 #include <cstdarg>
@@ -99,29 +100,86 @@ int FcCurveFromKey(const std::string& k) {
 }
 bool FcCurveIsLog(int c) { return c > kCurveRec709 && c < kCurveCount; }
 
-const std::vector<std::string>& FcCameras(int c) {
-    static const std::vector<std::string> none,
-        dlog = {"Genérica", "DJI Zenmuse X9 6K (Ronin 4D 6K)", "DJI Zenmuse X9 8K (Ronin 4D 8K)"};
-    return c == kCurveDLog ? dlog : none;
+namespace {
+std::vector<int> GenericEIs() {
+    return {160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000, 12800};
+}
+std::vector<int> Range(const std::vector<int>& v, int lo, int hi) {
+    std::vector<int> r;
+    for (int e : v)
+        if (e >= lo && e <= hi) r.push_back(e);
+    return r;
+}
+}  // namespace
+
+const std::vector<FcCamera>& FcCameras(int c) {
+    static const std::vector<FcCamera> none;
+    static std::vector<FcCamera> table[kCurveCount];
+    static bool built = false;
+    if (!built) {
+        built = true;
+        const std::vector<int> gen = GenericEIs();
+        for (int k = 1; k < kCurveCount; ++k) table[k] = {{"Genérica", gen, {}, {}, nullptr, 0, 0,
+                                                           "Sin datos publicados de quemado: mídelo en la entrada."}};
+        {
+            std::vector<int> e;
+            for (auto& p : kLogC3) e.push_back(p.ei);
+            table[kCurveLogC3] = {{"ARRI ALEXA (ALEV III)", e, {800}, {}, nullptr, 0, 0,
+                                   "Quemado publicado por ARRI para cada EI."}};
+        }
+        {
+            std::vector<int> e;
+            for (auto& p : kLogC4) e.push_back(p.ei);
+            e.push_back(4000); e.push_back(5000); e.push_back(6400);
+            table[kCurveLogC4] = {{"ARRI ALEXA 35", e, {800}, {800}, "Enhanced Sensitivity (ES)", 2560, 6400,
+                                   "Quemado y ruido publicados por ARRI para cada EI (el ruido, hasta EI 3200 y sin ES)."}};
+        }
+        table[kCurveSLog3].push_back({"Sony VENICE", gen, {500, 2500}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
+        table[kCurveSLog3].push_back({"Sony VENICE 2 8K", gen, {800, 3200}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
+        table[kCurveSLog3].push_back({"Sony VENICE 2 6K", gen, {500, 2500}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
+        table[kCurveVLog].push_back({"Panasonic con Dynamic Range Boost (p. ej. GH6)", gen, {250}, {2000}, "DR Expansion / Boost", 0, 0,
+                                     "Sin datos publicados de quemado: mídelo con y sin el modo."});
+        {
+            std::vector<int> e;
+            for (auto& p : kX9) e.push_back(p.ei);
+            table[kCurveDLog].push_back({"Zenmuse X9-6K", e, {800, 5000}, {}, nullptr, 0, 0,
+                                         "Quemado publicado por DJI para cada EI."});
+            table[kCurveDLog].push_back({"Zenmuse X9-8K", Range(e, 200, 6400), {320, 1600}, {800, 4000}, "DR Expansion / Boost", 0, 0,
+                                         "Quemado publicado por DJI con DR Expansion activado; sin él, mídelo."});
+            table[kCurveDLog].push_back({"Zenmuse X9-8K Air (Inspire 3)", gen, {}, {}, nullptr, 0, 0,
+                                         "Sin datos publicados de quemado: mídelo."});
+        }
+        table[kCurveFLog2].push_back({"Fujifilm GFX ETERNA 55", gen, {800, 3200}, {}, nullptr, 0, 0,
+                                      "Sin datos publicados de quemado: mídelo."});
+    }
+    return c > 0 && c < kCurveCount ? table[c] : none;
 }
 
-const std::vector<int>& FcCurveEIs(int c, int camera) {
-    static const std::vector<int> none, c3 = [] {
-        std::vector<int> v;
-        for (auto& p : kLogC3) v.push_back(p.ei);
-        return v;
-    }(), c4 = [] {
-        std::vector<int> v;
-        for (auto& p : kLogC4) v.push_back(p.ei);
-        return v;
-    }(), x9 = [] {
-        std::vector<int> v;
-        for (auto& p : kX9) v.push_back(p.ei);
-        return v;
-    }();
-    if (c == kCurveDLog) return camera >= 1 ? x9 : none;
-    return c == kCurveLogC3 ? c3 : c == kCurveLogC4 ? c4 : none;
+const FcCamera& FcCameraOf(const InputConfig& in) {
+    static const FcCamera rec709 = {"Rec 709", {}, {}, {}, nullptr, 0, 0, nullptr};
+    const std::vector<FcCamera>& v = FcCameras(in.curve);
+    if (v.empty()) return rec709;
+    return v[std::clamp(in.camera, 0, (int)v.size() - 1)];
 }
+
+bool FcModeActive(const InputConfig& in) {
+    const FcCamera& c = FcCameraOf(in);
+    if (!in.mode || !c.mode) return false;
+    return !c.modeMinEi || (in.ei >= c.modeMinEi && in.ei <= c.modeMaxEi);
+}
+
+bool FcIsNativeEI(const InputConfig& in, int ei) {
+    const FcCamera& c = FcCameraOf(in);
+    const std::vector<int>& n = FcModeActive(in) && !c.nativeOn.empty() ? c.nativeOn : c.nativeOff;
+    return std::find(n.begin(), n.end(), ei) != n.end();
+}
+
+const FcMeasure* FcCurrentMeasure(const InputConfig& in) {
+    auto it = in.measures.find(FcMeasureKey(in.ei, FcModeActive(in)));
+    return it == in.measures.end() ? nullptr : &it->second;
+}
+
+FcMeasure& FcCurrentMeasureRef(InputConfig& in) { return in.measures[FcMeasureKey(in.ei, FcModeActive(in))]; }
 
 double FcDecode(int curve, int ei, double y) {
     switch (curve) {
@@ -205,9 +263,10 @@ double FcSignalAtStops(int curve, int ei, bool full, double stops) {
     return FcCurveToSignal(curve, full, FcEncode(curve, ei, 0.18 * std::pow(2.0, stops)));
 }
 
-static FcLimits LimitsNoCh(const InputConfig& in) {
+FcLimits FcInputLimits(const InputConfig& in) {
     FcLimits L;
     const int c = in.curve;
+    L.modeOn = FcModeActive(in);
     // Sin dato publicado ni medida: el máximo que puede llevar la señal (código 1019), es decir, el
     // aviso de canal no salta hasta que se mide el quemado de esa cámara.
     L.clipV = c == kCurveRec709 ? 1.0 : in.fullLevels ? 1019.0 / 1023.0 : (1019.0 - 64.0) / 876.0;
@@ -215,52 +274,35 @@ static FcLimits LimitsNoCh(const InputConfig& in) {
         L.clipV = FcCurveToSignal(c, in.fullLevels, LogC3For(in.ei).clip);
         L.clipFrom = 1;
     } else if (c == kCurveLogC4) {
+        // Por encima de EI 3200 ARRI mantiene el rojo y el amarillo del 3200; el ruido (morado) solo está
+        // publicado hasta 3200 y sin Enhanced Sensitivity, que lo reduce.
         const LogC4Bounds& b = LogC4For(in.ei);
         const double red = b.red12 / 4095.0;
         const double clipE = FcEncode(c, in.ei, FcDecode(c, in.ei, red) * std::pow(2.0, 1.0 / 3.0));
         L.clipV = FcCurveToSignal(c, in.fullLevels, std::min(1.0, clipE));
         L.clipFrom = 1;
-        L.floorV = FcCurveToSignal(c, in.fullLevels, b.purple12 / 4095.0);
-        L.floorFrom = 1;
-    } else if (c == kCurveDLog && (in.camera == 1 || (in.camera == 2 && in.boost))) {
-        // X9 8K: la tabla de DJI es con "Dynamic Range Expansion" activado (EI nativos 800/4000; sin él
-        // son 320/1600 y no hay datos). X9 6K: no tiene ese modo.
+        if (!L.modeOn && in.ei <= 3200) {
+            L.floorV = FcCurveToSignal(c, in.fullLevels, b.purple12 / 4095.0);
+            L.floorFrom = 1;
+        }
+    } else if (c == kCurveDLog && (in.camera == 1 || (in.camera == 2 && L.modeOn))) {
+        // X9-8K: la tabla de DJI es con DR Expansion activado (EI nativos 800/4000; sin él son 320/1600 y
+        // no hay datos). X9-6K: no tiene ese modo.
         const DLogClip* best = &kX9[6];
         for (const auto& p : kX9)
             if (std::abs(p.ei - in.ei) < std::abs(best->ei - in.ei)) best = &p;
         L.clipV = FcCurveToSignal(c, in.fullLevels, (in.camera == 1 ? best->code6k : best->code8k) / 1023.0);
         L.clipFrom = 1;
     }
-    const bool publishedWithBoost = c == kCurveDLog && in.camera == 2;
-    if (in.boost && publishedWithBoost) {
-        if (in.clipVBoost >= 0) { L.clipV = in.clipVBoost; L.clipFrom = 2; }
-        if (in.floorVBoost >= 0) { L.floorV = in.floorVBoost; L.floorFrom = 2; }
-        return L;
-    }
-    if (in.boost && FcCurveIsLog(c)) {
-        // Los demás datos publicados son sin el modo de rango ampliado: con él, solo vale lo medido.
-        L.clipV = in.fullLevels ? 1019.0 / 1023.0 : (1019.0 - 64.0) / 876.0;
-        L.clipFrom = 0;
-        L.floorV = -1;
-        L.floorFrom = 0;
-        if (in.clipVBoost >= 0) { L.clipV = in.clipVBoost; L.clipFrom = 2; }
-        if (in.floorVBoost >= 0) { L.floorV = in.floorVBoost; L.floorFrom = 2; }
-        return L;
-    }
-    if (in.clipV >= 0) { L.clipV = in.clipV; L.clipFrom = 2; }
-    if (in.floorV >= 0) { L.floorV = in.floorV; L.floorFrom = 2; }
-    return L;
-}
-
-static void PerChannel(FcLimits& L, const float* ch) {
     for (int k = 0; k < 3; ++k) L.clipCh[k] = L.clipV;
-    if (L.clipFrom == 2 && ch[0] >= 0 && ch[1] >= 0 && ch[2] >= 0)
-        for (int k = 0; k < 3; ++k) L.clipCh[k] = ch[k];
-}
-
-FcLimits FcInputLimits(const InputConfig& in) {
-    FcLimits L = LimitsNoCh(in);
-    PerChannel(L, in.boost && FcCurveIsLog(in.curve) ? in.clipChBoost : in.clipCh);
+    if (const FcMeasure* m = FcCurrentMeasure(in)) {
+        if (m->clipV >= 0) {
+            L.clipV = m->clipV;
+            L.clipFrom = 2;
+            for (int k = 0; k < 3; ++k) L.clipCh[k] = m->clipCh[k] >= 0 ? m->clipCh[k] : m->clipV;
+        }
+        if (m->floorV >= 0) { L.floorV = m->floorV; L.floorFrom = 2; }
+    }
     return L;
 }
 
@@ -279,7 +321,7 @@ std::vector<FcScale> FcBuiltinScales() {
     std::vector<FcScale> v;
     FcScale s;
     s.id = "rotato";
-    s.name = "Rotato · diafragmas";
+    s.name = "Rotato · Stops";
     s.stops = true;
     s.builtin = true;
     s.bands = {
@@ -367,10 +409,15 @@ std::vector<FcScale> FcBuiltinScales() {
 }
 
 void FcEnsureScales(AppConfig& c) {
+    for (FcScale& s : c.fcScales) FcSortBands(s);
     for (const FcScale& b : FcBuiltinScales()) {
         bool have = false;
         for (FcScale& s : c.fcScales)
-            if (s.id == b.id) { have = true; s.builtin = true; }
+            if (s.id == b.id) {
+                have = true;
+                s.builtin = true;
+                if (s.name == "Rotato · diafragmas") s.name = b.name;  // nombre de versiones anteriores
+            }
         if (!have) {
             size_t at = 0;  // en el orden de serie, delante de las del usuario
             while (at < c.fcScales.size() && c.fcScales[at].builtin) ++at;
@@ -385,27 +432,46 @@ const FcScale* FcFindScale(const AppConfig& c, const std::string& id) {
     return nullptr;
 }
 
-// Coloca el quemado y el ruido sobre los tramos de la escala (en las unidades de la escala). Los
-// tramos anclados al quemado se colocan desde el quemado hacia abajo y mandan sobre los del gris
-// donde se pisan.
-static std::vector<FcBand> Effective(const FcScale& s, double clipX, double floorX, bool floorKnown) {
-    std::vector<FcBand> grey, anch, in, out;
-    for (const FcBand& b : s.bands) (b.fromClip ? anch : grey).push_back(b);
-    if (grey.empty()) grey.push_back(Band(-1e9f, 0.5f, 0.5f, 0.5f, true));
-    std::sort(grey.begin(), grey.end(), [](const FcBand& a, const FcBand& b) { return a.lo < b.lo; });
-    std::sort(anch.begin(), anch.end(), [](const FcBand& a, const FcBand& b) { return a.lo < b.lo; });
-    grey[0].lo = -1e9f;
-    const double aStart = anch.empty() ? 1e9 : clipX + anch[0].lo;
-    for (const FcBand& b : grey)
-        if (b.lo < aStart || &b == &grey[0]) in.push_back(b);
-    for (FcBand b : anch) {
-        b.lo = (float)(clipX + b.lo);
-        b.fromClip = false;
-        while (in.size() > 1 && in.back().lo >= b.lo) in.pop_back();
-        if (in.size() == 1 && in[0].lo >= b.lo) in.clear();
-        in.push_back(b);
+// Pone un tramo [A, B) encima de una lista de tramos (cada uno desde su 'lo' hasta el siguiente). Lo que
+// había debajo sigue a partir de B.
+static std::vector<FcBand> Overlay(const std::vector<FcBand>& in, double A, double B, FcBand ov) {
+    const double eps = 1e-4;
+    std::vector<FcBand> out;
+    for (const FcBand& b : in)
+        if (b.lo < A - eps) out.push_back(b);
+    ov.lo = out.empty() ? -1e9f : (float)A;
+    ov.fromClip = false;
+    out.push_back(ov);
+    if (B >= 1e8) return out;
+    bool startsAtB = false;
+    int cover = -1;  // tramo que había en B
+    for (int i = 0; i < (int)in.size(); ++i) {
+        if (std::fabs(in[i].lo - B) <= eps) startsAtB = true;
+        if (in[i].lo < B - eps) cover = i;
     }
+    if (!startsAtB && cover >= 0) {
+        FcBand c = in[cover];
+        c.lo = (float)B;
+        out.push_back(c);
+    }
+    for (const FcBand& b : in)
+        if (b.lo >= B - eps) out.push_back(b);
+    return out;
+}
+
+// Coloca el quemado y el ruido sobre los tramos de la escala (en las unidades de la escala). Los tramos
+// anclados al quemado van de quemado + lo a quemado + hi, encima de los del gris medio.
+static std::vector<FcBand> Effective(const FcScale& s, double clipX, double floorX, bool floorKnown) {
+    std::vector<FcBand> in, anch, out;
+    for (const FcBand& b : s.bands) (b.fromClip ? anch : in).push_back(b);
     if (in.empty()) in.push_back(Band(-1e9f, 0.5f, 0.5f, 0.5f, true));
+    std::sort(in.begin(), in.end(), [](const FcBand& a, const FcBand& b) { return a.lo < b.lo; });
+    std::sort(anch.begin(), anch.end(), [](const FcBand& a, const FcBand& b) { return a.lo < b.lo; });
+    in[0].lo = -1e9f;
+    for (const FcBand& a : anch) {
+        const double A = clipX + a.lo, B = clipX + std::max(a.hi, a.lo);
+        if (B > A) in = Overlay(in, A, B, a);
+    }
     in[0].lo = -1e9f;
     const double top = s.clipOn ? clipX - s.clipMargin : 1e9;
     const double bottom = s.floorOn && floorKnown ? floorX + s.floorMargin : -1e9;
@@ -434,6 +500,15 @@ void FcSortBands(FcScale& s) {
         if (a.fromClip != b.fromClip) return !a.fromClip;
         return a.lo < b.lo;
     });
+    // Tramos anclados guardados por versiones anteriores (sin fin): llegaban hasta el siguiente anclado o
+    // hasta el quemado. Se les pone ese fin para que se vean igual.
+    for (size_t i = 0; i < s.bands.size(); ++i) {
+        FcBand& b = s.bands[i];
+        if (!std::isnan(b.hi)) continue;
+        b.hi = 0;
+        if (b.fromClip && i + 1 < s.bands.size() && s.bands[i + 1].fromClip) b.hi = s.bands[i + 1].lo;
+        if (b.fromClip && b.hi <= b.lo) b.hi = b.lo + (s.stops ? 1.0f / 3.0f : 1.0f);
+    }
     if (!s.bands.empty() && !s.bands[0].fromClip) s.bands[0].lo = -1e9f;
 }
 
@@ -460,7 +535,7 @@ FcBuilt FcBuild(const FcScale& scale, const InputConfig& in, const FcScale* ireF
     FcBuilt b;
     const FcScale* s = &scale;
     if (scale.stops && !FcCurveIsLog(in.curve)) {
-        b.note = "La entrada está en Rec 709: una escala por diafragmas necesita la curva log de la cámara. "
+        b.note = "La entrada está en Rec 709: una escala en Stops necesita la curva log de la cámara. "
                  "Se usa la escala IRE.";
         if (ireFallback) s = ireFallback;
     }
@@ -493,6 +568,7 @@ FcBuilt FcBuild(const FcScale& scale, const InputConfig& in, const FcScale* ireF
     for (size_t i = 0; i < bands.size(); ++i) {
         p.band[i][0] = bands[i].lo;
         p.band[i][1] = (float)((bands[i].blend ? 1 : 0) + (bands[i].gray ? 2 : 0));
+        p.band[i][2] = std::clamp(bands[i].blendW, 0.02f, 1.0f);
         for (int k = 0; k < 3; ++k) p.col[i][k] = bands[i].rgb[k];
         p.col[i][3] = 1;
     }
@@ -529,8 +605,9 @@ void FcShade(const FcBuilt& b, const float c[3], float out[3]) {
         if (x >= p.band[k][0]) i = k;
     BandColor(p, i, a, out);
     if (((int)p.band[i][1] & 1) && i + 1 < n) {
-        const float lo = std::max(p.band[i][0], p.band[i + 1][0] - 1.0f);  // primer tramo: sin inicio
-        float t = (x - lo) / (p.band[i + 1][0] - lo);
+        const float lo = std::max(p.band[i][0], p.band[i + 1][0] - (p.misc[0] > 0.5f ? 1.0f : 10.0f));  // primer tramo: sin inicio
+        const float s0 = p.band[i + 1][0] - (p.band[i + 1][0] - lo) * p.band[i][2];                 // parte en degradado
+        float t = (x - s0) / (p.band[i + 1][0] - s0);
         t = std::clamp(t, 0.0f, 1.0f);
         float o2[3];
         BandColor(p, i + 1, a, o2);
@@ -560,6 +637,10 @@ bool FcScaleSetKey(FcScale& fs, const std::string& key, const std::string& val) 
         b.blend = (flags & 1) != 0;
         b.gray = (flags & 2) != 0;
         b.fromClip = (flags & 4) != 0;
+        float hi, w;
+        if (vs >> hi) b.hi = hi;
+        else b.hi = std::numeric_limits<float>::quiet_NaN();  // versión anterior: se completa en FcSortBands
+        if (vs >> w) b.blendW = std::clamp(w, 0.02f, 1.0f);
         if ((int)fs.bands.size() < kFcMaxBands) fs.bands.push_back(b);
     } else return false;
     return true;
@@ -653,7 +734,7 @@ bool FcParseTfc4(const std::string& text, const std::string& name, int curve, in
     JVal root = P.parse();
     const JVal* ranges = root.get("ranges");
     if (!P.ok || root.t != JVal::Obj || !ranges || ranges->t != JVal::Arr || ranges->a.size() < 2) {
-        err = "no es un archivo de falso color de OmniScope (.tfc4)";
+        err = "no es un archivo de False Color de OmniScope (.tfc4)";
         return false;
     }
     struct Key { double pos; float rgb[3]; bool sharpUp, sharpDown, grayUp, grayDown; };
@@ -723,7 +804,7 @@ static void JsonColor(std::string& o, const char* name, const float* rgb, const 
 }
 
 bool FcTfc4Text(const FcScale& s, const InputConfig& in, std::string& o, std::string& err) {
-    if (s.stops && !FcCurveIsLog(in.curve)) { err = "elige la curva de la cámara para pasar los diafragmas a % IRE"; return false; }
+    if (s.stops && !FcCurveIsLog(in.curve)) { err = "elige la curva de la cámara para pasar los Stops a % IRE"; return false; }
     std::vector<FcBand> bands = FcEffectiveBands(s, in);
     struct Key { double pos; float rgb[3]; bool sharpUp, sharpDown, grayUp; };
     std::vector<Key> keys;
@@ -767,10 +848,10 @@ bool FcCubeText(const FcScale& s, const InputConfig& in, const FcScale* ireFallb
                 std::string& err) {
     if (size < 2 || size > 129) { err = "tamaño de LUT no válido"; return false; }
     const FcBuilt b = FcBuild(s, in, ireFallback);
-    std::string ei = FcCurveEIs(in.curve, in.camera).empty() ? "" : " EI " + std::to_string(in.ei);
+    std::string ei = FcCurveIsLog(in.curve) ? " EI " + std::to_string(in.ei) : "";
     o.clear();
     o.reserve((size_t)size * size * size * 28 + 512);
-    Appendf(o, "# Falso color de Rotato: %s\n# Curva: %s%s\n# Entrada: la señal 0..1 (niveles %s)\n", s.name.c_str(),
+    Appendf(o, "# False Color de Rotato: %s\n# Curva: %s%s\n# Entrada: la señal 0..1 (niveles %s)\n", s.name.c_str(),
             FcCurveName(in.curve), ei.c_str(), in.fullLevels ? "Full" : "Vídeo");
     Appendf(o, "TITLE \"%s\"\nLUT_3D_SIZE %d\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n", s.name.c_str(), size);
     for (int bl = 0; bl < size; ++bl)
@@ -880,12 +961,12 @@ double FcMeasureFloor(const uint8_t* p, int w, int h, int rb, int fmt, bool full
 // ------------------------------------------------------------------ escala como texto
 std::string FcScaleToText(const FcScale& s) {
     std::string o;
-    Appendf(o, "; Escala de falso color de Rotato\nname = %s\nmode = %s\n", s.name.c_str(), s.stops ? "stops" : "ire");
+    Appendf(o, "; Escala de False Color de Rotato\nname = %s\nmode = %s\n", s.name.c_str(), s.stops ? "stops" : "ire");
     Appendf(o, "clip = %d %.4f %.4f %.4f %.4f\nfloor = %d %.4f %.4f %.4f %.4f\n", s.clipOn ? 1 : 0, s.clipMargin, s.clipRgb[0],
             s.clipRgb[1], s.clipRgb[2], s.floorOn ? 1 : 0, s.floorMargin, s.floorRgb[0], s.floorRgb[1], s.floorRgb[2]);
     for (const FcBand& b : s.bands)
-        Appendf(o, "band = %.5g %.4f %.4f %.4f %d\n", b.lo, b.rgb[0], b.rgb[1], b.rgb[2],
-                (b.blend ? 1 : 0) + (b.gray ? 2 : 0) + (b.fromClip ? 4 : 0));
+        Appendf(o, "band = %.5g %.4f %.4f %.4f %d %.5g %.3f\n", b.lo, b.rgb[0], b.rgb[1], b.rgb[2],
+                (b.blend ? 1 : 0) + (b.gray ? 2 : 0) + (b.fromClip ? 4 : 0), b.hi, b.blendW);
     return o;
 }
 
@@ -970,7 +1051,8 @@ std::vector<uint8_t> FcLegendImage(const FcScale& s, const InputConfig& in, int 
         };
         bandCol(i, out);
         if (eff[i].blend && i + 1 < eff.size()) {
-            const double a = std::max<double>(eff[i].lo, eff[i + 1].lo - 1.0);
+            const double a0 = std::max<double>(eff[i].lo, eff[i + 1].lo - (s.stops ? 1.0 : 10.0));
+            const double a = eff[i + 1].lo - (eff[i + 1].lo - a0) * std::clamp(eff[i].blendW, 0.02f, 1.0f);
             const float t = (float)std::clamp((v - a) / (eff[i + 1].lo - a), 0.0, 1.0);
             float o2[3];
             bandCol(i + 1, o2);

@@ -199,8 +199,9 @@ float4 PSFalseColor(float4 pos : SV_Position) : SV_Target {
         if (x >= gFcBand[k].x) i = k;
     float3 o = FcBandColor(i, a);
     if (((((int)gFcBand[i].y) & 1) != 0) && i + 1 < n) {
-        float lo = max(gFcBand[i].x, gFcBand[i + 1].x - 1.0);  // primer tramo: sin inicio
-        float t = saturate((x - lo) / (gFcBand[i + 1].x - lo));
+        float lo = max(gFcBand[i].x, gFcBand[i + 1].x - (gFcMisc.x > 0.5 ? 1.0 : 10.0));  // primer tramo: sin inicio
+        float s0 = gFcBand[i + 1].x - (gFcBand[i + 1].x - lo) * gFcBand[i].z;              // parte en degradado
+        float t = saturate((x - s0) / (gFcBand[i + 1].x - s0));
         o = o + (FcBandColor(i + 1, a) - o) * t;
     }
     if (gFcMisc.z > 0.5 && (c.r >= gFcCh.r || c.g >= gFcCh.g || c.b >= gFcCh.b)) o = gFcClip.rgb;

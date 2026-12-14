@@ -218,7 +218,10 @@ std::string ConfigPath(const char* file) {
     if (dir.empty() || (!CreateDirectoryA(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS))
         return ExeDir() + file;  // sin AppData utilizable: como antes
     std::string path = dir + file, old = ExeDir() + file;
-    if (!Exists(path.c_str()) && Exists(old.c_str()))
+    // Solo archivos (los ajustes de versiones que los guardaban junto al programa). Las carpetas no: junto al
+    // programa está la carpeta LUTs que trae Rotato, y moverla dejaría la instalación sin sus LUTs.
+    const DWORD oa = GetFileAttributesA(old.c_str());
+    if (!Exists(path.c_str()) && oa != INVALID_FILE_ATTRIBUTES && !(oa & FILE_ATTRIBUTE_DIRECTORY))
         if (!MoveFileExA(old.c_str(), path.c_str(), MOVEFILE_COPY_ALLOWED)) CopyFileA(old.c_str(), path.c_str(), TRUE);
     return path;
 }

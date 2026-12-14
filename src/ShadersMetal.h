@@ -187,8 +187,9 @@ fragment float4 PSFalseColor(VOut in [[stage_in]], texture2d<float, access::read
         if (x >= c.band[k].x) i = k;
     float3 o = FcBandColor(c, i, a);
     if (((((int)c.band[i].y) & 1) != 0) && i + 1 < n) {
-        float lo = max(c.band[i].x, c.band[i + 1].x - 1.0);
-        float t = saturate((x - lo) / (c.band[i + 1].x - lo));
+        float lo = max(c.band[i].x, c.band[i + 1].x - (c.misc.x > 0.5 ? 1.0 : 10.0));  // primer tramo: sin inicio
+        float s0 = c.band[i + 1].x - (c.band[i + 1].x - lo) * c.band[i].z;               // parte en degradado
+        float t = saturate((x - s0) / (c.band[i + 1].x - s0));
         o = o + (FcBandColor(c, i + 1, a) - o) * t;
     }
     if (c.misc.z > 0.5 && (s.r >= c.ch.r || s.g >= c.ch.g || s.b >= c.ch.b)) o = c.clip.rgb;

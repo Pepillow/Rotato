@@ -279,14 +279,14 @@ void CompositorMetal::DestroyLut(int id) {
 }
 
 int CompositorMetal::CreateFalseColor(const FcBuilt& fc, std::string& err) {
-    if (fc.table.size() < 2) { err = "falso color sin tabla"; return -1; }
+    if (fc.table.size() < 2) { err = "False Color sin tabla"; return -1; }
     MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
                                                                                  width:fc.table.size() height:1 mipmapped:NO];
     d.usage = MTLTextureUsageShaderRead;
     d.storageMode = dev_.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
     FcTex t;
     t.table = [dev_ newTextureWithDescriptor:d];
-    if (!t.table) { err = "la GPU no pudo crear el falso color"; return -1; }
+    if (!t.table) { err = "la GPU no pudo crear el False Color"; return -1; }
     [t.table replaceRegion:MTLRegionMake2D(0, 0, fc.table.size(), 1) mipmapLevel:0 withBytes:fc.table.data()
                bytesPerRow:fc.table.size() * 4];
     t.p = fc.p;

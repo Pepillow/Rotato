@@ -146,16 +146,25 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             else if (key == "curve") in.curve = FcCurveFromKey(Lower(val));
             else if (key == "ei") in.ei = std::max(1, atoi(val.c_str()));
             else if (key == "camera") in.camera = std::max(0, atoi(val.c_str()));
-            else if (key == "boost") in.boost = atoi(val.c_str()) != 0;
-            else if (key == "clip_boost") in.clipVBoost = (float)atof(val.c_str());
-            else if (key == "floor_boost") in.floorVBoost = (float)atof(val.c_str());
+            else if (key == "boost") in.mode = atoi(val.c_str()) != 0;
+            else if (key == "clip_boost") in.measures[FcMeasureKey(in.ei, true)].clipV = (float)atof(val.c_str());
+            else if (key == "floor_boost") in.measures[FcMeasureKey(in.ei, true)].floorV = (float)atof(val.c_str());
             else if (key == "clip_rgb" || key == "clip_rgb_boost") {
-                float* d = key == "clip_rgb" ? in.clipCh : in.clipChBoost;
+                float* d = in.measures[FcMeasureKey(in.ei, key != "clip_rgb")].clipCh;
                 std::istringstream vs(val);
                 vs >> d[0] >> d[1] >> d[2];
             }
-            else if (key == "clip") in.clipV = (float)atof(val.c_str());
-            else if (key == "floor") in.floorV = (float)atof(val.c_str());
+            else if (key == "mode") in.mode = atoi(val.c_str()) != 0;
+            else if (key == "measure") {  // EI modo quemado ruido R G B
+                std::istringstream vs(val);
+                int ei = 0, md = 0;
+                FcMeasure m;
+                if (vs >> ei >> md >> m.clipV >> m.floorV >> m.clipCh[0] >> m.clipCh[1] >> m.clipCh[2])
+                    in.measures[FcMeasureKey(ei, md != 0)] = m;
+            }
+            // versiones anteriores: medidas sin EI (se asignan al EI guardado)
+            else if (key == "clip") in.measures[FcMeasureKey(in.ei, false)].clipV = (float)atof(val.c_str());
+            else if (key == "floor") in.measures[FcMeasureKey(in.ei, false)].floorV = (float)atof(val.c_str());
             else if (key == "crop") {
                 std::istringstream ss(val);
                 if (!(ss >> in.crop[0] >> in.crop[1] >> in.crop[2] >> in.crop[3])) {
@@ -329,8 +338,8 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
                 fs.id.c_str(), fs.name.c_str(), fs.stops ? "stops" : "ire", fs.clipOn ? 1 : 0, fs.clipMargin, fs.clipRgb[0],
                 fs.clipRgb[1], fs.clipRgb[2], fs.floorOn ? 1 : 0, fs.floorMargin, fs.floorRgb[0], fs.floorRgb[1], fs.floorRgb[2]);
         for (auto& b : fs.bands)
-            fprintf(f, "band = %.5g %.4f %.4f %.4f %d\n", b.lo, b.rgb[0], b.rgb[1], b.rgb[2],
-                    (b.blend ? 1 : 0) + (b.gray ? 2 : 0) + (b.fromClip ? 4 : 0));
+            fprintf(f, "band = %.5g %.4f %.4f %.4f %d %.5g %.3f\n", b.lo, b.rgb[0], b.rgb[1], b.rgb[2],
+                    (b.blend ? 1 : 0) + (b.gray ? 2 : 0) + (b.fromClip ? 4 : 0), b.hi, b.blendW);
         fprintf(f, "\n");
     }
     for (auto& [id, in] : c.inputs) {
@@ -339,15 +348,15 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (!in.name.empty()) fprintf(f, "name = %s\n", in.name.c_str());
         fprintf(f, "crop = %.5f %.5f %.5f %.5f\nlevels = %s\ncurve = %s\nei = %d\n", in.crop[0], in.crop[1], in.crop[2],
                 in.crop[3], in.fullLevels ? "full" : "video", FcCurveKey(in.curve), in.ei);
-        if (in.clipV >= 0) fprintf(f, "clip = %.6f\n", in.clipV);
-        if (in.floorV >= 0) fprintf(f, "floor = %.6f\n", in.floorV);
         if (in.camera) fprintf(f, "camera = %d\n", in.camera);
-        if (in.boost) fprintf(f, "boost = 1\n");
-        if (in.clipVBoost >= 0) fprintf(f, "clip_boost = %.6f\n", in.clipVBoost);
-        if (in.floorVBoost >= 0) fprintf(f, "floor_boost = %.6f\n", in.floorVBoost);
-        if (in.clipCh[0] >= 0) fprintf(f, "clip_rgb = %.6f %.6f %.6f\n", in.clipCh[0], in.clipCh[1], in.clipCh[2]);
-        if (in.clipChBoost[0] >= 0)
-            fprintf(f, "clip_rgb_boost = %.6f %.6f %.6f\n", in.clipChBoost[0], in.clipChBoost[1], in.clipChBoost[2]);
+        if (in.mode) fprintf(f, "mode = 1\n");
+        for (auto& [k, m] : in.measures) {
+            if (m.clipV < 0 && m.floorV < 0) continue;
+            const int ei = atoi(k.c_str());
+            const bool md = k.size() > 2 && k.substr(k.size() - 2) == ":1";
+            fprintf(f, "measure = %d %d %.6f %.6f %.6f %.6f %.6f\n", ei, md ? 1 : 0, m.clipV, m.floorV, m.clipCh[0], m.clipCh[1],
+                    m.clipCh[2]);
+        }
         fprintf(f, "\n");
     }
     auto writeLayer = [&](const char* key, const LayerConfig& l) {

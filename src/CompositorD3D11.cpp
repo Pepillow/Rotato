@@ -321,7 +321,7 @@ void CompositorD3D11::DestroyLut(int id) {
 }
 
 int CompositorD3D11::CreateFalseColor(const FcBuilt& fc, std::string& err) {
-    if (fc.table.size() < 2) { err = "falso color sin tabla"; return -1; }
+    if (fc.table.size() < 2) { err = "False Color sin tabla"; return -1; }
     D3D11_TEXTURE2D_DESC d = {};
     d.Width = (UINT)fc.table.size();
     d.Height = 1;
@@ -334,7 +334,7 @@ int CompositorD3D11::CreateFalseColor(const FcBuilt& fc, std::string& err) {
     FcTex t;
     if (FAILED(dev_->CreateTexture2D(&d, &sd, &t.tex)) || FAILED(dev_->CreateShaderResourceView(t.tex, nullptr, &t.srv))) {
         SafeRelease(t.tex);
-        err = "la GPU no pudo crear el falso color";
+        err = "la GPU no pudo crear el False Color";
         return -1;
     }
     t.params.resize(sizeof(FcParams) / 4);

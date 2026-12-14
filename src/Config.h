@@ -5,41 +5,49 @@
 #include <string>
 #include <vector>
 
+// Medida hecha en la propia señal (código normalizado como lo lee Rotato, -1 = sin medir): dónde se
+// quema el sensor (y cada canal R, G, B, que el balance de blancos puede dejar en códigos distintos) y
+// hasta dónde llega el ruido con la tapa puesta.
+struct FcMeasure {
+    float clipV = -1;
+    float floorV = -1;
+    float clipCh[3] = {-1, -1, -1};
+};
+
+// Clave de una medida: el quemado depende del EI y del modo de la cámara.
+inline std::string FcMeasureKey(int ei, bool mode) { return std::to_string(ei) + (mode ? ":1" : ":0"); }
+
 struct InputConfig {
     int device = -1;               // índice del conector en esta sesión
     std::string conn;              // identificador estable del conector (ver IConnector::Id)
     std::string name;              // etiqueta (solo informativa por ahora)
     float crop[4] = {0, 0, 1, 1};  // x y w h normalizados: zoom para quitar menús de cámara
     bool fullLevels = false;       // entrada en niveles Full (0-1023) en vez de Vídeo (64-940); RGB o YUV
-    // Falso color: curva de la señal (FcCurve en FalseColor.h; 0 = Rec 709), EI de la cámara
-    // (curvas ARRI) y niveles medidos en la propia señal (código normalizado como lo lee Rotato,
-    // -1 = sin medir): dónde se quema el sensor y hasta dónde llega el ruido con la tapa puesta.
+    // False Color: curva de la señal (FcCurve en FalseColor.h; 0 = Rec 709), cámara de esa curva
+    // (FcCameras; 0 = la primera), EI y modo de la cámara (DR Expansion / Boost en DJI y Panasonic,
+    // Enhanced Sensitivity en ALEXA 35). Las medidas se guardan por EI y modo.
     int curve = 0;
-    int camera = 0;                // cámara concreta de esa curva con datos publicados (FcCameras), 0 = genérica
+    int camera = 0;
     int ei = 800;
-    float clipV = -1;
-    float floorV = -1;
-    // Modo que amplía el rango y cambia el quemado (Dynamic Range Boost en Panasonic y DJI...): se
-    // guarda una medida para cada modo y se usa la del modo activo.
-    bool boost = false;
-    float clipVBoost = -1;
-    float floorVBoost = -1;
-    // Quemado medido por canal (R, G, B; -1 = sin medir): el balance de blancos puede dejar cada canal
-    // en un código distinto. clipV / clipVBoost guardan el más alto.
-    float clipCh[3] = {-1, -1, -1};
-    float clipChBoost[3] = {-1, -1, -1};
+    bool mode = false;
+    std::map<std::string, FcMeasure> measures;
 };
 
-// Falso color: escala por tramos. Cada tramo empieza en 'lo' (diafragmas respecto al gris medio, o
+// False Color: escala por tramos. Cada tramo empieza en 'lo' (diafragmas respecto al gris medio, o
 // % IRE en las escalas IRE) y llega hasta el siguiente. 'blend': degradado hasta el color del
 // tramo siguiente; 'gray': el tramo muestra la imagen en gris en vez de un color.
 // 'fromClip': el tramo va anclado al quemado de cada cámara en vez de al gris medio; 'lo' es entonces
 // la distancia al quemado (negativa: -1/3 = un tercio antes de quemar). Así unas altas luces con varios
 // colores caen siempre justo debajo del quemado, también en cámaras con menos margen.
+// Un tramo anclado lleva también su fin ('hi', relativo al quemado): conserva su anchura y se coloca
+// encima de los del gris medio en cada cámara. 'blendW': qué parte del tramo ocupa el degradado hacia el
+// siguiente (1 = todo el tramo, 0,2 = solo el último 20 %).
 struct FcBand {
     float lo = 0;
+    float hi = 0;
     float rgb[3] = {0.5f, 0.5f, 0.5f};
     bool blend = false;
+    float blendW = 1.0f;
     bool gray = false;
     bool fromClip = false;
 };
