@@ -2484,7 +2484,7 @@ static void RunRenderChecks(SelfTest& st) {
             ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 3;
         }
         char what[160];
-        snprintf(what, sizeof(what), "rendimiento: cuatro capas reducidas con nitidez, %.0f ms por fotograma en GPU por software", ms);
+        snprintf(what, sizeof(what), "rendimiento: cuatro capas reducidas con nitidez, %.0f ms por fotograma (%s del equipo de pruebas)", ms, g.comp->ApiName());
         st.Check(true, what);
     }
 
