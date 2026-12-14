@@ -215,15 +215,23 @@ FcLimits FcInputLimits(const InputConfig& in) {
         L.clipFrom = 1;
         L.floorV = FcCurveToSignal(c, in.fullLevels, b.purple12 / 4095.0);
         L.floorFrom = 1;
-    } else if (c == kCurveDLog && in.camera >= 1) {
+    } else if (c == kCurveDLog && (in.camera == 1 || (in.camera == 2 && in.boost))) {
+        // X9 8K: la tabla de DJI es con "Dynamic Range Expansion" activado (EI nativos 800/4000; sin él
+        // son 320/1600 y no hay datos). X9 6K: no tiene ese modo.
         const DLogClip* best = &kX9[6];
         for (const auto& p : kX9)
             if (std::abs(p.ei - in.ei) < std::abs(best->ei - in.ei)) best = &p;
         L.clipV = FcCurveToSignal(c, in.fullLevels, (in.camera == 1 ? best->code6k : best->code8k) / 1023.0);
         L.clipFrom = 1;
     }
+    const bool publishedWithBoost = c == kCurveDLog && in.camera == 2;
+    if (in.boost && publishedWithBoost) {
+        if (in.clipVBoost >= 0) { L.clipV = in.clipVBoost; L.clipFrom = 2; }
+        if (in.floorVBoost >= 0) { L.floorV = in.floorVBoost; L.floorFrom = 2; }
+        return L;
+    }
     if (in.boost && FcCurveIsLog(c)) {
-        // Los datos publicados son sin el modo de rango ampliado: con él, solo vale lo medido.
+        // Los demás datos publicados son sin el modo de rango ampliado: con él, solo vale lo medido.
         L.clipV = in.fullLevels ? 1019.0 / 1023.0 : (1019.0 - 64.0) / 876.0;
         L.clipFrom = 0;
         L.floorV = -1;

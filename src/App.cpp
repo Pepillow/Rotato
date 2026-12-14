@@ -1725,8 +1725,10 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
     if (FcCurveIsLog(ic.curve)) {
         if (ImGui::Checkbox("Dynamic Range Boost", &ic.boost)) { g.fcMeasureMsg.erase(s); MarkDirty(); }
         Tip("Márcalo si la cámara tiene activado un modo que amplía el rango y cambia el quemado (Dynamic Range Boost en "
-            "Panasonic y DJI, o similar). Los datos publicados son sin ese modo, así que con él hay que medir. Rotato guarda "
-            "una medida para cada modo: al marcarlo o desmarcarlo se usa la que corresponde, sin volver a medir.");
+            "Panasonic, Dynamic Range Expansion en DJI, o similar). El gris medio no se mueve: solo cambia dónde se quema. "
+            "Los datos publicados de ARRI son sin ese modo; los de la DJI X9 8K, con él (sin él no hay datos). Donde no hay "
+            "datos hay que medir. Rotato guarda una medida para cada modo: al marcarlo o desmarcarlo usa la que corresponde, "
+            "sin volver a medir.");
     }
     const FcLimits L = FcInputLimits(ic);
     const bool log = FcCurveIsLog(ic.curve);
