@@ -57,3 +57,28 @@ jobs:
         with:
           name: Rotato-macos
           path: out/
+
+  limpiar:
+    name: Borrar compilaciones anteriores
+    needs: build
+    if: success() && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Dejar solo la última de cada descarga
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          # Las descargas de esta compilación se quedan; las del mismo nombre de compilaciones
+          # anteriores se borran. Así el almacenamiento de Actions no crece con cada compilación.
+          names=$(gh api "repos/$REPO/actions/runs/$RUN/artifacts" --jq '.artifacts[].name')
+          gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" \
+            --jq ".artifacts[] | select(.workflow_run.id != $RUN) | [.id, .name] | @tsv" |
+          while IFS=$'\t' read -r id name; do
+            if grep -qxF "$name" <<< "$names"; then
+              gh api -X DELETE "repos/$REPO/actions/artifacts/$id" && echo "borrado: $name ($id)"
+            fi
+          done
