@@ -1,28 +1,33 @@
-# Rotato — multiview por software (Windows, tarjetas Blackmagic DeckLink y AJA)
+# Rotato — multiview por software (Windows y macOS, tarjetas Blackmagic DeckLink y AJA)
 
 Toma varias entradas SDI, o una sola señal multiview con varias cámaras dentro, y las compone en la GPU como quieras: side by side, quad, giradas 90° y apiladas para un monitor en vertical… El resultado sale limpio por una salida SDI de la propia tarjeta.
 
 ## Descargar
 
-Cada vez que se sube código, GitHub compila Rotato automáticamente. En el repositorio, entra en **Actions**, abre la ejecución más reciente de "Compilar Windows" y descarga **Artifacts → Rotato-windows**. Descomprime el zip y abre `Rotato.exe`.
+Cada vez que se sube código, GitHub compila Rotato automáticamente para las dos plataformas. En el repositorio, entra en **Actions**:
+
+- **Windows:** abre la ejecución más reciente de "Compilar Windows" y descarga **Artifacts → Rotato-windows**. Descomprime el zip y abre `Rotato.exe`.
+- **macOS:** abre la más reciente de "Compilar macOS" y descarga **Artifacts → Rotato-macos**. Dentro está `Rotato-macos.zip`; descomprímelo y arrastra `Rotato.app` a Aplicaciones. Es una sola app para Mac con Apple Silicon e Intel (macOS 11 o posterior). Como no está firmada por un desarrollador de Apple, la primera vez macOS no la deja abrir: ve a **Ajustes del Sistema → Privacidad y seguridad**, baja hasta el aviso de Rotato y pulsa **Abrir igualmente**.
 
 Solo necesitas los drivers de tu tarjeta:
 
 - **Blackmagic** (DeckLink, UltraStudio): **Desktop Video** 14.3 o posterior. No hace falta configurar la tarjeta: Rotato lee el perfil que tenga activo.
 - **AJA** (Kona, Corvid, Io por Thunderbolt...): **AJA Desktop Software** (el driver NTV2). Rotato usa el SDK 18.0, así que lo ideal es la versión 18.x del driver; con versiones anteriores suele funcionar, pero AJA no lo garantiza. Las tomas SDI bidireccionales (Kona 4, Kona 5, Corvid 44, Io 4K Plus...) aparecen una vez, como entrada o salida según las uses; las que son solo de entrada o solo de salida aparecen como "SDI In" y "SDI Out". Las entradas HDMI de los equipos que las tienen también se pueden usar.
 
+En Mac, las tarjetas PCIe dentro de una caja Thunderbolt (Sonnet Echo y similares) funcionan igual que en un PC; los drivers de macOS de Blackmagic y AJA pueden pedir permiso la primera vez en Privacidad y seguridad.
+
 Puedes tener tarjetas de las dos marcas a la vez. Cada entrada recuerda su conector aunque cambie el orden de las tarjetas o desconectes un equipo Thunderbolt.
 
 ## Probar sin tarjeta
 
-Ejecuta `Rotato.exe --demo` (desde una ventana de comandos, o creando un acceso directo con ese argumento). Aparecen tres entradas de prueba generadas, así que puedes usar el editor, los layouts y los recortes sin hardware.
+Ejecuta `Rotato.exe --demo` (desde una ventana de comandos, o creando un acceso directo con ese argumento). En Mac, desde Terminal: `/Applications/Rotato.app/Contents/MacOS/Rotato --demo`. Aparecen tres entradas de prueba generadas, así que puedes usar el editor, los layouts y los recortes sin hardware.
 
 ## Uso
 
 - **Barra superior:** los layouts son pestañas (teclas 1-9). Doble clic para renombrar; clic derecho para renombrar, duplicar, guardar como plantilla o borrar; arrastra una pestaña para moverla de sitio (la tecla sigue la posición). Con **+** creas uno nuevo desde una plantilla, desde una rejilla de columnas × filas (horizontal, o vertical para un monitor girado) o vacío. Los botones **Entradas** y **Capas** muestran u ocultan los paneles laterales.
 - **Panel izquierdo, Entradas:** con "+ Añadir entrada" creas una por cámara o señal y eliges su conector. Mientras eliges, ves un preview de la señal; al pulsar **Listo** queda en una línea con el conector y el formato. Las entradas son globales: la Entrada 1 es la misma en todos los layouts.
 - **Panel izquierdo, Salida:** conector de salida (solo los libres) y formato.
-- **Centro:** la salida en directo y el editor. Haz clic en una capa para seleccionarla, arrástrala o tira de sus bordes. **Supr** o **Retroceso** la borra. La imagen de cada capa siempre entra entera en su recuadro, sin deformarse; para llenarlo, recórtala.
+- **Centro:** la salida en directo y el editor. Haz clic en una capa para seleccionarla, arrástrala o tira de sus bordes. **Supr** o **Retroceso** la borra (en Mac, la tecla **Borrar**). La imagen de cada capa siempre entra entera en su recuadro, sin deformarse; para llenarlo, recórtala.
 - **Panel derecho, Layout:** nombre y, en la misma línea, guardar, restablecer y borrar. Cuando modificas un layout, la pestaña muestra un punto (•). **Guardar** fija esa versión como su punto de **Restablecer**, también en los layouts creados desde cero. Duplicar y Guardar como plantilla (aparece en **+ → Mis plantillas**) están en el clic derecho de la pestaña.
 - **Panel derecho, Capas:** cada capa tiene número y color propios ("Capa 2 · Cam B"). La primera de la lista es la que queda delante; arrastra una capa arriba o abajo para cambiar el orden. Debajo, añadir, duplicar y borrar. La lista indica qué capas llevan LUT o escalado propio.
 - **Panel derecho, Capa seleccionada:**
@@ -34,7 +39,7 @@ Ejecuta `Rotato.exe --demo` (desde una ventana de comandos, o creando un acceso 
 - **Copiar y pegar capas:** Ctrl+C / Ctrl+V (Cmd en Mac) copian una capa con todo (entrada, posición, recorte, escalado, LUT). Pegada en el mismo layout aparece un poco desplazada; en otro layout, en la misma posición. Ctrl+D o el botón **Duplicar** la duplican.
 - **Ajustes de la tarjeta** (panel izquierdo, bajo Salida): profundidad (10 bits por defecto, en entrada y salida) y preroll. La vista previa muestra la salida tal como sale, reducida. Si el ordenador no llega a componer a tiempo, la barra de abajo se pone en ámbar.
 
-Todo se guarda solo en `%APPDATA%\Rotato\rotato.ini` (la carpeta de ajustes de tu usuario; para abrirla, escribe `%APPDATA%\Rotato` en la barra del Explorador). Si tenías un `rotato.ini` junto al programa de una versión anterior, se traslada allí automáticamente.
+Todo se guarda solo. En Windows, en `%APPDATA%\Rotato\rotato.ini` (para abrir la carpeta, escribe `%APPDATA%\Rotato` en la barra del Explorador); si tenías un `rotato.ini` junto al programa de una versión anterior, se traslada allí automáticamente. En Mac, en `~/Library/Application Support/Rotato/rotato.ini` (en el Finder: Ir → Ir a la carpeta…).
 
 ## Notas
 
@@ -44,11 +49,15 @@ Todo se guarda solo en `%APPDATA%\Rotato\rotato.ini` (la carpeta de ajustes de t
 - **Latencia:** son unos 2 fotogramas con preroll 2. Si la barra inferior muestra fotogramas tardíos, sube a 3.
 - **Sin IA en el escalado:** a propósito. Inventaría detalle y podría hacer que un plano desenfocado pareciera enfocado.
 - **AJA:** Rotato comparte la tarjeta con otros programas, como en DeckLink: solo usa las tomas y los canales que nadie más está usando, y las tomas ocupadas aparecen "en uso por otro programa". Si otro programa reserva la tarjeta entera (algunos lo hacen), Rotato no la toca. Las salidas AJA se enganchan a la entrada de referencia si le llega señal (genlock).
-- **4K en AJA:** por una sola toma 12G-SDI, en las tarjetas que lo permiten (Kona 5, Corvid 44 12G, Kona X...), tanto en entrada como en salida. En las tarjetas sin 12G (Kona 4, Corvid 88, Io 4K Plus...) el 4K necesita cuatro cables (quad link) y Rotato aún no lo hace: la salida 4K pasa a su 1080 equivalente. AJA tampoco tiene todavía salida HDMI en Rotato.
+- **Si Rotato se cierra a la fuerza** (Administrador de tareas, Forzar salida, un fallo): una segunda copia invisible, el vigilante, pone la salida en negro en vez de dejar el último fotograma congelado. Al volver a abrir Rotato, los canales de AJA que quedaron en marcha sin nadie que los use se liberan solos.
+- **4K en AJA:** por una sola toma 12G-SDI, en las tarjetas que lo permiten (Kona 5, Corvid 44 12G, Kona X...), tanto en entrada como en salida. **Kona 5:** con su firmware "4K" no hay 4K por un cable en cualquier toma; carga el firmware **"KONA 5 (8K)"** en AJA Control Panel → Firmware (el cambio es rápido) y el 4K sale por cualquier SDI, manteniendo las entradas HD. Rotato avisa del motivo si no puede sacar 4K. En las tarjetas sin 12G (Kona 4, Corvid 88, Io 4K Plus...) el 4K necesita cuatro cables (quad link) y Rotato aún no lo hace: la salida 4K pasa a su 1080 equivalente. AJA tampoco tiene todavía salida HDMI en Rotato.
 
 ## Compilar tú mismo (opcional)
 
-Necesitas Visual Studio Community (2022 o posterior) con "Desarrollo para el escritorio con C++". Abre "Developer Command Prompt for VS" en esta carpeta y ejecuta `compilar.bat`. Las cabeceras del Desktop Video SDK 16.6 están incluidas en `third_party/decklink-sdk`, con la licencia de Blackmagic que permite redistribuirlas. La interfaz (Dear ImGui) y el SDK de AJA (libajantv2, licencia MIT) se descargan solos al compilar.
+- **Windows:** necesitas Visual Studio Community (2022 o posterior) con "Desarrollo para el escritorio con C++". Abre "Developer Command Prompt for VS" en esta carpeta y ejecuta `compilar.bat`.
+- **macOS:** con Xcode (o sus herramientas de línea de comandos) y CMake: `cmake -B build -DCMAKE_BUILD_TYPE=Release` y `cmake --build build`. Sale `build/Rotato.app`.
+
+ Las cabeceras del Desktop Video SDK 16.6 (Windows y Mac) están incluidas en `third_party/decklink-sdk`, con la licencia de Blackmagic que permite redistribuirlas. La interfaz (Dear ImGui), la ventana en Mac (GLFW) y el SDK de AJA (libajantv2, licencia MIT) se descargan solos al compilar. En Mac la interfaz usa la fuente Inter (licencia OFL) e iconos de Lucide (licencia ISC), incluidos en `resources`.
 
 ## Siguientes pasos
 
@@ -56,14 +65,14 @@ Necesitas Visual Studio Community (2022 o posterior) con "Desarrollo para el esc
 2. Etiquetas y timecode sobre la imagen; marcos de tally.
 3. Modo "alineado por timecode".
 4. AJA: 4K por cuatro cables (quad link) y salida HDMI.
-5. Versión nativa macOS (Metal + SwiftUI).
 
 ## Código
 
-- `src/main.cpp`: la interfaz y la gestión de dispositivos.
-- `src/Config.*`: configuración y geometría de las capas. Es portable a macOS.
+- `src/App.cpp`: la interfaz y la gestión de dispositivos, igual en las dos plataformas.
+- `src/Platform.h`: lo que depende del sistema (ventana, diálogos, rutas, vigilante): `PlatformWin.cpp` (Win32 + Direct3D 11) y `PlatformMac.mm` (GLFW + Metal).
+- `src/Config.*`: configuración y geometría de las capas.
 - `src/VideoIO.h`: conectores, captura y salida independientes del fabricante. El resto del programa solo usa esto.
-- `src/DeckLinkIO.*`: Blackmagic DeckLink. La API es casi idéntica en macOS.
-- `src/AjaIO.cpp`: AJA (Kona, Corvid, Io) con libajantv2, que también funciona en macOS.
-- `src/Compositor.*` y `src/Shaders.h`: composición en GPU (Direct3D 11 y HLSL): escalado con nitidez integrada, LUTs. Es la parte que se reescribe en Metal.
+- `src/DeckLinkIO.*`: Blackmagic DeckLink, el mismo código en las dos plataformas; lo poco que cambia está en `DeckLinkCompat.h`.
+- `src/AjaIO.cpp`: AJA (Kona, Corvid, Io) con libajantv2, en las dos plataformas.
+- `src/Compositor.h`: composición en GPU (escalado con nitidez integrada, LUTs, codificación para la tarjeta). Dos implementaciones con los mismos algoritmos: `CompositorD3D11.cpp` + `Shaders.h` (HLSL) en Windows y `CompositorMetal.mm` + `ShadersMetal.h` (Metal) en Mac. Las autopruebas comprueban en las dos que dan los mismos resultados.
 - `src/Lut.*`: lector de .cube e interpolación tetraédrica (portable).

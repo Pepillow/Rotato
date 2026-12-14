@@ -127,7 +127,12 @@ std::string RegPath() {
     return d + "\\aja_canales.txt";
 #else
     const char* h = getenv("HOME");
+#ifdef __APPLE__
+    // Junto a la configuración: ~/Library/Application Support/Rotato
+    std::string d = h ? std::string(h) + "/Library/Application Support/Rotato" : std::string(".");
+#else
     std::string d = h ? std::string(h) + "/.rotato" : std::string(".");
+#endif
     mkdir(d.c_str(), 0755);
     return d + "/aja_canales.txt";
 #endif

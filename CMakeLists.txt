@@ -125,7 +125,8 @@ elseif(APPLE)
         resources/Inter-SemiBold.ttf
         resources/RotatoIcons.ttf
         resources/Inter-LICENSE.txt
-        resources/Lucide-LICENSE.txt)
+        resources/Lucide-LICENSE.txt
+        resources/rotato.icns)
     set_source_files_properties(${MAC_RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 
     # DeckLink: las cabeceras de macOS del Desktop Video SDK 16.6 (incluidas en el repositorio). La
