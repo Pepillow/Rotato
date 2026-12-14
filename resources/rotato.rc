@@ -18,7 +18,7 @@ BEGIN
             VALUE "CompanyName", "Edu Pepillow"
             VALUE "FileDescription", "Rotato"
             VALUE "FileVersion", ROTATO_VERSION
-            VALUE "LegalCopyright", "© 2026 Edu Pepillow"
+            VALUE "LegalCopyright", ROTATO_COPYRIGHT
             VALUE "ProductName", "Rotato"
             VALUE "ProductVersion", ROTATO_VERSION
         END

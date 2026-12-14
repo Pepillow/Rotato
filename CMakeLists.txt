@@ -149,7 +149,7 @@ elseif(APPLE)
         MACOSX_BUNDLE_BUNDLE_NAME "Rotato"
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
         MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
-        MACOSX_BUNDLE_COPYRIGHT "© 2026 Edu Pepillow"
+        MACOSX_BUNDLE_COPYRIGHT "@ Edu Pepillow 2027"
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.pepillow.rotato")
     set_source_files_properties(src/PlatformMac.mm src/CompositorMetal.mm
         ${imgui_SOURCE_DIR}/backends/imgui_impl_metal.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
