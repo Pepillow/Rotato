@@ -615,10 +615,12 @@ std::vector<int> DrawOrder(const std::vector<LayerConfig>& layers) {
     return o;
 }
 
-int NextLayerId(const LayoutConfig& L) {
-    int m = 0;
-    for (auto& l : L.layers) m = std::max(m, l.id);
-    return m + 1;
+int NextLayerId(const LayoutConfig& L) {  // el número libre más bajo (al borrar la Capa 1, la siguiente vuelve a ser la 1)
+    for (int id = 1;; ++id) {
+        bool used = false;
+        for (auto& l : L.layers) used = used || l.id == id;
+        if (!used) return id;
+    }
 }
 
 LayoutConfig GridLayout(int cols, int rows, bool vertical, const std::vector<int>& inputs) {

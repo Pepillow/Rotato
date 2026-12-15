@@ -1668,6 +1668,7 @@ static void DetachSubLayer(LayoutConfig& L, int idx);
 static void DeleteConfirmPopup(LayoutConfig& L);
 static void AddScopeMenuItems(LayoutConfig& L, int idx);
 static void AddScopeLayer(LayoutConfig& L, int input, int type, float cx, float cy);
+static void ConvertToScope(LayoutConfig& L, int idx, int input, int type);
 static void PasteClip(LayoutConfig& L);
 static void DuplicateLayer(LayoutConfig& L, int idx);
 
@@ -1873,14 +1874,23 @@ static void EditorPanel(std::vector<void*>& refs) {
                 AddScopeMenuItems(*L, g.selLayer);
                 ImGui::EndMenu();
             }
-            if (!g.ui.inputs.empty() && ImGui::BeginMenu("Nuevo scope de")) {  // capa de scope sin imagen
+            // Sobre una capa: la convierte en un scope de una entrada (sin imagen). Fuera de las capas: una capa de scope nueva.
+            const bool convert = has && !L->layers[g.selLayer].parent;
+            if (!g.ui.inputs.empty() && ImGui::BeginMenu(convert ? "Cambiar a scope de" : "Nuevo scope de")) {
                 for (auto& [sIn, ic] : g.ui.inputs)
                     if (ImGui::BeginMenu(SlotName(sIn).c_str())) {
                         for (int t = 0; t < kScopeTypes; ++t)
-                            if (ImGui::MenuItem(ScopeTypeName(t))) AddScopeLayer(*L, sIn, t, g.ctxPos[0], g.ctxPos[1]);
+                            if (ImGui::MenuItem(ScopeTypeName(t))) {
+                                if (convert) ConvertToScope(*L, g.selLayer, sIn, t);
+                                else AddScopeLayer(*L, sIn, t, g.ctxPos[0], g.ctxPos[1]);
+                            }
                         ImGui::EndMenu();
                     }
                 ImGui::EndMenu();
+            }
+            if (has && L->layers[g.selLayer].kind == 2 && !L->layers[g.selLayer].parent && ImGui::MenuItem("Cambiar a imagen")) {
+                L->layers[g.selLayer].kind = 0;
+                MarkDirty();
             }
             if (has && L->layers[g.selLayer].parent && ImGui::MenuItem("Separar de la capa")) DetachSubLayer(*L, g.selLayer);
             if (has && ImGui::MenuItem(L->layers[g.selLayer].hidden ? "Mostrar" : "Ocultar")) {
@@ -2820,6 +2830,22 @@ static void FcScaleCombo(const char* id, LayerConfig& l, const InputConfig& in, 
 
 // Subcapas al día (las que se quedan sin su capa se van; las ancladas siguen a su capa). La selección se
 // conserva por id.
+// Las filas de la lista de capas, de arriba abajo: cada capa (y cada subcapa suelta) desde la de delante, con sus
+// subcapas ancladas debajo.
+static std::vector<int> ListOrder(const LayoutConfig& L) {
+    std::vector<int> rows;
+    const int n = (int)L.layers.size();
+    for (int i = n - 1; i >= 0; --i) {
+        const LayerConfig& l = L.layers[i];
+        if (l.parent && l.anchored) continue;
+        rows.push_back(i);
+        if (!l.parent)
+            for (int k = n - 1; k >= 0; --k)
+                if (L.layers[k].parent == l.id && L.layers[k].anchored) rows.push_back(k);
+    }
+    return rows;
+}
+
 static void SetAnchored(LayoutConfig& L, int idx, bool on);
 static void SyncLayout(LayoutConfig& L) {
     if (g.anchorId >= 0) {
@@ -3707,6 +3733,27 @@ static void AddScopeMenuItems(LayoutConfig& L, int idx) {
         if (ImGui::MenuItem(ScopeTypeName(t))) AddScope(L, idx, t);
 }
 
+// Convierte una capa en un scope de 'input' (sin imagen), en el mismo sitio. Sus subcapas se separan antes (siguen
+// midiendo lo que medían).
+static void ConvertToScope(LayoutConfig& L, int idx, int input, int type) {
+    if (idx < 0 || idx >= (int)L.layers.size() || L.layers[idx].parent) return;
+    const int id = L.layers[idx].id;
+    std::vector<int> kids;
+    for (const LayerConfig& x : L.layers)
+        if (x.parent == id) kids.push_back(x.id);
+    for (int k : kids) DetachSubLayer(L, LayerIndexById(L.layers, k));
+    idx = LayerIndexById(L.layers, id);
+    LayerConfig& l = L.layers[idx];
+    l.kind = 2;
+    l.input = input;
+    l.fc.clear();
+    auto d = g.ui.scopeDefaults.find(type);
+    l.scope = d != g.ui.scopeDefaults.end() ? d->second : ScopeConfig();
+    l.scope.type = type;
+    g.selLayer = idx;
+    MarkDirty();
+}
+
 // Capa de scope suelta (sin imagen) que mide una entrada, centrada en cx, cy (0..1 de la salida).
 static void AddScopeLayer(LayoutConfig& L, int input, int type, float cx, float cy) {
     LayerConfig sc;
@@ -3785,8 +3832,7 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
         ImGui::SliderFloat("##opacidadReticula", &sc.gridAlpha, 0.05f, 1, "Opacidad %.2f");
         Tip("Opacidad de las líneas y los números de la retícula.");
     }
-    if (sc.type != kScopeCie) {
-        ImGui::SameLine();
+    if (sc.type != kScopeCie) {  // en su propia línea, con Girar con la capa
         ImGui::BeginDisabled(!hasLut);
         bool after = sc.afterLut && hasLut;
         if (ImGui::Checkbox("Medir después del LUT", &after)) sc.afterLut = after;
@@ -3796,6 +3842,7 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
     } else if (!hasLut && FcCurveIsLog(in.curve)) {
         Hint("El CIE mide la imagen de salida: con una entrada log, pon un LUT en la capa.");
     }
+    if (sc.type != kScopeCie) ImGui::SameLine();
     ImGui::Checkbox("Girar con la capa", &sc.rotate);
     Tip("Con la capa girada (monitor vertical), el scope gira con ella y se lee derecho en el monitor girado. "
         "Desmarcado: el scope queda horizontal y mide la imagen tal como se ve girada.");
@@ -3829,7 +3876,13 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
 }
 
 // Lista de scopes de una capa con "+" para añadir; cada uno se despliega para ver sus opciones.
+static void ScopesSectionBody(LayoutConfig& L, int idx);
 static void ScopesSection(LayoutConfig& L, int idx) {
+    ImGui::PushID("seccionScopes");  // las filas comparten nombre con las de la lista de capas
+    ScopesSectionBody(L, idx);
+    ImGui::PopID();
+}
+static void ScopesSectionBody(LayoutConfig& L, int idx) {
     const int ownerId = L.layers[idx].id;
     const float full = ImGui::GetContentRegionAvail().x;
     ImGui::AlignTextToFramePadding();
@@ -6316,6 +6369,24 @@ int RotatoMain(int argc, char** argv) {
             if (L && g.selLayer >= 0 && g.selLayer < (int)L->layers.size() &&
                 (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false)))
                 DeleteLayer(*L, g.selLayer);
+            // Espacio: reproducir o pausar el archivo de la capa seleccionada (o de la capa de su subcapa)
+            if (L && g.selLayer >= 0 && g.selLayer < (int)L->layers.size() && ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
+                const LayerConfig& sl = L->layers[g.selLayer];
+                const int oi = sl.parent ? LayerIndexById(L->layers, sl.parent) : g.selLayer;
+                auto it = oi >= 0 ? g.ui.inputs.find(L->layers[oi].input) : g.ui.inputs.end();
+                if (it != g.ui.inputs.end() && IsFileConnectorId(it->second.conn) && it->second.device >= 0 &&
+                    it->second.device < (int)g.conns.size() && g.conns[it->second.device].cap)
+                    if (IFilePlayer* pl = dynamic_cast<IFilePlayer*>(g.conns[it->second.device].cap)) pl->SetPlaying(!pl->Playing());
+            }
+            // Flechas arriba y abajo: la capa anterior o siguiente de la lista
+            if (L && !L->layers.empty() && (ImGui::IsKeyPressed(ImGuiKey_UpArrow) || ImGui::IsKeyPressed(ImGuiKey_DownArrow))) {
+                const std::vector<int> rows = ListOrder(*L);
+                int at = -1;
+                for (int k = 0; k < (int)rows.size(); ++k)
+                    if (rows[k] == g.selLayer) at = k;
+                const int nx = at < 0 ? 0 : std::clamp(at + (ImGui::IsKeyPressed(ImGuiKey_UpArrow) ? -1 : 1), 0, (int)rows.size() - 1);
+                g.selLayer = rows[nx];
+            }
             // Copiar, pegar y duplicar capas (Ctrl en Windows, Cmd en Mac)
             if (L && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_C)) CopyLayer(*L, g.selLayer);
             if (L && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_V)) PasteClip(*L);
