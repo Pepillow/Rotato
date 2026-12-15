@@ -498,6 +498,13 @@ static int SyncBundledLuts(const std::string& srcRoot, const std::string& dstRoo
         if (!fe) ++copied;
         else seen.erase(key);
     }
+    // Las que una versión anterior de Rotato copió y la actual ya no trae se quitan, si nadie las ha cambiado.
+    for (auto& [k, v] : index) {
+        if (seen.count(k)) continue;
+        std::error_code fe;
+        const fsys::path old = dst / U8Path(k);
+        if (fsys::exists(old, fe) && std::to_string(fsys::file_size(old, fe)) == v.substr(0, v.find(' '))) fsys::remove(old, fe);
+    }
     if (FILE* f = plat::OpenFile(PathU8(indexFile), "wb")) {
         for (auto& [k, v] : seen) fprintf(f, "%s\t%s\n", k.c_str(), v.c_str());
         fclose(f);
@@ -2189,10 +2196,11 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
                 "se mueve. Rotato guarda una medida para cada EI con y sin el modo, y usa la que corresponde.");
         if (ic.mode && !FcModeActive(ic)) Wrapped(kAmber, "Este modo solo existe en EI %d a %d: con este EI no se aplica.", camera.modeMinEi, camera.modeMaxEi);
     }
-    Field("EI de la cámara");
-    ImGui::SetNextItemWidth(-1);
+    const bool pickEi = !camera.eis.empty();  // GoPro: la ISO es solo ganancia, no se elige
+    if (pickEi) Field("EI de la cámara");
+    if (pickEi) ImGui::SetNextItemWidth(-1);
     auto eiLabel = [&](int e) { return std::to_string(e) + (FcIsNativeEI(ic, e) ? "  (nativa)" : ""); };
-    if (ImGui::BeginCombo("##ei", eiLabel(ic.ei).c_str())) {
+    if (pickEi && ImGui::BeginCombo("##ei", eiLabel(ic.ei).c_str())) {
         for (int e : camera.eis)
             if (ImGui::Selectable(eiLabel(e).c_str(), e == ic.ei) && e != ic.ei) {
                 ic.ei = e;
@@ -2201,13 +2209,15 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
             }
         ImGui::EndCombo();
     }
-    Tip("Pon el mismo EI que tiene la cámara. El quemado depende del EI y Rotato guarda cada medida con el EI (y el modo) "
+    if (pickEi)
+        Tip("Pon el mismo EI que tiene la cámara. El quemado depende del EI y Rotato guarda cada medida con el EI (y el modo) "
         "que había al medir: al cambiar de EI usa la medida de ese EI, o el valor publicado, o nada si no hay.");
     const FcLimits L = FcInputLimits(ic);
     auto where = [&](double v) {
         return StopText(std::round(FcStopsAt(ic.curve, ic.ei, ic.fullLevels, v) * 10) / 10.0) + " Stops · señal " + Num(v * 100, 1) + " %";
     };
-    const std::string at = " a EI " + std::to_string(ic.ei) + (L.modeOn ? std::string(" con ") + camera.mode : std::string());
+    const std::string at = pickEi ? " a EI " + std::to_string(ic.ei) + (L.modeOn ? std::string(" con ") + camera.mode : std::string())
+                                  : std::string();
     const char* from[] = {"teórico", "publicado por el fabricante", "medido"};
     if (L.clipFrom == 0)
         Wrapped(kAmber, "Quemado%s: sin medir. El aviso de quemado no saltará hasta que lo midas.", at.c_str());
@@ -2233,7 +2243,7 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
         if (r >= 0) LogMeasure(ic, s, floor ? "ruido" : "quemado", r, floor ? nullptr : ch, fw, fh, g.conns[c].cap->GetStatus());
         return r;
     };
-    {
+    if (pickEi) {
         const std::string w = "Antes de medir, pon aquí el EI" + std::string(camera.mode ? " y el modo" : "") +
                               " que tiene la cámara: la medida se guarda para EI " + std::to_string(ic.ei) +
                               (camera.mode ? (L.modeOn ? std::string(" con ") : std::string(" sin ")) + camera.mode : std::string()) + ".";
@@ -3913,12 +3923,12 @@ static void RunRenderChecks(SelfTest& st) {
                      gp * 1023, top);
             st.Check(std::fabs(gp * 1023 - 554) < 1.0 && std::fabs(top - std::log2(1 / 0.0517)) < 0.01, what);
             // GP-Log y Protune Flat (HERO): bases 400 y 113, gris en L = 0,18 como en las LUTs de ese repositorio
-            const double gq = FcEncode(kCurveGPLog, 800, 0.18), gt = FcEncode(kCurveProtune, 800, 0.18);
+            const double gq0 = FcEncode(kCurveGPLog, 800, 0.18), gt = FcEncode(kCurveProtune, 800, 0.18);
             const double topq = FcStopsAt(kCurveGPLog, 800, true, 1.0), topt = FcStopsAt(kCurveProtune, 800, true, 1.0);
-            snprintf(what, sizeof(what), "False Color: GoPro GP-Log gris en %.1f %% y Protune Flat en %.1f %%; señal 100 %% a %+.2f y %+.2f Stops",
-                     gq * 100, gt * 100, topq, topt);
-            st.Check(std::fabs(gq - std::log(0.18 * 399 + 1) / std::log(400.0)) < 1e-4 &&
-                         std::fabs(gt - std::log(0.18 * 112 + 1) / std::log(113.0)) < 1e-4 && std::fabs(topq - std::log2(1 / 0.18)) < 0.01 &&
+            snprintf(what, sizeof(what), "False Color: GoPro GP-Log gris en %.2f %% (LUT de GoPro: 49,04) y Protune Flat en %.1f %%; señal 100 %% a %+.2f y %+.2f Stops",
+                     gq0 * 100, gt * 100, topq, topt);
+            st.Check(std::fabs(gq0 - 0.49043) < 1e-4 &&
+                         std::fabs(gt - std::log(0.18 * 112 + 1) / std::log(113.0)) < 1e-4 && std::fabs(topq - std::log2(399.0 / (std::pow(400.0, 0.49043) - 1.0))) < 0.01 &&
                          std::fabs(topt - std::log2(1 / 0.18)) < 0.01,
                      what);
         }
@@ -4177,13 +4187,17 @@ static void RunRenderChecks(SelfTest& st) {
             if (FILE* f = plat::OpenFile(PathU8(one), "wb")) { fputs("# cambiado por el usuario\n", f); fclose(f); }
             fsys::remove(U8Path(dst) / fsys::relative(U8Path(luts.back().path), U8Path(plat::BundledPath("LUTs")), ec), ec);
             if (FILE* f = plat::OpenFile(dst + "/mia.cube", "wb")) { fputs("LUT_3D_SIZE 2\n", f); fclose(f); }
+            // una que copió una versión anterior y esta ya no trae (sin cambiar): se quita
+            if (FILE* f = plat::OpenFile(dst + "/vieja.cube", "wb")) { fputs("LUT_3D_SIZE 2\n", f); fclose(f); }
+            if (FILE* f = plat::OpenFile(dst + "/.rotato-incluidas", "ab")) { fputs("vieja.cube\t14 0\n", f); fclose(f); }
             second = SyncBundledLuts(plat::BundledPath("LUTs"), dst) == 1;  // solo vuelve la que faltaba
+            second = second && !fsys::exists(U8Path(dst + "/vieja.cube"), ec);
             userKept = fsys::file_size(one, ec) < 100;
             restored = (int)ScanLuts(dst).size() == copiedN + 1;
         }
         fsys::remove_all(tmp, ec);
         snprintf(what, sizeof(what), "LUTs de fabricante copiadas a la carpeta de LUTs: %d de %d; luego solo la que faltaba, sin pisar "
-                                     "la cambiada ni las propias", copiedN, (int)luts.size());
+                                     "la cambiada ni las propias, y fuera la que ya no viene", copiedN, (int)luts.size());
         st.Check(first >= (int)luts.size() && copiedN == (int)luts.size() && second && userKept && restored, what);
     }
 
