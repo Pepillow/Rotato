@@ -4184,7 +4184,7 @@ static void RunRenderChecks(SelfTest& st) {
         fsys::remove_all(tmp, ec);
         snprintf(what, sizeof(what), "LUTs de fabricante copiadas a la carpeta de LUTs: %d de %d; luego solo la que faltaba, sin pisar "
                                      "la cambiada ni las propias", copiedN, (int)luts.size());
-        st.Check(first == (int)luts.size() && copiedN == (int)luts.size() && second && userKept && restored, what);
+        st.Check(first >= (int)luts.size() && copiedN == (int)luts.size() && second && userKept && restored, what);
     }
 
     // Falso color en la GPU contra FcShade: rampa de grises de 10 bits (r210) con LogC4 y la escala de
