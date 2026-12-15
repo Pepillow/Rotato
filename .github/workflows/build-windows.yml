@@ -46,9 +46,9 @@ jobs:
           from PIL import Image
           for f in sorted(glob.glob('selftest/*.ppm')):
               im = Image.open(f); im.save(f[:-4] + '.png')
-              if True:
-                  b = io.BytesIO(); im.save(b, 'PNG', optimize=True)
-                  print('BEGIN_PNG ' + f[9:-4]); print(base64.b64encode(b.getvalue()).decode()); print('END_PNG')
+              if 'l_scopes' in f:  # copia pequeña en el registro, en líneas cortas (las largas se pierden)
+                  b = io.BytesIO(); im.convert('RGB').save(b, 'JPEG', quality=80)
+                  print('BEGIN_IMG ' + f[9:-4]); print(base64.encodebytes(b.getvalue()).decode()); print('END_IMG')
           "
           if ($p.ExitCode -ne 0) { Write-Host "La autoprueba ha fallado (código $($p.ExitCode))"; exit 1 }
 
