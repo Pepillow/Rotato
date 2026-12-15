@@ -19,6 +19,33 @@ static std::string Lower(std::string s) {
     return s;
 }
 
+bool SameScope(const ScopeConfig& a, const ScopeConfig& b) {
+    return a.type == b.type && a.mode == b.mode && a.scale == b.scale && a.grid == b.grid && a.afterLut == b.afterLut &&
+           std::fabs(a.intensity - b.intensity) < 1e-3f && std::fabs(a.bg - b.bg) < 1e-3f && a.zoom == b.zoom &&
+           a.skin == b.skin && a.boxes75 == b.boxes75;
+}
+
+// scope=tipo,modo,escala,opciones,intensidad,fondo,zoom  (opciones: 1 retícula, 2 después del LUT, 4 piel, 8 cajas 75 %)
+static std::string ScopeText(const ScopeConfig& s) {
+    char b[96];
+    snprintf(b, sizeof(b), "%d,%d,%d,%d,%.3f,%.3f,%d", s.type, s.mode, s.scale,
+             (s.grid ? 1 : 0) | (s.afterLut ? 2 : 0) | (s.skin ? 4 : 0) | (s.boxes75 ? 8 : 0), s.intensity, s.bg, s.zoom);
+    return b;
+}
+
+static bool ParseScope(std::string v, ScopeConfig& s) {
+    for (auto& ch : v) if (ch == ',') ch = ' ';
+    std::istringstream cs(v);
+    int fl = 0;
+    if (!(cs >> s.type >> s.mode >> s.scale >> fl >> s.intensity >> s.bg >> s.zoom)) return false;
+    if (s.type < 0 || s.type >= kScopeTypes) return false;
+    s.grid = fl & 1; s.afterLut = fl & 2; s.skin = fl & 4; s.boxes75 = fl & 8;
+    s.intensity = std::clamp(s.intensity, 0.0f, 1.0f);
+    s.bg = std::clamp(s.bg, 0.0f, 1.0f);
+    s.zoom = s.zoom == 2 ? 2 : 1;
+    return true;
+}
+
 static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
     std::istringstream ss(v);
     if (!(ss >> l.input >> l.cell[0] >> l.cell[1] >> l.cell[2] >> l.cell[3])) {
@@ -57,6 +84,9 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
             l.kind = 1;
         } else if (tok == "scope") {
             l.kind = 2;
+        } else if (tok.rfind("scope=", 0) == 0) {
+            l.kind = 2;
+            if (!ParseScope(tok.substr(6), l.scope)) { err = "scope mal formado: " + tok; return false; }
         } else if (tok.rfind("legendof=", 0) == 0) {  // versiones anteriores
             l.parent = atoi(tok.c_str() + 9);
         } else if (tok.rfind("parent=", 0) == 0) {
@@ -245,6 +275,10 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
                 w.layout = sp == std::string::npos ? std::string() : val.substr(sp + 1);
                 c.extWindows.push_back(w);
             }
+            else if (key == "scope_default") {
+                ScopeConfig sc;
+                if (ParseScope(val, sc)) c.scopeDefaults[sc.type] = sc;
+            }
             else if (key == "released") {
                 std::istringstream rs(val);
                 int d;
@@ -373,6 +407,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     fprintf(f, "[general]\nversion = 2\nstart_layout = %d\nautopreview = %d\nfc_default_stops = %s\nfc_default_ire = %s",
             c.startLayout + 1, c.autoPreview ? 1 : 0, c.fcDefaultStops.c_str(), c.fcDefaultIre.c_str());
     for (const ExtWindowConfig& w : c.extWindows) fprintf(f, "\next_window = %d %s", w.open ? 1 : 0, w.layout.c_str());
+    for (const auto& [t, sc] : c.scopeDefaults) fprintf(f, "\nscope_default = %s", ScopeText(sc).c_str());
     fprintf(f, "\nreleased =");
     for (int d : c.released) fprintf(f, " %d", d);
     fprintf(f, "\n\n");
@@ -425,7 +460,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (!l.fc.empty()) fprintf(f, " fc=%s", l.fc.c_str());
         if (l.fcAfterLut) fprintf(f, " fcafterlut");
         if (l.kind == 1) fprintf(f, " legend");
-        if (l.kind == 2) fprintf(f, " scope");
+        if (l.kind == 2) fprintf(f, " scope=%s", ScopeText(l.scope).c_str());
         if (l.parent) {
             fprintf(f, " parent=%d", l.parent);
             if (l.rel[2] > 0) fprintf(f, " rel=%.5f,%.5f,%.5f,%.5f", l.rel[0], l.rel[1], l.rel[2], l.rel[3]);
@@ -496,6 +531,7 @@ bool SameLayers(const std::vector<LayerConfig>& a, const std::vector<LayerConfig
         const LayerConfig &p = a[i], &q = b[i];
         if (p.input != q.input || p.rotation != q.rotation || p.fit != q.fit || p.cropMode != q.cropMode || p.cropOn != q.cropOn) return false;
         if (p.scale != q.scale || p.scaleCustom != q.scaleCustom || p.lut != q.lut || p.fc != q.fc || p.kind != q.kind) return false;
+        if (p.kind == 2 && !SameScope(p.scope, q.scope)) return false;
         if (p.parent != q.parent || p.hidden != q.hidden || p.anchored != q.anchored || p.fcAfterLut != q.fcAfterLut) return false;
         if (p.scaleCustom && (p.custom.scaler != q.custom.scaler || !eq(p.custom.antiRing, q.custom.antiRing, 1e-3f) ||
                               !eq(p.custom.sharpen, q.custom.sharpen, 1e-3f)))

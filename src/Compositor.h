@@ -11,6 +11,21 @@
 struct Lut3D;
 struct FcBuilt;
 
+// Scope: la traza se acumula en la GPU (un punto por píxel muestreado, sumando) y se dibuja con su retícula.
+struct ScopeDraw {
+    int type = -1;          // ScopeType (Config.h); -1 = la capa es una imagen
+    int mode = 0;
+    int chans = 1;          // puntos por píxel (canales)
+    int gridW = 0, gridH = 0;  // píxeles muestreados de la imagen (dentro del recorte de su capa)
+    int accW = 0, accH = 0;    // textura de acumulación
+    float zoom = 1;
+    float gain = 1;         // brillo = 1 - exp(-cuenta * gain)
+    float bg = 0.7f;        // opacidad del fondo
+    float plot[4] = {0, 0, 0, 0};  // rectángulo del gráfico en píxeles de salida
+    int overlay = -1;       // ranura con la retícula (del tamaño de 'dest'), -1 = sin ella
+    float xyz[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};  // CIE: RGB lineal -> XYZ
+};
+
 struct LayerDraw {
     int slot;          // índice de textura de entrada
     float dest[4];
@@ -21,7 +36,10 @@ struct LayerDraw {
     float antiRing = 0.8f; // 0..1
     float sharpen = 0;     // nitidez de la capa (compensación del escalado), 0..1,5
     int lut = -1;          // LUT 3D (de CreateLut), -1 = ninguno
-    int fc = -1;           // falso color (de CreateFalseColor), -1 = ninguno; sustituye al LUT
+    int fc = -1;           // falso color (de CreateFalseColor), -1 = ninguno; con LUT, mide la imagen ya con el LUT
+    // Scope: mide la entrada 'slot' (con el LUT si 'lut' >= 0) en el recorte 'crop' y con el giro 'rotation' de su
+    // capa, y se dibuja en 'dest'.
+    ScopeDraw scope;
 };
 
 struct RenderOptions {

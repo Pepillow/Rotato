@@ -29,6 +29,13 @@ struct ScaleCB {
     int32_t lim0[2]; int32_t lim1[2];
     float destST[2]; int32_t rows; int32_t pad;
 };
+struct ScopeCB {
+    float plot[4]; float crop[4]; float src[4]; float acc[4];
+    int32_t cfg[4];
+    float opt[4];
+    float m0[4], m1[4], m2[4];
+};
+static_assert(sizeof(ScopeCB) == 144, "ScopeCB");
 static_assert(sizeof(FcParams) == 16 * (4 + 2 * kFcMaxBands), "FcCB en Metal");
 static_assert(sizeof(DecodeCB) == 32 && sizeof(LayerCB) == 64 && sizeof(EncodeCB) == 16 && sizeof(LutCB) == 32 &&
               sizeof(ScaleCB) == 96, "mismo tamaño que en Metal");
@@ -86,6 +93,12 @@ private:
     id<MTLTexture> GradedInput(id<MTLCommandBuffer> cb, int slot, int lut, int fc);
     static void Draw(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> p, int vw, int vh);
     void ComposeLayers(id<MTLCommandBuffer> cb, const std::vector<LayerDraw>& layers, id<MTLTexture> target, int W, int H);
+    // Scopes: acumulación (una textura por scope del fotograma) y su dibujo encima de la composición
+    void DrawScope(id<MTLCommandBuffer> cb, const LayerDraw& l, id<MTLTexture> src, int srcW, int srcH, id<MTLTexture> target,
+                   int W, int H, int k, bool& cleared);
+    std::vector<id<MTLTexture>> accums_;
+    id<MTLRenderPipelineState> psScopePts_, psScopeShow_;
+    id<MTLTexture> blank_;  // retícula vacía
     id<MTLTexture> viewComp_, viewOut_;  // vista aparte (ventana externa)
     int viewW_ = 0, viewH_ = 0;
     id<MTLRenderPipelineState> psPreviewBGRA_;
@@ -147,6 +160,37 @@ bool CompositorMetal::Init(std::string& err) {
         !(psPreview_ = Pipeline(@"PSPreview", MTLPixelFormatRGBA8Unorm, err)) ||
         !(psPreviewBGRA_ = Pipeline(@"PSPreview", MTLPixelFormatBGRA8Unorm, err)))
         return false;
+    {   // scopes: puntos sumando (aditivo) y la traza encima de la composición (premultiplicado)
+        MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [lib_ newFunctionWithName:@"VSScopePts"];
+        d.fragmentFunction = [lib_ newFunctionWithName:@"PSScopePts"];
+        d.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
+        d.colorAttachments[0].pixelFormat = F16;
+        d.colorAttachments[0].blendingEnabled = YES;
+        d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+        d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+        d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+        d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        NSError* pe = nil;
+        psScopePts_ = [dev_ newRenderPipelineStateWithDescriptor:d error:&pe];
+        MTLRenderPipelineDescriptor* d2 = [MTLRenderPipelineDescriptor new];
+        d2.vertexFunction = [lib_ newFunctionWithName:@"VSMain"];
+        d2.fragmentFunction = [lib_ newFunctionWithName:@"PSScopeShow"];
+        d2.colorAttachments[0].pixelFormat = F16;
+        d2.colorAttachments[0].blendingEnabled = YES;
+        d2.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+        d2.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        d2.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+        d2.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        NSError* pe2 = nil;
+        psScopeShow_ = [dev_ newRenderPipelineStateWithDescriptor:d2 error:&pe2];
+        if (!psScopePts_ || !psScopeShow_) {
+            NSError* x = pe ? pe : pe2;
+            err = std::string("error creando los scopes: ") + (x ? x.localizedDescription.UTF8String : "?");
+            return false;
+        }
+        blank_ = MakeTex(1, 1, F16, MTLTextureUsageShaderRead);
+    }
     return true;
 }
 
@@ -340,6 +384,56 @@ id<MTLTexture> CompositorMetal::GradedInput(id<MTLCommandBuffer> cb, int slot, i
     return gr.tex;
 }
 
+static MTLScissorRect Clip(const float* dest, int ow, int oh);
+
+// Scope k del fotograma: acumula la traza de 'src' y la dibuja (con su retícula y fondo) en el rectángulo de la capa.
+void CompositorMetal::DrawScope(id<MTLCommandBuffer> cb, const LayerDraw& l, id<MTLTexture> src, int srcW, int srcH,
+                                id<MTLTexture> target, int W, int H, int k, bool& cleared) {
+    const ScopeDraw& sd = l.scope;
+    if (sd.gridW <= 0 || sd.gridH <= 0 || sd.accW <= 0 || sd.accH <= 0) return;
+    if ((int)accums_.size() <= k) accums_.resize(k + 1);
+    id<MTLTexture>& a = accums_[k];
+    if (!a || (int)a.width != sd.accW || (int)a.height != sd.accH) {
+        a = MakeTex(sd.accW, sd.accH, MTLPixelFormatRGBA16Float, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        if (!a) return;
+    }
+    ScopeCB c = {};
+    memcpy(c.plot, sd.plot, sizeof(c.plot));
+    memcpy(c.crop, l.crop, sizeof(c.crop));
+    c.src[0] = (float)srcW; c.src[1] = (float)srcH; c.src[2] = (float)sd.gridW; c.src[3] = (float)sd.gridH;
+    c.acc[0] = (float)sd.accW; c.acc[1] = (float)sd.accH; c.acc[2] = sd.gain; c.acc[3] = sd.bg;
+    c.cfg[0] = sd.type; c.cfg[1] = sd.mode; c.cfg[2] = sd.chans; c.cfg[3] = l.rotation;
+    id<MTLTexture> over = sd.overlay >= 0 && HasInput(sd.overlay) ? inputs_[sd.overlay].rgb : nil;
+    c.opt[0] = sd.zoom; c.opt[1] = l.dest[0]; c.opt[2] = l.dest[1]; c.opt[3] = over ? 1.0f : 0.0f;
+    for (int q = 0; q < 3; ++q) { c.m0[q] = sd.xyz[q]; c.m1[q] = sd.xyz[3 + q]; c.m2[q] = sd.xyz[6 + q]; }
+
+    // 1) acumulación
+    MTLRenderPassDescriptor* p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.colorAttachments[0].texture = a;
+    p.colorAttachments[0].loadAction = MTLLoadActionClear;
+    p.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    p.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
+    [e setRenderPipelineState:psScopePts_];
+    [e setViewport:(MTLViewport){0, 0, (double)sd.accW, (double)sd.accH, 0, 1}];
+    [e setVertexTexture:src atIndex:0];
+    [e setVertexBytes:&c length:sizeof(c) atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:(NSUInteger)sd.gridW * sd.gridH * std::max(1, sd.chans)];
+    [e endEncoding];
+
+    // 2) la traza con su retícula, en el rectángulo de la subcapa
+    const MTLScissorRect r = Clip(l.dest, W, H);
+    if (r.width == 0 || r.height == 0) return;
+    id<MTLRenderCommandEncoder> e2 = [cb renderCommandEncoderWithDescriptor:Pass(target, !cleared)];
+    cleared = true;
+    [e2 setFragmentTexture:a atIndex:0];
+    [e2 setFragmentTexture:over ? over : blank_ atIndex:1];
+    [e2 setFragmentBytes:&c length:sizeof(c) atIndex:0];
+    [e2 setScissorRect:r];
+    Draw(e2, psScopeShow_, W, H);
+    [e2 endEncoding];
+}
+
 static MTLScissorRect Clip(const float* dest, int ow, int oh) {
     int x0 = std::clamp((int)dest[0], 0, ow), y0 = std::clamp((int)dest[1], 0, oh);
     int x1 = std::clamp((int)(dest[0] + dest[2]), 0, ow), y1 = std::clamp((int)(dest[1] + dest[3]), 0, oh);
@@ -361,6 +455,7 @@ void CompositorMetal::ComposeLayers(id<MTLCommandBuffer> cb, const std::vector<L
         cleared = true;
         return e;
     };
+    int scopeK = 0;
     for (const LayerDraw& l : layers) {
         if (!HasInput(l.slot)) continue;
         const InputTex& t = inputs_[l.slot];
@@ -368,6 +463,10 @@ void CompositorMetal::ComposeLayers(id<MTLCommandBuffer> cb, const std::vector<L
         if (isGraded(l)) {
             auto gs = graded.find(keyOf(l));
             if (gs != graded.end() && gs->second) src = gs->second;
+        }
+        if (l.scope.type >= 0) {
+            DrawScope(cb, l, src, t.w, t.h, target, W, H, scopeK++, cleared);
+            continue;
         }
         const MTLScissorRect r = Clip(l.dest, W, H);
         if (r.width == 0 || r.height == 0) continue;

@@ -37,6 +37,7 @@
 #include "LevelTracker.h"
 #include "Lut.h"
 #include "Platform.h"
+#include "Scopes.h"
 
 static double Now() {
     using namespace std::chrono;
@@ -121,6 +122,9 @@ struct App {
         int idle = 0;
     };
     std::map<std::string, LegendRuntime> legendRt;
+    // Retículas de los scopes: imagen subida como una entrada más, por su firma (tipo, modo, escala, tamaño...)
+    std::map<std::string, LegendRuntime> scopeRt;
+    std::set<int> scopeOpen;     // scopes con las opciones desplegadas (por id de capa)
     // Ventana externa
     bool extShown[plat::kExtWindows] = {};
     std::string extTitle[plat::kExtWindows];
@@ -256,6 +260,16 @@ static int FalseColorHandle(const AppConfig& c, int inputId, const InputConfig& 
 static const int kLegendSlot0 = 48;  // ranuras del compositor para las leyendas (las entradas usan 0..)
 static const int kLegendW = 1600, kLegendH = 96;
 
+// Ranura libre para una imagen de la interfaz (leyendas y retículas de scopes)
+static int FreeUiSlot() {
+    std::set<int> used;
+    for (auto& [k, r] : g.legendRt) used.insert(r.slot);
+    for (auto& [k, r] : g.scopeRt) used.insert(r.slot);
+    int s = kLegendSlot0;
+    while (used.count(s)) ++s;
+    return s;
+}
+
 // Leyenda de una escala con una entrada, subida como textura (con 'gpu' tomado). Devuelve la ranura.
 static int LegendSlot(const AppConfig& c, int inputId, const InputConfig& in, const std::string& scaleId, bool afterLut) {
     const FcScale* s = FcFindScale(c, scaleId);
@@ -265,18 +279,63 @@ static int LegendSlot(const AppConfig& c, int inputId, const InputConfig& in, co
     const std::string sig = FcSignature(*shown, in);
     App::LegendRuntime& rt = g.legendRt[FcKey(inputId, scaleId, afterLut)];
     rt.idle = 0;
-    if (rt.slot < 0) {
-        std::set<int> used;
-        for (auto& [k, r] : g.legendRt) used.insert(r.slot);
-        rt.slot = kLegendSlot0;
-        while (used.count(rt.slot)) ++rt.slot;
-    }
+    if (rt.slot < 0) rt.slot = FreeUiSlot();
     if (rt.sig != sig) {
         const std::vector<uint8_t> img = FcLegendImage(*shown, in, kLegendW, kLegendH);
         g.comp->UploadInput(rt.slot, img.data(), kLegendW, kLegendH, ((kLegendW + 63) / 64) * 256, false, 2, true);
         rt.sig = sig;
     }
     return rt.slot;
+}
+
+// Retícula de un scope a W x H, subida como textura (con 'gpu' tomado). Devuelve la ranura (-1 sin retícula).
+static int ScopeOverlaySlot(const ScopeConfig& sc, const InputConfig* curveIn, int W, int H) {
+    if (!sc.grid || W < 8 || H < 8) return -1;
+    char b[160];
+    snprintf(b, sizeof(b), "%d|%d|%d|%d|%d|%d|%dx%d|%d|%d|%d", sc.type, sc.mode, sc.scale, sc.zoom, sc.skin ? 1 : 0, sc.boxes75 ? 1 : 0,
+             W, H, curveIn ? curveIn->curve : -1, curveIn ? curveIn->ei : 0, curveIn && curveIn->fullLevels ? 1 : 0);
+    App::LegendRuntime& rt = g.scopeRt[b];
+    rt.idle = 0;
+    if (rt.slot < 0) {
+        rt.slot = FreeUiSlot();
+        const std::vector<uint8_t> img = ScopeOverlayImage(sc, curveIn, W, H);
+        g.comp->UploadInput(rt.slot, img.data(), W, H, ((W + 63) / 64) * 256, false, 2, true);
+        rt.sig = b;
+    }
+    return rt.slot;
+}
+
+// Scope que mide la entrada 'slot' (srcW x srcH) en el recorte y giro de su capa, dibujado en 'dest' (píxeles de
+// salida). 'curveIn': entrada con curva log para la escala en Stops (nullptr = sin Stops). Con 'gpu' tomado.
+static LayerDraw ScopeLayerDraw(const ScopeConfig& sc, int slot, int srcW, int srcH, const float* crop, int rotation, const float* dest,
+                                const InputConfig* curveIn, int lut) {
+    LayerDraw d;
+    d.slot = slot;
+    memcpy(d.crop, crop, sizeof(d.crop));
+    d.rotation = rotation;
+    memcpy(d.dest, dest, sizeof(d.dest));
+    d.kscale[0] = d.kscale[1] = 1;
+    d.lut = lut;
+    ScopeDraw& s = d.scope;
+    s.type = sc.type;
+    s.mode = sc.mode;
+    s.chans = ScopeChannels(sc);
+    const bool swap = rotation == 90 || rotation == 270;
+    int cw = std::max(1, (int)std::lround(crop[2] * srcW)), ch = std::max(1, (int)std::lround(crop[3] * srcH));
+    if (swap) std::swap(cw, ch);
+    s.gridW = std::min(cw, sc.type == kScopeWaveform ? 1024 : 960);
+    s.gridH = std::min(ch, 540);
+    ScopeAccumSize(sc.type, s.gridW, s.accW, s.accH);
+    s.zoom = (float)sc.zoom;
+    s.gain = ScopeGain(sc, s.accW, s.accH, s.gridW * s.gridH);
+    s.bg = sc.bg;
+    const int W = (int)dest[2], H = (int)dest[3];
+    ScopePlotRect(sc, W, H, s.plot);
+    s.plot[0] += dest[0];
+    s.plot[1] += dest[1];
+    s.overlay = ScopeOverlaySlot(sc, curveIn, W, H);
+    ScopeRgbToXyz(sc.mode, s.xyz);
+    return d;
 }
 
 // Capas de un layout listas para el compositor a ow x oh (con 'gpu' tomado). Sin señal no se dibuja nada:
@@ -291,7 +350,32 @@ static std::vector<LayerDraw> BuildDraws(const std::vector<LayerConfig>& layers,
     for (int li : DrawOrder(layers)) {  // cada capa con sus subcapas delante
         const LayerConfig& l = layers[li];
         if (l.hidden || (l.parent && hiddenIds.count(l.parent))) continue;  // deshabilitada (o su capa)
-        if (l.kind == 2) continue;  // scopes: aún no
+        if (l.kind == 2) {  // scope: mide la imagen de su capa (su entrada, recorte y giro), con el LUT si se pide
+            const int oi = LayerIndexById(layers, l.parent);
+            if (oi < 0) continue;
+            const LayerConfig& o = layers[oi];
+            auto it2 = slots.find(o.input);
+            if (it2 == slots.end() || it2->second.device < 0) continue;
+            const int dev = it2->second.device;
+            bool live = dev < (int)g.conns.size() && g.conns[dev].demoPattern >= 0;
+            for (auto& p : caps) live |= p.first == dev && p.second->GetStatus().signal;
+            if (!live) continue;
+            int sw, sh;
+            g.comp->InputSize(dev, sw, sh);
+            LayerPlacement pl;
+            if (!sw || !PlaceLayer(o, it2->second, sw, sh, ow, oh, pl)) continue;
+            int lut = -1;
+            if ((l.scope.afterLut || l.scope.type == kScopeCie) && !o.lut.empty()) {
+                auto lr = g.lutRt.find(o.lut);
+                if (lr != g.lutRt.end()) lut = lr->second.handle;
+            }
+            const bool stopsOk = !l.scope.afterLut && FcCurveIsLog(it2->second.curve);
+            const float dest[4] = {std::round(l.cell[0] * ow), std::round(l.cell[1] * oh), std::round(l.cell[2] * ow),
+                                   std::round(l.cell[3] * oh)};
+            if (dest[2] < 8 || dest[3] < 8) continue;
+            draws.push_back(ScopeLayerDraw(l.scope, dev, sw, sh, pl.crop, pl.rotation, dest, stopsOk ? &it2->second : nullptr, lut));
+            continue;
+        }
         auto it = slots.find(l.input);
         int c = -1;
         InputConfig legendIn;  // la leyenda va entera, sin el recorte de la entrada
@@ -354,6 +438,10 @@ static void CollectIdle() {
     }
     for (auto it = g.legendRt.begin(); it != g.legendRt.end();) {
         if (++it->second.idle > 600) it = g.legendRt.erase(it);
+        else ++it;
+    }
+    for (auto it = g.scopeRt.begin(); it != g.scopeRt.end();) {  // retículas (al redimensionar se rehacen)
+        if (++it->second.idle > 120) it = g.scopeRt.erase(it);
         else ++it;
     }
 }
@@ -1439,7 +1527,7 @@ static std::string SubLayerName(const LayerConfig& l) {
         const FcScale* sc = FcFindScale(g.ui, l.fc);
         return std::string("Leyenda") + (sc ? " · " + sc->name : std::string());
     }
-    return "Scope";
+    return ScopeLabel(l.scope);
 }
 
 static std::string LayerLabel(const LayerConfig& l) {
@@ -1456,6 +1544,7 @@ static std::string LayerLabel(const LayerConfig& l) {
 static void CopyLayer(const LayoutConfig& L, int idx);
 static void SyncLayout(LayoutConfig& L);
 static void DeleteLayer(LayoutConfig& L, int idx);
+static void AddScopeMenuItems(LayoutConfig& L, int idx);
 static void PasteClip(LayoutConfig& L);
 static void DuplicateLayer(LayoutConfig& L, int idx);
 
@@ -1599,6 +1688,10 @@ static void EditorPanel(std::vector<void*>& refs) {
             if (ImGui::MenuItem("Copiar", KEY_MOD "+C", false, has)) CopyLayer(*L, g.selLayer);
             if (g.hasClip && ImGui::MenuItem("Pegar", KEY_MOD "+V")) PasteClip(*L);
             if (ImGui::MenuItem("Duplicar", KEY_MOD "+D", false, has)) DuplicateLayer(*L, g.selLayer);
+            if (has && ImGui::BeginMenu("Añadir scope")) {
+                AddScopeMenuItems(*L, g.selLayer);
+                ImGui::EndMenu();
+            }
             if (has && ImGui::MenuItem(L->layers[g.selLayer].hidden ? "Mostrar" : "Ocultar")) {
                 L->layers[g.selLayer].hidden = !L->layers[g.selLayer].hidden;
                 MarkDirty();
@@ -3256,6 +3349,188 @@ static void DuplicateLayer(LayoutConfig& L, int idx) {
     MarkDirty();
 }
 
+// ---- scopes
+// Sitio de un scope nuevo dentro de su capa: abajo a la derecha, con su proporción (cuadrado el vectorscopio...)
+static void ScopeDefaultRel(int type, const LayerConfig& owner, float rel[4]) {
+    int ow = 1920, oh = 1080;
+    {
+        std::lock_guard<std::mutex> lk(g.gpu);
+        if (g.comp->OutputWidth() > 0) { ow = g.comp->OutputWidth(); oh = g.comp->OutputHeight(); }
+    }
+    const float cw = std::max(1.0f, owner.cell[2] * ow), ch = std::max(1.0f, owner.cell[3] * oh);  // capa en píxeles
+    const float a = ScopeAspect(type);
+    float h = 0.45f * ch, w = a > 0 ? h * a * 1.08f : 0.45f * cw;  // un poco de margen para los números
+    if (w > 0.6f * cw) { w = 0.6f * cw; if (a > 0) h = w / (a * 1.08f); }
+    rel[2] = w / cw; rel[3] = h / ch;
+    rel[0] = 1 - rel[2] - 0.02f; rel[1] = 1 - rel[3] - 0.03f;
+}
+
+// Añade a la capa 'idx' un scope del tipo 'type' (con el último ajuste de ese tipo). Devuelve su id.
+static int AddScope(LayoutConfig& L, int idx, int type) {
+    if (idx < 0 || idx >= (int)L.layers.size()) return -1;
+    if (L.layers[idx].parent) idx = LayerIndexById(L.layers, L.layers[idx].parent);  // de una subcapa: a su capa
+    if (idx < 0) return -1;
+    LayerConfig sc;
+    sc.kind = 2;
+    sc.parent = L.layers[idx].id;
+    sc.input = L.layers[idx].input;
+    auto d = g.ui.scopeDefaults.find(type);
+    if (d != g.ui.scopeDefaults.end()) sc.scope = d->second;
+    sc.scope.type = type;
+    ScopeDefaultRel(type, L.layers[idx], sc.rel);
+    sc.id = NextLayerId(L);
+    L.layers.push_back(sc);
+    SyncSubLayers(L);
+    g.scopeOpen.insert(sc.id);
+    MarkDirty();
+    return sc.id;
+}
+
+static void AddScopeMenuItems(LayoutConfig& L, int idx) {
+    for (int t = 0; t < kScopeTypes; ++t)
+        if (ImGui::MenuItem(ScopeTypeName(t))) AddScope(L, idx, t);
+}
+
+// Opciones de un scope. Lo que se cambia queda como ajuste por defecto de su tipo.
+static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
+    ScopeConfig& sc = sl.scope;
+    const ScopeConfig before = sc;
+    const int oi = LayerIndexById(L.layers, sl.parent);
+    const LayerConfig* owner = oi >= 0 ? &L.layers[oi] : nullptr;
+    const InputConfig in = owner ? FcRefInput(owner->input) : InputConfig();
+    const bool hasLut = owner && !owner->lut.empty();
+    const float avail = ImGui::GetContentRegionAvail().x, sp = ImGui::GetStyle().ItemSpacing.x;
+    auto segmented = [&](const char* id, int& v, int n, auto name, int perRow) {
+        ImGui::PushID(id);
+        const int cols = std::min(n, perRow);
+        const float w = (avail - sp * (cols - 1)) / cols;
+        for (int k = 0; k < n; ++k) {
+            if (k % cols) ImGui::SameLine();
+            if (ToggleButton(name(k), v == k, ImVec2(w, 0))) v = k;
+        }
+        ImGui::PopID();
+    };
+    const int modes = ScopeModeCount(sc.type);
+    if (modes > 1) {
+        Field(sc.type == kScopeCie ? "Espacio de color de la señal" : "Modo");
+        segmented("modo", sc.mode, modes, [&](int k) { return ScopeModeName(sc.type, k); }, sc.type == kScopeChannel ? 3 : 4);
+        if (sc.type == kScopeWaveform) Tip("Luma: solo la luminancia. RGB: los tres canales superpuestos. YCbCr y Parade: en tres partes.");
+        if (sc.type == kScopeVector) Tip("YUV: el vectorscopio clásico (Cb, Cr). HSL: el tono en el ángulo y la saturación HSL en el radio.");
+        if (sc.type == kScopeChannel) Tip("Un canal frente a otro. En una imagen neutra, R/G, G/B y R/B caen en la diagonal.");
+        if (sc.type == kScopeCie) Tip("Primarios con los que se interpreta la señal (después del LUT) para situarla en el diagrama CIE 1931.");
+    }
+    if (sc.type == kScopeWaveform || sc.type == kScopeSatLum) {
+        const bool stopsOk = FcCurveIsLog(in.curve) && !sc.afterLut;
+        if (!stopsOk && sc.scale == 2) sc.scale = 0;
+        Field("Escala");
+        const char* names[3] = {"IRE", "10 bits", "Stops"};
+        segmented("escala", sc.scale, stopsOk ? 3 : 2, [&](int k) { return names[k]; }, 3);
+        Tip(stopsOk ? "IRE (0-100), códigos de 10 bits (0-1023) o Stops respecto al gris medio con la curva de la entrada."
+                    : "IRE (0-100) o códigos de 10 bits (0-1023). Stops: solo con una curva log y midiendo la señal de la cámara.");
+    }
+    if (sc.type == kScopeVector) {
+        Field("Zoom");
+        int z = sc.zoom - 1;
+        const char* zn[2] = {"×1", "×2"};
+        segmented("zoom", z, 2, [&](int k) { return zn[k]; }, 2);
+        sc.zoom = z + 1;
+        ImGui::Checkbox("Indicador de piel", &sc.skin);
+        Tip("Línea donde caen los tonos de piel, de cualquier etnia. Si la piel se aparta de ella, hay una dominante.");
+        ImGui::SameLine();
+        ImGui::Checkbox("Cajas 75 %", &sc.boxes75);
+        Tip("Cajas de los colores de las barras al 75 % (desmarcado: al 100 %).");
+    }
+    ImGui::Checkbox("Retícula", &sc.grid);
+    Tip("Líneas y números de la escala.");
+    if (sc.type != kScopeCie) {
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!hasLut);
+        bool after = sc.afterLut && hasLut;
+        if (ImGui::Checkbox("Medir después del LUT", &after)) sc.afterLut = after;
+        ImGui::EndDisabled();
+        Tip(hasLut ? "Desmarcado: mide la señal de la cámara. Marcado: la imagen con el LUT de la capa."
+                   : "La capa no tiene LUT: mide la señal de la cámara.");
+    } else if (!hasLut && FcCurveIsLog(in.curve)) {
+        Hint("El CIE mide la imagen de salida: con una entrada log, pon un LUT en la capa.");
+    }
+    ImGui::PushItemWidth(-1);
+    Field("Intensidad");
+    ImGui::SliderFloat("##intensidad", &sc.intensity, 0, 1, "%.2f");
+    Tip("Brillo de la traza.");
+    Field("Fondo");
+    ImGui::SliderFloat("##fondo", &sc.bg, 0, 1, "%.2f");
+    Tip("Opacidad del fondo negro detrás del scope (0 = transparente).");
+    ImGui::PopItemWidth();
+    if (ImGui::Checkbox("Anclado a la capa", &sl.anchored)) {
+        if (sl.anchored && owner) ComputeRel(sl, *owner);
+        MarkDirty();
+    }
+    Tip("Anclado: se mueve y escala con su capa. Suelto: se queda donde está aunque la capa se mueva.");
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize("Restablecer").x - ImGui::GetStyle().FramePadding.x * 2);
+    if (ImGui::Button("Restablecer")) {
+        const int t = sc.type;
+        sc = ScopeConfig();
+        sc.type = t;
+        g.ui.scopeDefaults.erase(t);
+        MarkDirty();
+    }
+    Tip("Vuelve al ajuste de fábrica de este tipo de scope (también para los que añadas después).");
+    if (!SameScope(before, sc)) {
+        g.ui.scopeDefaults[sc.type] = sc;  // el siguiente de este tipo sale igual
+        MarkDirty();
+    }
+}
+
+// Lista de scopes de una capa con "+" para añadir; cada uno se despliega para ver sus opciones.
+static void ScopesSection(LayoutConfig& L, int idx) {
+    const int ownerId = L.layers[idx].id;
+    const float full = ImGui::GetContentRegionAvail().x;
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Scopes");
+    ImGui::SameLine(full - ImGui::GetFrameHeight());
+    if (IconButton("nuevoScope", ICON_ADD, "+", "Añadir un scope a esta capa (también con clic derecho en el lienzo)"))
+        ImGui::OpenPopup("##anadirScope");
+    if (ImGui::BeginPopup("##anadirScope")) {
+        AddScopeMenuItems(L, idx);
+        ImGui::EndPopup();
+    }
+    int remove = -1;
+    for (int k = 0; k < (int)L.layers.size(); ++k) {
+        LayerConfig& sl = L.layers[k];
+        if (sl.kind != 2 || sl.parent != ownerId) continue;
+        ImGui::PushID(sl.id);
+        const bool open = g.scopeOpen.count(sl.id) > 0;
+        if (ImGui::ArrowButton("##plegar", open ? ImGuiDir_Down : ImGuiDir_Right)) {
+            if (open) g.scopeOpen.erase(sl.id);
+            else g.scopeOpen.insert(sl.id);
+        }
+        Tip(open ? "Recoger las opciones" : "Desplegar las opciones");
+        ImGui::SameLine();
+        bool vis = !sl.hidden;
+        if (ImGui::Checkbox("##ver", &vis)) { sl.hidden = !vis; MarkDirty(); }
+        Tip("Mostrar u ocultar el scope sin quitarlo.");
+        ImGui::SameLine();
+        const float bw = ImGui::GetFrameHeight();
+        if (ImGui::Selectable(ScopeLabel(sl.scope).c_str(), open, 0, ImVec2(ImGui::GetContentRegionAvail().x - bw - ImGui::GetStyle().ItemSpacing.x, 0))) {
+            if (open) g.scopeOpen.erase(sl.id);
+            else g.scopeOpen.insert(sl.id);
+        }
+        ImGui::SameLine();
+        if (IconButton("quitar", ICON_DELETE, "x", "Quitar el scope")) remove = k;
+        if (open && remove != k) {
+            ImGui::Indent(ImGui::GetFontSize() * 0.8f);
+            ScopeOptions(L, sl);
+            ImGui::Unindent(ImGui::GetFontSize() * 0.8f);
+            ImGui::Spacing();
+        }
+        ImGui::PopID();
+    }
+    if (remove >= 0) {
+        g.scopeOpen.erase(L.layers[remove].id);
+        DeleteLayer(L, remove);
+    }
+}
+
 // Panel de una subcapa (leyenda o scope): anclada o suelta y su sitio.
 static void SubLayerPanel(LayoutConfig& L, LayerConfig& l) {
     ImGui::Spacing();
@@ -3263,11 +3538,13 @@ static void SubLayerPanel(LayoutConfig& L, LayerConfig& l) {
     Section(LayerLabel(l).c_str());
     ImGui::PopStyleColor();
     const int oi = LayerIndexById(L.layers, l.parent);
-    if (ImGui::Checkbox("Anclado a la capa", &l.anchored)) {
-        if (l.anchored && oi >= 0) ComputeRel(l, L.layers[oi]);
-        MarkDirty();
+    if (l.kind != 2) {  // el scope lo lleva en sus opciones
+        if (ImGui::Checkbox("Anclado a la capa", &l.anchored)) {
+            if (l.anchored && oi >= 0) ComputeRel(l, L.layers[oi]);
+            MarkDirty();
+        }
+        Tip("Anclado: se mueve y escala con su capa. Suelto: se queda donde está aunque la capa se mueva.");
     }
-    Tip("Anclado: se mueve y escala con su capa. Suelto: se queda donde está aunque la capa se mueva.");
     ImGui::PushItemWidth(-1);
     Field("Posición y tamaño  (X, Y, ancho, alto en %)");
     float pct[4] = {l.cell[0] * 100, l.cell[1] * 100, l.cell[2] * 100, l.cell[3] * 100};
@@ -3280,6 +3557,10 @@ static void SubLayerPanel(LayoutConfig& L, LayerConfig& l) {
     ImGui::PopItemWidth();
     if (l.kind == 1)
         Hint(("Sigue la entrada y la escala de la Capa " + std::to_string(l.parent) + ". Se quita desde su False Color.").c_str());
+    if (l.kind == 2) {
+        ImGui::Spacing();
+        ScopeOptions(L, l);
+    }
 }
 
 static void RightPanel(std::vector<void*>& refs) {
@@ -3518,7 +3799,9 @@ static void RightPanel(std::vector<void*>& refs) {
             ImGui::Spacing();
             FalseColorSection(L->layers[g.selLayer]);
             ImGui::Spacing();
-            LutSection(L->layers[g.selLayer]);
+            if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) ScopesSection(*L, g.selLayer);
+            ImGui::Spacing();
+            if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) LutSection(L->layers[g.selLayer]);
             ImGui::Spacing();
             ScaleSection(L->layers[g.selLayer]);
         }
@@ -4704,6 +4987,66 @@ static void RunRenderChecks(SelfTest& st) {
             }
             snprintf(what, sizeof(what), "falso color después del LUT: mide la imagen con el LUT (%d bien, %d mal)", okN, badN);
             st.Check(hl >= 0 && hf >= 0 && okN > 20 && badN == 0, what);
+        }
+        {   // Scopes: con una imagen de un solo color, cada scope (todos sus modos) enciende justo donde dice ScopeMap
+            const float col[3] = {0.6f, 0.3f, 0.2f};
+            std::vector<uint8_t> flat((size_t)RBR * H);
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    auto q = [&](float v) { return (uint32_t)std::lround(64 + v * 876); };
+                    const uint32_t v = q(col[0]) << 20 | q(col[1]) << 10 | q(col[2]);
+                    uint8_t* d = &flat[(size_t)y * RBR + (size_t)x * 4];
+                    d[0] = (uint8_t)(v >> 24); d[1] = (uint8_t)(v >> 16); d[2] = (uint8_t)(v >> 8); d[3] = (uint8_t)v;
+                }
+            std::string bad;
+            int tested = 0;
+            for (int t = 0; t < kScopeTypes; ++t)
+                for (int m = 0; m < ScopeModeCount(t); ++m) {
+                    ScopeConfig sc;
+                    sc.type = t;
+                    sc.mode = m;
+                    sc.grid = false;
+                    sc.bg = 1;
+                    const float crop[4] = {0, 0, 1, 1}, dest[4] = {0, 0, (float)W, (float)H};
+                    LayerDraw d;
+                    {
+                        std::lock_guard<std::mutex> lk(g.gpu);
+                        g.comp->UploadInput(15, flat.data(), W, H, RBR, false, 2);
+                        d = ScopeLayerDraw(sc, 15, W, H, crop, 0, dest, nullptr, -1);
+                        RenderOptions o;
+                        g.comp->Render({d}, o, buf.data(), RB);
+                    }
+                    auto bright = [&](float u, float v) {
+                        const int cx = (int)(d.scope.plot[0] + u * d.scope.plot[2]), cy = (int)(d.scope.plot[1] + v * d.scope.plot[3]);
+                        float best = 0;
+                        for (int y = cy - 3; y <= cy + 3; ++y)
+                            for (int x = cx - 3; x <= cx + 3; ++x) {
+                                if (x < 0 || y < 0 || x >= W || y >= H) continue;
+                                float c[3];
+                                UyvyToRgb(buf.data(), RB, x, y, c);
+                                best = std::max(best, std::max(c[0], std::max(c[1], c[2])));
+                            }
+                        return best;
+                    };
+                    bool ok = true;
+                    std::vector<std::pair<float, float>> pts;
+                    for (int ch = 0; ch < ScopeChannels(sc); ++ch) {
+                        float u, v;
+                        if (!ScopeMap(sc, col, ch, 0.5f, u, v)) continue;
+                        pts.push_back({u, v});
+                        ok = ok && bright(u, v) > 0.35f;
+                    }
+                    // y oscuro lejos de la traza (el Waveform pinta toda la fila: se mira en otra altura)
+                    float du = 0.12f, dv = 0.12f;
+                    for (auto& p2 : pts)
+                        if ((t == kScopeWaveform ? std::fabs(p2.second - dv) : std::hypot(p2.first - du, p2.second - dv)) < 0.1f) { du = 0.88f; dv = 0.88f; }
+                    ok = ok && bright(du, dv) < 0.1f;
+                    ++tested;
+                    if (!ok) bad += std::string(" ") + ScopeLabel(sc);
+                }
+            snprintf(what, sizeof(what), "scopes en la GPU: la traza cae donde la calcula la CPU (%d scopes y modos)%s%s", tested,
+                     bad.empty() ? "" : "; fallan:", bad.c_str());
+            st.Check(bad.empty() && tested == 17, what);
         }
         // Medida del quemado sobre la misma imagen: el rojo apilado en 900
         const double mv = FcMeasureClip(in.data(), W, H, RBR, 2, false);

@@ -90,6 +90,24 @@ struct ScalePreset {
     bool builtin = false;
 };
 
+// Scope (subcapa de tipo 2): qué mide y cómo se ve.
+enum ScopeType { kScopeWaveform, kScopeVector, kScopeSatLum, kScopeChannel, kScopeSandClock, kScopeCie, kScopeTypes };
+struct ScopeConfig {
+    int type = kScopeWaveform;
+    // Waveform: 0 Luma, 1 RGB, 2 YCbCr (en tres), 3 Parade (RGB en tres). Vectorscopio: 0 YUV, 1 HSL.
+    // Channel Plot: 0 R/G, 1 G/B, 2 R/B, 3 Y/Cb, 4 Y/Cr, 5 Cb/Cr. CIE: espacio de la señal 0 Rec 709, 1 P3, 2 Rec 2020.
+    int mode = 0;
+    int scale = 0;            // Waveform y Sat/Lum: 0 IRE, 1 10 bits, 2 Stops (curva log de la entrada, sin el LUT)
+    bool grid = true;         // retícula
+    bool afterLut = false;    // mide la imagen con el LUT de su capa
+    float intensity = 0.5f;   // brillo de la traza, 0..1
+    float bg = 0.7f;          // opacidad del fondo negro, 0..1
+    int zoom = 1;             // vectorscopio: 1 o 2
+    bool skin = true;         // vectorscopio: indicador de piel
+    bool boxes75 = true;      // vectorscopio: cajas al 75 % (si no, al 100 %)
+};
+bool SameScope(const ScopeConfig& a, const ScopeConfig& b);
+
 struct LayerConfig {
     int input = 0;                 // id de la entrada ([input N])
     float cell[4] = {0, 0, 1, 1};  // celda en coordenadas normalizadas de la salida
@@ -121,6 +139,7 @@ struct LayerConfig {
     bool anchored = true;
     float rel[4] = {0, 0, -1, -1};
     bool hidden = false;           // capa deshabilitada (no se dibuja, pero no se borra)
+    ScopeConfig scope;             // kind == 2
 };
 
 struct ExtWindowConfig {
@@ -167,6 +186,8 @@ struct AppConfig {
     std::string fcDefaultIre = "ire";       // ... y con Rec 709
     // Ventanas virtuales (para otros monitores): el layout que muestra cada una (por nombre) y si está abierta
     std::vector<ExtWindowConfig> extWindows;
+    // Último ajuste de cada tipo de scope: el siguiente que se añade sale así (Restablecer vuelve al de fábrica)
+    std::map<int, ScopeConfig> scopeDefaults;
     bool extOpen = false;    // versiones anteriores (una sola ventana): solo se leen
     std::string extLayout;
 };

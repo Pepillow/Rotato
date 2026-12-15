@@ -116,6 +116,23 @@ private:
     ID3D11Buffer* cbFc_ = nullptr;
     ID3D11ShaderResourceView* GradedInput(int slot, int lut, int fc);
     void ComposeLayers(const std::vector<LayerDraw>& layers, ID3D11RenderTargetView* rtv, int W, int H);
+    // Scopes: acumulación (una textura por scope del fotograma) y su dibujo encima de la composición
+    struct Accum {
+        int w = 0, h = 0;
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        void Release();
+    };
+    std::vector<Accum> accums_;
+    ID3D11VertexShader* vsScope_ = nullptr;
+    ID3D11PixelShader* psScopePts_ = nullptr;
+    ID3D11PixelShader* psScopeShow_ = nullptr;
+    ID3D11Buffer* cbScope_ = nullptr;
+    ID3D11BlendState* blendAdd_ = nullptr;
+    ID3D11BlendState* blendPremul_ = nullptr;
+    void DrawScope(const LayerDraw& l, ID3D11ShaderResourceView* src, int srcW, int srcH, ID3D11RenderTargetView* rtv, int W, int H,
+                   int k);
     // Vista aparte (ventana externa): composición y su imagen RGBA 8 bits al tamaño de la ventana.
     ID3D11Texture2D* viewComp_ = nullptr;
     ID3D11RenderTargetView* viewCompRTV_ = nullptr;

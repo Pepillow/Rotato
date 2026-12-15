@@ -14,6 +14,12 @@ struct DecodeCB { int32_t size[2]; int32_t interlaced; int32_t words; int32_t fu
 struct LayerCB { float dest[4]; float crop[4]; float size[2]; float kscale[2]; int32_t rotation; int32_t scaler; float antiRing; float sharpen; };
 struct EncodeCB { int32_t size[2]; float sharpen; float pad; };
 struct LutCB { float dmin[3]; int32_t size; float dmax[3]; float pad; };
+struct ScopeCB {
+    float plot[4]; float crop[4]; float src[4]; float acc[4];
+    int32_t cfg[4];
+    float opt[4];
+    float m0[4], m1[4], m2[4];
+};
 struct ScaleCB {
     float dest[4]; float crop[4]; float size[2]; float k[2];
     int32_t rot; int32_t scaler; float anti; float sharp;
@@ -27,6 +33,11 @@ void CompositorD3D11::InputTex::Release() {
     w = h = 0;
 }
 
+void CompositorD3D11::Accum::Release() {
+    SafeRelease(tex); SafeRelease(rtv); SafeRelease(srv);
+    w = h = 0;
+}
+
 void CompositorD3D11::Graded::Release() {
     SafeRelease(tex); SafeRelease(rtv); SafeRelease(srv);
     w = h = 0;
@@ -35,6 +46,9 @@ void CompositorD3D11::Graded::Release() {
 CompositorD3D11::~CompositorD3D11() {
     for (auto& t : inputs_) t.Release();
     for (auto& [k, gr] : graded_) gr.Release();
+    for (auto& a : accums_) a.Release();
+    SafeRelease(vsScope_); SafeRelease(psScopePts_); SafeRelease(psScopeShow_); SafeRelease(cbScope_);
+    SafeRelease(blendAdd_); SafeRelease(blendPremul_);
     for (auto& [k, l] : luts_) { SafeRelease(l.tex); SafeRelease(l.srv); }
     for (auto& [k, f] : fcs_) { SafeRelease(f.tex); SafeRelease(f.srv); }
     SafeRelease(psLut_); SafeRelease(cbLut_); SafeRelease(psFc_); SafeRelease(cbFc_);
@@ -128,6 +142,36 @@ bool CompositorD3D11::Init(std::string& err) {
         dev_->CreatePixelShader(bv->GetBufferPointer(), bv->GetBufferSize(), nullptr, &psScaleV_);
         SafeRelease(bh); SafeRelease(bv);
         cbScale_ = MakeCB(dev_, sizeof(ScaleCB));
+        // scopes
+        ID3DBlob *bsv = nullptr, *bsp = nullptr, *bss = nullptr;
+        if (!Compile("VSScopePts", "vs_5_0", &bsv, err) || !Compile("PSScopePts", "ps_5_0", &bsp, err) ||
+            !Compile("PSScopeShow", "ps_5_0", &bss, err)) {
+            SafeRelease(bsv); SafeRelease(bsp); SafeRelease(bss);
+            return false;
+        }
+        dev_->CreateVertexShader(bsv->GetBufferPointer(), bsv->GetBufferSize(), nullptr, &vsScope_);
+        dev_->CreatePixelShader(bsp->GetBufferPointer(), bsp->GetBufferSize(), nullptr, &psScopePts_);
+        dev_->CreatePixelShader(bss->GetBufferPointer(), bss->GetBufferSize(), nullptr, &psScopeShow_);
+        SafeRelease(bsv); SafeRelease(bsp); SafeRelease(bss);
+        cbScope_ = MakeCB(dev_, sizeof(ScopeCB));
+        D3D11_BLEND_DESC bdsc = {};
+        bdsc.RenderTarget[0].BlendEnable = TRUE;
+        bdsc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+        bdsc.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+        bdsc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bdsc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bdsc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        bdsc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bdsc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        dev_->CreateBlendState(&bdsc, &blendAdd_);
+        bdsc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;   // premultiplicado: c + fondo * (1 - a)
+        bdsc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+        bdsc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        dev_->CreateBlendState(&bdsc, &blendPremul_);
+        if (!vsScope_ || !psScopePts_ || !psScopeShow_ || !cbScope_ || !blendAdd_ || !blendPremul_) {
+            err = "fallo creando los scopes en la GPU";
+            return false;
+        }
     }
 
     D3D11_RASTERIZER_DESC rd = {};
@@ -408,6 +452,68 @@ ID3D11ShaderResourceView* CompositorD3D11::GradedInput(int slot, int lut, int fc
     return gr.srv;
 }
 
+// Scope k del fotograma: acumula la traza de 'src' y la dibuja (con su retícula y fondo) en el rectángulo de la capa.
+void CompositorD3D11::DrawScope(const LayerDraw& l, ID3D11ShaderResourceView* src, int srcW, int srcH, ID3D11RenderTargetView* rtv,
+                                int W, int H, int k) {
+    const ScopeDraw& sd = l.scope;
+    if (sd.gridW <= 0 || sd.gridH <= 0 || sd.accW <= 0 || sd.accH <= 0) return;
+    if ((int)accums_.size() <= k) accums_.resize(k + 1);
+    Accum& a = accums_[k];
+    if (a.w != sd.accW || a.h != sd.accH || !a.tex) {
+        a.Release();
+        a.tex = MakeTex(dev_, sd.accW, sd.accH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
+                        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
+        if (!a.tex) return;
+        dev_->CreateRenderTargetView(a.tex, nullptr, &a.rtv);
+        dev_->CreateShaderResourceView(a.tex, nullptr, &a.srv);
+        a.w = sd.accW;
+        a.h = sd.accH;
+    }
+    ScopeCB cb = {};
+    memcpy(cb.plot, sd.plot, sizeof(cb.plot));
+    memcpy(cb.crop, l.crop, sizeof(cb.crop));
+    cb.src[0] = (float)srcW; cb.src[1] = (float)srcH; cb.src[2] = (float)sd.gridW; cb.src[3] = (float)sd.gridH;
+    cb.acc[0] = (float)sd.accW; cb.acc[1] = (float)sd.accH; cb.acc[2] = sd.gain; cb.acc[3] = sd.bg;
+    cb.cfg[0] = sd.type; cb.cfg[1] = sd.mode; cb.cfg[2] = sd.chans; cb.cfg[3] = l.rotation;
+    ID3D11ShaderResourceView* over = sd.overlay >= 0 && HasInput(sd.overlay) ? inputs_[sd.overlay].rgbSRV : nullptr;
+    cb.opt[0] = sd.zoom; cb.opt[1] = l.dest[0]; cb.opt[2] = l.dest[1]; cb.opt[3] = over ? 1.0f : 0.0f;
+    for (int q = 0; q < 3; ++q) { cb.m0[q] = sd.xyz[q]; cb.m1[q] = sd.xyz[3 + q]; cb.m2[q] = sd.xyz[6 + q]; }
+    UpdateCB(cbScope_, cb);
+    ID3D11ShaderResourceView* nulls[2] = {nullptr, nullptr};
+
+    // 1) acumulación: un punto por píxel muestreado y canal
+    const float zero[4] = {0, 0, 0, 0};
+    ctx_->OMSetRenderTargets(1, &a.rtv, nullptr);
+    ctx_->ClearRenderTargetView(a.rtv, zero);
+    SetViewport(ctx_, sd.accW, sd.accH);
+    ctx_->RSSetState(rsNoScissor_);
+    ctx_->OMSetBlendState(blendAdd_, nullptr, 0xffffffff);
+    ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    ctx_->VSSetShader(vsScope_, nullptr, 0);
+    ctx_->VSSetConstantBuffers(0, 1, &cbScope_);
+    ctx_->VSSetShaderResources(0, 1, &src);
+    ctx_->PSSetShader(psScopePts_, nullptr, 0);
+    ctx_->Draw((UINT)((size_t)sd.gridW * sd.gridH * std::max(1, sd.chans)), 0);
+    ctx_->VSSetShaderResources(0, 1, nulls);
+
+    // 2) la traza con su retícula, en el rectángulo de la subcapa
+    ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx_->VSSetShader(vs_, nullptr, 0);
+    ctx_->OMSetRenderTargets(1, &rtv, nullptr);
+    SetViewport(ctx_, W, H);
+    ctx_->OMSetBlendState(blendPremul_, nullptr, 0xffffffff);
+    ctx_->RSSetState(rsScissor_);
+    D3D11_RECT r = {(LONG)l.dest[0], (LONG)l.dest[1], (LONG)(l.dest[0] + l.dest[2]), (LONG)(l.dest[1] + l.dest[3])};
+    ctx_->RSSetScissorRects(1, &r);
+    ctx_->PSSetShader(psScopeShow_, nullptr, 0);
+    ctx_->PSSetConstantBuffers(0, 1, &cbScope_);
+    ID3D11ShaderResourceView* srvs[2] = {a.srv, over};
+    ctx_->PSSetShaderResources(0, 2, srvs);
+    ctx_->Draw(3, 0);
+    ctx_->PSSetShaderResources(0, 2, nulls);
+    ctx_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+}
+
 // Compone las capas en 'rtv' (W x H): LUTs y falso color, escalado y recorte de cada capa.
 void CompositorD3D11::ComposeLayers(const std::vector<LayerDraw>& layers, ID3D11RenderTargetView* rtv, int W, int H) {
     ID3D11ShaderResourceView* nullSRV = nullptr;
@@ -426,6 +532,7 @@ void CompositorD3D11::ComposeLayers(const std::vector<LayerDraw>& layers, ID3D11
     ctx_->RSSetState(rsScissor_);
     ctx_->PSSetShader(psLayer_, nullptr, 0);
     ctx_->PSSetConstantBuffers(0, 1, &cbLayer_);
+    int scopeK = 0;
     for (const LayerDraw& l : layers) {
         if (!HasInput(l.slot)) continue;
         const InputTex& t = inputs_[l.slot];
@@ -433,6 +540,10 @@ void CompositorD3D11::ComposeLayers(const std::vector<LayerDraw>& layers, ID3D11
         if (graded(l)) {
             auto gs = gradedSrv.find(keyOf(l));
             if (gs != gradedSrv.end() && gs->second) src = gs->second;
+        }
+        if (l.scope.type >= 0) {
+            DrawScope(l, src, t.w, t.h, rtv, W, H, scopeK++);
+            continue;
         }
         D3D11_RECT r = {(LONG)l.dest[0], (LONG)l.dest[1], (LONG)(l.dest[0] + l.dest[2]),
                         (LONG)(l.dest[1] + l.dest[3])};

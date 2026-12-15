@@ -427,4 +427,131 @@ fragment float4 PSPreview(VOut in [[stage_in]], texture2d<float, access::read> c
                           constant EncodeCB& c [[buffer(0)]]) {
     return float4(saturate(Sharpened(comp, int2(in.pos.xy), c)), 1);
 }
+
+// ---------------------------------------------------------------- scopes (ver Shaders.h)
+struct ScopeCB {
+    float4 plot;   // rectángulo del gráfico en píxeles de salida
+    float4 crop;   // recorte de la capa, normalizado
+    float4 src;    // ancho y alto de la imagen, columnas y filas muestreadas
+    float4 acc;    // ancho y alto de la acumulación, ganancia, fondo
+    int4   cfg;    // tipo, modo, canales, giro
+    float4 opt;    // zoom, origen de la subcapa (x, y), con retícula
+    float4 m0, m1, m2;
+};
+
+inline float ScCy(float v) { return (64.0 + 876.0 * v) / 1023.0; }
+inline float ScCc(float c) { return (512.0 + 896.0 * c) / 1023.0; }
+
+inline float ScHue(float3 c, float d, float mx) {
+    float h;
+    if (mx == c.r)      h = 60.0 * fmod((c.g - c.b) / d + 6.0, 6.0);
+    else if (mx == c.g) h = 60.0 * ((c.b - c.r) / d + 2.0);
+    else                h = 60.0 * ((c.r - c.g) / d + 4.0);
+    return h;
+}
+
+inline bool ScopeMap(float3 c, int ch, float x0, thread float2& m, thread float3& col, constant ScopeCB& k) {
+    int type = k.cfg.x, mode = k.cfg.y;
+    float y = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float cb = (c.b - y) / 1.8556, cr = (c.r - y) / 1.5748;
+    float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+    col = mx > 1e-4 ? 0.5 + 0.5 * max(c, 0.0) / mx : float3(1, 1, 1);
+    m = float2(0, 0);
+    if (type == 0) {
+        if (mode == 0) { m = float2(x0, 1.0 - ScCy(y)); col = float3(1, 1, 1); return true; }
+        float val;
+        if (mode == 2) {
+            val = ch == 0 ? ScCy(y) : ScCc(ch == 1 ? cb : cr);
+            col = ch == 0 ? float3(1, 1, 1) : (ch == 1 ? float3(0.4, 0.5, 1.0) : float3(1.0, 0.4, 0.4));
+        } else {
+            val = ScCy(ch == 0 ? c.r : (ch == 1 ? c.g : c.b));
+            col = ch == 0 ? float3(1.0, 0.3, 0.3) : (ch == 1 ? float3(0.3, 1.0, 0.3) : float3(0.4, 0.5, 1.0));
+        }
+        m = float2(mode == 1 ? x0 : (ch + x0) / 3.0, 1.0 - val);
+        return true;
+    }
+    if (type == 1) {
+        float z = k.opt.x;
+        if (mode == 0) { m = float2(0.5 + cb * 0.9 * z, 0.5 - cr * 0.9 * z); return true; }
+        float d = mx - mn, l = 0.5 * (mx + mn);
+        float sat = d <= 1e-6 ? 0.0 : saturate(d / max(1e-6, 1.0 - abs(2.0 * l - 1.0)));
+        float h = d <= 1e-6 ? 0.0 : ScHue(c, d, mx);
+        float a = (103.0 + h) * M_PI_F / 180.0, r = sat * 0.45 * z;
+        m = float2(0.5 + r * cos(a), 0.5 - r * sin(a));
+        return true;
+    }
+    if (type == 2) { m = float2(ScCy(y), 0.95 - 0.9 * max(0.0, mx - mn)); return true; }
+    if (type == 3) {
+        float v6[6] = {ScCy(c.r), ScCy(c.g), ScCy(c.b), ScCy(y), ScCc(cb), ScCc(cr)};
+        int2 ax = mode == 0 ? int2(0, 1) : mode == 1 ? int2(1, 2) : mode == 2 ? int2(0, 2) : mode == 3 ? int2(3, 4) : mode == 4 ? int2(3, 5) : int2(4, 5);
+        m = float2(v6[ax.x], 1.0 - v6[ax.y]);
+        return true;
+    }
+    if (type == 4) {
+        float X = ch == 0 ? c.b - c.g : c.r - c.g, Y = ch == 0 ? c.b + c.g : c.r + c.g;
+        m = float2((256.0 + X * 230.0) / 512.0, ch == 0 ? (512.0 - Y * 230.0) / 1024.0 : (512.0 + Y * 230.0) / 1024.0);
+        return true;
+    }
+    if (type == 5) {
+        float3 l = pow(max(c, 0.0), 2.4);
+        float X = dot(k.m0.xyz, l), Y = dot(k.m1.xyz, l), Z = dot(k.m2.xyz, l);
+        float sum = X + Y + Z;
+        if (sum <= 1e-5) return false;
+        m = float2(X / sum / 0.8, 1.0 - Y / sum / 0.9);
+        return true;
+    }
+    return false;
+}
+
+struct ScPt { float4 pos [[position]]; float size [[point_size]]; float3 col; };
+
+vertex ScPt VSScopePts(uint id [[vertex_id]], texture2d<float, access::read> src [[texture(0)]],
+                       constant ScopeCB& k [[buffer(0)]]) {
+    ScPt o;
+    int chans = max(k.cfg.z, 1);
+    uint pix = id / (uint)chans;
+    int ch = (int)(id - pix * (uint)chans);
+    int gw = (int)k.src.z, gh = (int)k.src.w;
+    int i = (int)(pix % (uint)gw), j = (int)(pix / (uint)gw);
+    float2 uv = float2((i + 0.5) / gw, (j + 0.5) / gh);
+    float2 st;
+    int rot = k.cfg.w;
+    if (rot == 90)       st = float2(uv.y, 1.0 - uv.x);
+    else if (rot == 180) st = 1.0 - uv;
+    else if (rot == 270) st = float2(1.0 - uv.y, uv.x);
+    else                 st = uv;
+    int2 sp = clamp(int2((k.crop.xy + st * k.crop.zw) * k.src.xy), int2(0, 0), int2(k.src.xy) - 1);
+    float3 c = src.read(uint2(sp)).rgb;
+    float2 m;
+    float3 col;
+    bool ok = ScopeMap(c, ch, uv.x, m, col, k);
+    o.pos = ok ? float4(m.x * 2.0 - 1.0, 1.0 - m.y * 2.0, 0, 1) : float4(-9, -9, 0, 1);
+    o.size = 1.0;
+    o.col = col;
+    return o;
+}
+
+fragment float4 PSScopePts(ScPt in [[stage_in]]) { return float4(in.col, 1); }
+
+fragment float4 PSScopeShow(VOut in [[stage_in]], texture2d<float, access::read> acc [[texture(0)]],
+                            texture2d<float, access::read> over [[texture(1)]], constant ScopeCB& k [[buffer(0)]]) {
+    float2 u = (in.pos.xy - k.plot.xy) / k.plot.zw;
+    float3 tr = float3(0, 0, 0);
+    if (all(u >= 0.0) && all(u < 1.0)) {
+        float2 a0 = u * k.acc.xy;
+        float2 fp = max(float2(1, 1), k.acc.xy / k.plot.zw);
+        int2 n = min(int2(ceil(fp)), int2(4, 4));
+        float3 sum = float3(0, 0, 0);
+        for (int y = 0; y < n.y; ++y)
+            for (int x = 0; x < n.x; ++x) {
+                int2 q = min(int2(a0 + float2(x, y) * fp / float2(n)), int2(k.acc.xy) - 1);
+                sum += acc.read(uint2(q)).rgb;
+            }
+        tr = 1.0 - exp(-sum / float(n.x * n.y) * k.acc.z);
+    }
+    float3 ov = k.opt.w > 0.5 ? over.read(uint2(int2(in.pos.xy - k.opt.yz))).rgb : float3(0, 0, 0);
+    float3 c = saturate(tr + ov);
+    float a = max(k.acc.w, max(max(c.r, c.g), c.b));
+    return float4(c, a);
+}
 )MSL";

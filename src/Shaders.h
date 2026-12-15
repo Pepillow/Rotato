@@ -459,4 +459,136 @@ float4 PSEncodeV210(float4 pos : SV_Position) : SV_Target {
 float4 PSPreview(float4 pos : SV_Position) : SV_Target {
     return float4(saturate(Sharpened(int2(pos.xy))), 1);
 }
+
+// ---------------------------------------------------------------- scopes
+// 1) VSScopePts + PSScopePts: un punto por píxel muestreado (y canal), sumando en una textura float (blend aditivo).
+//    Dónde cae cada punto: ScopeMap (Scopes.cpp hace lo mismo en la CPU).
+// 2) PSScopeShow: la suma a brillo (1 - exp(-cuenta * ganancia)) con la retícula encima y el fondo, premultiplicado.
+Texture2D<float4> gScTex : register(t0);   // 1) la imagen que se mide; 2) la acumulación
+Texture2D<float4> gScOver : register(t1);  // 2) la retícula (del tamaño de la subcapa)
+cbuffer ScopeCB : register(b0) {
+    float4 gScPlot;   // rectángulo del gráfico en píxeles de salida
+    float4 gScCrop;   // recorte de la capa, normalizado
+    float4 gScSrc;    // ancho y alto de la imagen, columnas y filas muestreadas
+    float4 gScAcc;    // ancho y alto de la acumulación, ganancia, fondo
+    int4   gScCfg;    // tipo, modo, canales, giro
+    float4 gScOpt;    // zoom, origen de la subcapa (x, y), con retícula
+    float4 gScM0, gScM1, gScM2;  // CIE: RGB lineal -> XYZ
+};
+
+static const float kScPi = 3.14159265;
+float ScCy(float v) { return (64.0 + 876.0 * v) / 1023.0; }
+float ScCc(float c) { return (512.0 + 896.0 * c) / 1023.0; }
+
+float ScHue(float3 c, float d, float mx) {
+    float h;
+    if (mx == c.r)      h = 60.0 * fmod((c.g - c.b) / d + 6.0, 6.0);
+    else if (mx == c.g) h = 60.0 * ((c.b - c.r) / d + 2.0);
+    else                h = 60.0 * ((c.r - c.g) / d + 4.0);
+    return h;
+}
+
+// Dónde cae (u, v en 0..1) el canal ch del color c en la columna x0, y con qué color suma. false = no se dibuja.
+bool ScopeMap(float3 c, int ch, float x0, out float2 m, out float3 col) {
+    int type = gScCfg.x, mode = gScCfg.y;
+    float y = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float cb = (c.b - y) / 1.8556, cr = (c.r - y) / 1.5748;
+    float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+    col = mx > 1e-4 ? 0.5 + 0.5 * max(c, 0.0) / mx : float3(1, 1, 1);
+    m = float2(0, 0);
+    if (type == 0) {  // Waveform
+        if (mode == 0) { m = float2(x0, 1.0 - ScCy(y)); col = float3(1, 1, 1); return true; }
+        float val;
+        if (mode == 2) {
+            val = ch == 0 ? ScCy(y) : ScCc(ch == 1 ? cb : cr);
+            col = ch == 0 ? float3(1, 1, 1) : (ch == 1 ? float3(0.4, 0.5, 1.0) : float3(1.0, 0.4, 0.4));
+        } else {
+            val = ScCy(ch == 0 ? c.r : (ch == 1 ? c.g : c.b));
+            col = ch == 0 ? float3(1.0, 0.3, 0.3) : (ch == 1 ? float3(0.3, 1.0, 0.3) : float3(0.4, 0.5, 1.0));
+        }
+        m = float2(mode == 1 ? x0 : (ch + x0) / 3.0, 1.0 - val);
+        return true;
+    }
+    if (type == 1) {  // Vectorscopio
+        float z = gScOpt.x;
+        if (mode == 0) { m = float2(0.5 + cb * 0.9 * z, 0.5 - cr * 0.9 * z); return true; }
+        float d = mx - mn, l = 0.5 * (mx + mn);
+        float sat = d <= 1e-6 ? 0.0 : saturate(d / max(1e-6, 1.0 - abs(2.0 * l - 1.0)));
+        float h = d <= 1e-6 ? 0.0 : ScHue(c, d, mx);
+        float a = (103.0 + h) * kScPi / 180.0, r = sat * 0.45 * z;
+        m = float2(0.5 + r * cos(a), 0.5 - r * sin(a));
+        return true;
+    }
+    if (type == 2) { m = float2(ScCy(y), 0.95 - 0.9 * max(0.0, mx - mn)); return true; }  // Sat/Lum
+    if (type == 3) {  // Channel Plot
+        float v6[6] = {ScCy(c.r), ScCy(c.g), ScCy(c.b), ScCy(y), ScCc(cb), ScCc(cr)};
+        int2 ax = mode == 0 ? int2(0, 1) : mode == 1 ? int2(1, 2) : mode == 2 ? int2(0, 2) : mode == 3 ? int2(3, 4) : mode == 4 ? int2(3, 5) : int2(4, 5);
+        m = float2(v6[ax.x], 1.0 - v6[ax.y]);
+        return true;
+    }
+    if (type == 4) {  // Sand Clock
+        float X = ch == 0 ? c.b - c.g : c.r - c.g, Y = ch == 0 ? c.b + c.g : c.r + c.g;
+        m = float2((256.0 + X * 230.0) / 512.0, ch == 0 ? (512.0 - Y * 230.0) / 1024.0 : (512.0 + Y * 230.0) / 1024.0);
+        return true;
+    }
+    if (type == 5) {  // CIE
+        float3 l = pow(max(c, 0.0), 2.4);
+        float X = dot(gScM0.xyz, l), Y = dot(gScM1.xyz, l), Z = dot(gScM2.xyz, l);
+        float sum = X + Y + Z;
+        if (sum <= 1e-5) return false;
+        m = float2(X / sum / 0.8, 1.0 - Y / sum / 0.9);
+        return true;
+    }
+    return false;
+}
+
+struct ScPt { float4 pos : SV_Position; float3 col : COLOR0; };
+
+ScPt VSScopePts(uint id : SV_VertexID) {
+    ScPt o;
+    int chans = max(gScCfg.z, 1);
+    uint pix = id / (uint)chans;
+    int ch = (int)(id - pix * (uint)chans);
+    int gw = (int)gScSrc.z, gh = (int)gScSrc.w;
+    int i = (int)(pix % (uint)gw), j = (int)(pix / (uint)gw);
+    float2 uv = float2((i + 0.5) / gw, (j + 0.5) / gh);  // en la orientación de la capa (con su giro)
+    float2 st;
+    int rot = gScCfg.w;
+    if (rot == 90)       st = float2(uv.y, 1.0 - uv.x);
+    else if (rot == 180) st = 1.0 - uv;
+    else if (rot == 270) st = float2(1.0 - uv.y, uv.x);
+    else                 st = uv;
+    int2 sp = clamp(int2((gScCrop.xy + st * gScCrop.zw) * gScSrc.xy), int2(0, 0), int2(gScSrc.xy) - 1);
+    float3 c = gScTex.Load(int3(sp, 0)).rgb;
+    float2 m;
+    float3 col;
+    bool ok = ScopeMap(c, ch, uv.x, m, col);
+    o.pos = ok ? float4(m.x * 2.0 - 1.0, 1.0 - m.y * 2.0, 0, 1) : float4(-9, -9, 0, 1);
+    o.col = col;
+    return o;
+}
+
+float4 PSScopePts(ScPt i) : SV_Target { return float4(i.col, 1); }
+
+float4 PSScopeShow(float4 pos : SV_Position) : SV_Target {
+    float2 u = (pos.xy - gScPlot.xy) / gScPlot.zw;
+    float3 tr = float3(0, 0, 0);
+    if (all(u >= 0.0) && all(u < 1.0)) {
+        // la acumulación bajo este píxel (media de un bloque de hasta 4 x 4 si el gráfico es más pequeño)
+        float2 a0 = u * gScAcc.xy;
+        float2 fp = max(float2(1, 1), gScAcc.xy / gScPlot.zw);
+        int2 n = min(int2(ceil(fp)), int2(4, 4));
+        float3 sum = float3(0, 0, 0);
+        for (int y = 0; y < n.y; ++y)
+            for (int x = 0; x < n.x; ++x) {
+                int2 q = min(int2(a0 + float2(x, y) * fp / n), int2(gScAcc.xy) - 1);
+                sum += gScTex.Load(int3(q, 0)).rgb;
+            }
+        tr = 1.0 - exp(-sum / (n.x * n.y) * gScAcc.z);
+    }
+    float3 ov = gScOpt.w > 0.5 ? gScOver.Load(int3(int2(pos.xy - gScOpt.yz), 0)).rgb : float3(0, 0, 0);
+    float3 c = saturate(tr + ov);
+    float a = max(gScAcc.w, max(max(c.r, c.g), c.b));
+    return float4(c, a);
+}
 )HLSL";
