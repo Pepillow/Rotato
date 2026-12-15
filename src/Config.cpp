@@ -55,8 +55,20 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
             l.fc = tok.substr(3);
         } else if (tok == "legend") {
             l.kind = 1;
-        } else if (tok.rfind("legendof=", 0) == 0) {
-            l.legendOf = atoi(tok.c_str() + 9);
+        } else if (tok.rfind("legendof=", 0) == 0) {  // versiones anteriores
+            l.parent = atoi(tok.c_str() + 9);
+        } else if (tok.rfind("parent=", 0) == 0) {
+            l.parent = atoi(tok.c_str() + 7);
+        } else if (tok.rfind("rel=", 0) == 0) {
+            std::string v2 = tok.substr(4);
+            for (auto& ch : v2) if (ch == ',') ch = ' ';
+            std::istringstream cs(v2);
+            if (!(cs >> l.rel[0] >> l.rel[1] >> l.rel[2] >> l.rel[3]) || l.rel[2] <= 0 || l.rel[3] <= 0) {
+                err = "posición de subcapa mal formada: " + tok;
+                return false;
+            }
+        } else if (tok == "unanchored") {
+            l.anchored = false;
         } else if (tok == "hidden") {
             l.hidden = true;
         } else if (tok.rfind("scale=", 0) == 0) {
@@ -272,6 +284,14 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             in.cameraName.clear();
         }
     for (FcScale& fs : c.fcScales) FcSortBands(fs);
+    for (auto* v : {&c.layouts, &c.templates})
+        for (LayoutConfig& L : *v) {
+            SyncSubLayers(L);
+            LayoutConfig S;
+            S.layers = L.saved;
+            SyncSubLayers(S);
+            L.saved = S.layers;
+        }
     c.luts.erase(std::remove_if(c.luts.begin(), c.luts.end(), [](const LutEntry& e2) { return e2.id.empty() || e2.path.empty(); }),
                  c.luts.end());
     cfg = c;
@@ -400,7 +420,11 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (!l.lut.empty()) fprintf(f, " lut=%s", l.lut.c_str());
         if (!l.fc.empty()) fprintf(f, " fc=%s", l.fc.c_str());
         if (l.kind == 1) fprintf(f, " legend");
-        if (l.legendOf) fprintf(f, " legendof=%d", l.legendOf);
+        if (l.parent) {
+            fprintf(f, " parent=%d", l.parent);
+            if (l.rel[2] > 0) fprintf(f, " rel=%.5f,%.5f,%.5f,%.5f", l.rel[0], l.rel[1], l.rel[2], l.rel[3]);
+            if (!l.anchored) fprintf(f, " unanchored");
+        }
         if (l.hidden) fprintf(f, " hidden");
         if (l.scaleCustom)
             fprintf(f, " scalecustom=%s,%.2f,%.3f", l.custom.scaler == 1 ? "pixel" : l.custom.scaler == 2 ? "lanczos4" : "lanczos",
@@ -466,16 +490,73 @@ bool SameLayers(const std::vector<LayerConfig>& a, const std::vector<LayerConfig
         const LayerConfig &p = a[i], &q = b[i];
         if (p.input != q.input || p.rotation != q.rotation || p.fit != q.fit || p.cropMode != q.cropMode || p.cropOn != q.cropOn) return false;
         if (p.scale != q.scale || p.scaleCustom != q.scaleCustom || p.lut != q.lut || p.fc != q.fc || p.kind != q.kind) return false;
-        if (p.legendOf != q.legendOf || p.hidden != q.hidden) return false;
+        if (p.parent != q.parent || p.hidden != q.hidden || p.anchored != q.anchored) return false;
         if (p.scaleCustom && (p.custom.scaler != q.custom.scaler || !eq(p.custom.antiRing, q.custom.antiRing, 1e-3f) ||
                               !eq(p.custom.sharpen, q.custom.sharpen, 1e-3f)))
             return false;
         for (int k = 0; k < 4; ++k) {
             if (!eq(p.cell[k], q.cell[k], 1e-4f)) return false;
+            if (p.parent && !eq(p.rel[k], q.rel[k], 1e-4f)) return false;
             if (p.cropMode && !eq(p.crop[k], q.crop[k], p.cropMode == 2 ? 0.5f : 1e-4f)) return false;
         }
     }
     return true;
+}
+
+int LayerIndexById(const std::vector<LayerConfig>& layers, int id) {
+    for (int i = 0; i < (int)layers.size(); ++i)
+        if (layers[i].id == id) return i;
+    return -1;
+}
+
+void ComputeRel(LayerConfig& sub, const LayerConfig& o) {
+    const float w = std::max(o.cell[2], 1e-4f), h = std::max(o.cell[3], 1e-4f);
+    sub.rel[0] = (sub.cell[0] - o.cell[0]) / w;
+    sub.rel[1] = (sub.cell[1] - o.cell[1]) / h;
+    sub.rel[2] = std::max(sub.cell[2] / w, 1e-3f);
+    sub.rel[3] = std::max(sub.cell[3] / h, 1e-3f);
+}
+
+bool SyncSubLayers(LayoutConfig& L) {
+    bool changed = false;
+    for (int k = (int)L.layers.size() - 1; k >= 0; --k) {
+        if (!L.layers[k].parent) continue;
+        const int oi = LayerIndexById(L.layers, L.layers[k].parent);
+        const LayerConfig* o = oi >= 0 && L.layers[oi].kind == 0 && !L.layers[oi].parent ? &L.layers[oi] : nullptr;
+        if (!o || (L.layers[k].kind == 1 && o->fc.empty())) {
+            L.layers.erase(L.layers.begin() + k);
+            changed = true;
+        }
+    }
+    for (LayerConfig& s : L.layers) {
+        if (!s.parent) continue;
+        const LayerConfig& o = L.layers[LayerIndexById(L.layers, s.parent)];
+        if (s.input != o.input) { s.input = o.input; changed = true; }
+        if (s.kind == 1 && s.fc != o.fc) { s.fc = o.fc; changed = true; }
+        if (s.rel[2] <= 0 || s.rel[3] <= 0) ComputeRel(s, o);
+        if (s.anchored) {
+            const float c[4] = {o.cell[0] + s.rel[0] * o.cell[2], o.cell[1] + s.rel[1] * o.cell[3], s.rel[2] * o.cell[2],
+                                s.rel[3] * o.cell[3]};
+            for (int k = 0; k < 4; ++k)
+                if (std::fabs(c[k] - s.cell[k]) > 1e-6f) { s.cell[k] = c[k]; changed = true; }
+        }
+    }
+    return changed;
+}
+
+std::vector<int> DrawOrder(const std::vector<LayerConfig>& layers) {
+    std::vector<int> o;
+    std::vector<char> done(layers.size(), 0);
+    for (int i = 0; i < (int)layers.size(); ++i) {
+        if (layers[i].parent) continue;
+        o.push_back(i);
+        done[i] = 1;
+        for (int j = 0; j < (int)layers.size(); ++j)
+            if (layers[j].parent == layers[i].id && !done[j]) { o.push_back(j); done[j] = 1; }
+    }
+    for (int i = 0; i < (int)layers.size(); ++i)
+        if (!done[i]) o.push_back(i);  // subcapa sin su capa (no debería quedar ninguna)
+    return o;
 }
 
 int NextLayerId(const LayoutConfig& L) {

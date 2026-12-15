@@ -22,6 +22,7 @@
 #include <mutex>
 #include <filesystem>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -135,6 +136,7 @@ struct App {
     std::map<int, std::string> fcMeasureMsg;  // por entrada: resultado de la última medida
     bool hasClip = false;        // capa copiada (Ctrl+C), con todo: entrada, posición, recorte, escalado...
     LayerConfig clip;
+    std::vector<LayerConfig> clipKids;  // sus subcapas
     int clipLayoutUid = -1;      // layout del que se copió
     bool showLeft = true, showRight = true;
     std::set<int> editing;       // entradas desplegadas para elegir conector
@@ -270,8 +272,10 @@ static std::vector<LayerDraw> BuildDraws(const std::vector<LayerConfig>& layers,
     std::set<int> hiddenIds;
     for (const LayerConfig& l : layers)
         if (l.hidden) hiddenIds.insert(l.id);
-    for (const LayerConfig& l : layers) {
-        if (l.hidden || (l.legendOf && hiddenIds.count(l.legendOf))) continue;  // deshabilitada (o la capa de su leyenda)
+    for (int li : DrawOrder(layers)) {  // cada capa con sus subcapas delante
+        const LayerConfig& l = layers[li];
+        if (l.hidden || (l.parent && hiddenIds.count(l.parent))) continue;  // deshabilitada (o su capa)
+        if (l.kind == 2) continue;  // scopes: aún no
         auto it = slots.find(l.input);
         int c = -1;
         InputConfig legendIn;  // la leyenda va entera, sin el recorte de la entrada
@@ -825,7 +829,7 @@ static const ImU32 kLayerCol[] = {IM_COL32(86, 170, 255, 255), IM_COL32(255, 166
 static const ImVec4 kGreen(.42f, .85f, .55f, 1), kAmber(.96f, .72f, .32f, 1), kRed(1, .45f, .45f, 1),
     kBlue(.45f, .72f, 1, 1), kAccent(.26f, .52f, 1.0f, 1);
 
-static ImU32 LayerColor(const LayerConfig& l) { return kLayerCol[(l.id + 7) % 8]; }
+static ImU32 LayerColor(const LayerConfig& l) { return kLayerCol[((l.parent ? l.parent : l.id) + 7) % 8]; }  // subcapa: el de su capa
 static ImU32 Alpha(ImU32 c, int a) { return (c & 0x00FFFFFF) | ((ImU32)a << 24); }
 
 // Tamaño general de la interfaz (texto y controles, proporcional). 1,0 = 16 px a 100 %.
@@ -1409,7 +1413,16 @@ static void LeftPanel(std::vector<void*>& refs) {
 }
 
 // ============================================================ editor (centro)
+static std::string SubLayerName(const LayerConfig& l) {
+    if (l.kind == 1) {
+        const FcScale* sc = FcFindScale(g.ui, l.fc);
+        return std::string("Leyenda") + (sc ? " · " + sc->name : std::string());
+    }
+    return "Scope";
+}
+
 static std::string LayerLabel(const LayerConfig& l) {
+    if (l.parent) return "Capa " + std::to_string(l.parent) + " · " + SubLayerName(l);
     if (l.kind == 1) {
         const FcScale* sc = FcFindScale(g.ui, l.fc);
         return "Capa " + std::to_string(l.id) + " · Leyenda" + (sc ? " · " + sc->name : std::string());
@@ -1420,6 +1433,8 @@ static std::string LayerLabel(const LayerConfig& l) {
 }
 
 static void CopyLayer(const LayoutConfig& L, int idx);
+static void SyncLayout(LayoutConfig& L);
+static void DeleteLayer(LayoutConfig& L, int idx);
 static void PasteClip(LayoutConfig& L);
 static void DuplicateLayer(LayoutConfig& L, int idx);
 
@@ -1459,6 +1474,19 @@ static void EditorPanel(std::vector<void*>& refs) {
             b = ImVec2(a.x + l.cell[2] * size.x, a.y + l.cell[3] * size.y);
         };
         ImVec2 m = ImGui::GetMousePos();
+        const std::vector<int> order = DrawOrder(L->layers);  // del fondo al frente
+        auto dashed = [&](ImVec2 a, ImVec2 b, ImU32 col, float th) {  // contorno discontinuo de una subcapa
+            const float d = 6 * g.dpi;
+            auto seg = [&](ImVec2 p, ImVec2 q) {
+                const float len = std::hypot(q.x - p.x, q.y - p.y);
+                for (float t = 0; t < len; t += 2 * d) {
+                    const float t1 = std::min(len, t + d);
+                    dl->AddLine(ImVec2(p.x + (q.x - p.x) * t / len, p.y + (q.y - p.y) * t / len),
+                                ImVec2(p.x + (q.x - p.x) * t1 / len, p.y + (q.y - p.y) * t1 / len), col, th);
+                }
+            };
+            seg(a, ImVec2(b.x, a.y)); seg(ImVec2(b.x, a.y), b); seg(b, ImVec2(a.x, b.y)); seg(ImVec2(a.x, b.y), a);
+        };
         for (int pass = 0; pass < 2; ++pass)  // la seleccionada se dibuja la última, por encima
             for (int i = 0; i < (int)L->layers.size(); ++i) {
                 bool sel = i == g.selLayer;
@@ -1467,7 +1495,7 @@ static void EditorPanel(std::vector<void*>& refs) {
                 ImU32 col = LayerColor(l);
                 ImVec2 a, b;
                 cellRect(l, a, b);
-                if (!SlotHasConnector(l.input)) {
+                if (!SlotHasConnector(l.input) && !l.parent) {
                     dl->AddRectFilled(a, b, Alpha(col, 24));
                     const char* t = g.ui.inputs.count(l.input) ? "sin conector" : "sin entrada";
                     ImVec2 ts = ImGui::CalcTextSize(t);
@@ -1475,14 +1503,17 @@ static void EditorPanel(std::vector<void*>& refs) {
                 }
                 // La seleccionada se marca solo con el borde (con un filo oscuro para que se vea sobre
                 // cualquier imagen) y los tiradores: nada encima de la imagen que cambie su contraste.
-                if (sel) {
+                if (l.parent) {  // subcapa: discontinua
+                    if (sel) dashed(ImVec2(a.x - 1, a.y - 1), ImVec2(b.x + 1, b.y + 1), IM_COL32(0, 0, 0, 200), 4.0f);
+                    dashed(a, b, sel ? col : Alpha(col, 170), sel ? 2.0f : 1.0f);
+                } else if (sel) {
                     dl->AddRect(ImVec2(a.x - 1, a.y - 1), ImVec2(b.x + 1, b.y + 1), IM_COL32(0, 0, 0, 200), 0, 0, 5.0f);
                     dl->AddRect(a, b, col, 0, 0, 2.5f);
                 } else {
                     dl->AddRect(a, b, Alpha(col, 150), 0, 0, 1.0f);
                 }
-                std::string lab = LayerLabel(l);
-                if (l.rotation) lab += "  " + std::to_string(l.rotation) + "°";
+                std::string lab = l.parent ? SubLayerName(l) : LayerLabel(l);
+                if (l.rotation && !l.parent) lab += "  " + std::to_string(l.rotation) + "°";
                 ImVec2 ts = ImGui::CalcTextSize(lab.c_str());
                 dl->PushClipRect(a, b, true);
                 dl->AddRectFilled(ImVec2(a.x + 3, a.y + 3), ImVec2(a.x + 11 + ts.x, a.y + 7 + ts.y), sel ? col : IM_COL32(0, 0, 0, 170), 4);
@@ -1524,10 +1555,10 @@ static void EditorPanel(std::vector<void*>& refs) {
         if (clicked) {
             dragMode = 0;
             if (g.selLayer >= 0) dragMode = edgeMask(L->layers[g.selLayer]);
-            if (!dragMode) {  // la capa de delante bajo el ratón (la última del vector)
+            if (!dragMode) {  // la capa de delante bajo el ratón
                 g.selLayer = -1;
-                for (int i = (int)L->layers.size() - 1; i >= 0; --i)
-                    if (edgeMask(L->layers[i]) == 16) { g.selLayer = i; dragMode = 16; break; }
+                for (int k = (int)order.size() - 1; k >= 0; --k)
+                    if (edgeMask(L->layers[order[k]]) == 16) { g.selLayer = order[k]; dragMode = 16; break; }
             }
             if (g.selLayer >= 0) {
                 memcpy(startCell, L->layers[g.selLayer].cell, sizeof(startCell));
@@ -1537,8 +1568,8 @@ static void EditorPanel(std::vector<void*>& refs) {
         // botón derecho: la capa bajo el ratón (o ninguna) y su menú
         if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             g.selLayer = -1;
-            for (int i = (int)L->layers.size() - 1; i >= 0; --i)
-                if (edgeMask(L->layers[i]) == 16) { g.selLayer = i; break; }
+            for (int k = (int)order.size() - 1; k >= 0; --k)
+                if (edgeMask(L->layers[order[k]]) == 16) { g.selLayer = order[k]; break; }
             ImGui::OpenPopup("##menuCapa");
         }
         if (ImGui::BeginPopup("##menuCapa")) {
@@ -1552,11 +1583,7 @@ static void EditorPanel(std::vector<void*>& refs) {
                 MarkDirty();
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("Borrar", KEY_DEL, false, has)) {
-                L->layers.erase(L->layers.begin() + g.selLayer);
-                g.selLayer = -1;
-                MarkDirty();
-            }
+            if (ImGui::MenuItem("Borrar", KEY_DEL, false, has)) DeleteLayer(*L, g.selLayer);
             ImGui::EndPopup();
         }
         if (active && g.selLayer >= 0 && dragMode && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 1.0f)) {
@@ -1576,10 +1603,16 @@ static void EditorPanel(std::vector<void*>& refs) {
                 if (dragMode & 4) y0 = Snap(std::clamp(y0 + dy, 0.0f, 1.0f));
                 if (dragMode & 8) y1 = Snap(std::clamp(y1 + dy, 0.0f, 1.0f));
             }
-            float* c = L->layers[g.selLayer].cell;
+            LayerConfig& dl0 = L->layers[g.selLayer];
+            float* c = dl0.cell;
             c[0] = std::min(x0, x1); c[1] = std::min(y0, y1);
             c[2] = std::fabs(x1 - x0); c[3] = std::fabs(y1 - y0);
             ClampCell(c);
+            if (dl0.parent) {  // subcapa anclada: su sitio dentro de la capa
+                const int oi = LayerIndexById(L->layers, dl0.parent);
+                if (oi >= 0) ComputeRel(dl0, L->layers[oi]);
+            }
+            SyncLayout(*L);  // las subcapas ancladas siguen a la capa
             MarkDirty();
         }
     }
@@ -2461,27 +2494,22 @@ static void FcScaleCombo(const char* id, LayerConfig& l, const InputConfig& in, 
                  : "La entrada es Rec 709: solo escalas IRE. Las de Stops necesitan la curva log de la cámara: elígela en la entrada.");
 }
 
-// Leyendas creadas desde una capa: siguen su entrada y su escala, y se van con ella (o al quitarle el False Color).
-static void FcSyncLegends(LayoutConfig& L) {
-    for (int k = (int)L.layers.size() - 1; k >= 0; --k) {
-        LayerConfig& lg = L.layers[k];
-        if (lg.kind != 1 || !lg.legendOf) continue;
-        const LayerConfig* owner = nullptr;
-        for (const LayerConfig& o : L.layers)
-            if (o.id == lg.legendOf && o.kind == 0) owner = &o;
-        if (!owner || owner->fc.empty()) {
-            L.layers.erase(L.layers.begin() + k);
-            if (g.selLayer == k) g.selLayer = -1;
-            else if (g.selLayer > k) --g.selLayer;
-            MarkDirty();
-            continue;
-        }
-        if (lg.input != owner->input || lg.fc != owner->fc) {
-            lg.input = owner->input;
-            lg.fc = owner->fc;
-            MarkDirty();
-        }
-    }
+// Subcapas al día (las que se quedan sin su capa se van; las ancladas siguen a su capa). La selección se
+// conserva por id.
+static void SyncLayout(LayoutConfig& L) {
+    const int selId = g.selLayer >= 0 && g.selLayer < (int)L.layers.size() ? L.layers[g.selLayer].id : -1;
+    if (!SyncSubLayers(L)) return;
+    g.selLayer = selId >= 0 ? LayerIndexById(L.layers, selId) : -1;
+    MarkDirty();
+}
+
+// Borra una capa (y sus subcapas).
+static void DeleteLayer(LayoutConfig& L, int idx) {
+    if (idx < 0 || idx >= (int)L.layers.size()) return;
+    L.layers.erase(L.layers.begin() + idx);
+    g.selLayer = -1;
+    SyncSubLayers(L);
+    MarkDirty();
 }
 
 // Vista de la capa: imagen normal o False Color, con su escala.
@@ -2509,21 +2537,19 @@ static void FalseColorSection(LayerConfig& l) {
         int leg = -1;
         if (Lc)
             for (int k = 0; k < (int)Lc->layers.size(); ++k)
-                if (Lc->layers[k].kind == 1 && Lc->layers[k].legendOf == l.id) leg = k;
+                if (Lc->layers[k].kind == 1 && Lc->layers[k].parent == l.id) leg = k;
         bool on = leg >= 0;
         if (Lc && ImGui::Checkbox("Leyenda", &on)) {
             if (on) {
                 LayerConfig lg;
                 lg.kind = 1;
-                lg.legendOf = l.id;
+                lg.parent = l.id;
                 lg.input = l.input;
                 lg.fc = l.fc;
-                lg.cell[0] = l.cell[0];  // una franja abajo de la capa
-                lg.cell[2] = l.cell[2];
-                lg.cell[3] = l.cell[3] * 0.08f;
-                lg.cell[1] = l.cell[1] + l.cell[3] - lg.cell[3];
+                lg.rel[0] = 0; lg.rel[1] = 0.92f; lg.rel[2] = 1; lg.rel[3] = 0.08f;  // una franja abajo de la capa
                 lg.id = NextLayerId(*Lc);
                 Lc->layers.push_back(lg);  // 'l' ya no vale a partir de aquí
+                SyncSubLayers(*Lc);
             } else {
                 Lc->layers.erase(Lc->layers.begin() + leg);
                 if (g.selLayer > leg) --g.selLayer;
@@ -2531,8 +2557,9 @@ static void FalseColorSection(LayerConfig& l) {
             MarkDirty();
             return;
         }
-        Tip("Añade la barra del False Color (colores y Stops o IRE) como una capa delante: se mueve y se escala como "
-            "cualquier capa y sigue a esta (entrada y escala). Se quita al desmarcarlo o al quitar el False Color.");
+        Tip("Añade la barra del False Color (colores y Stops o IRE) como subcapa, delante de esta capa: va anclada a "
+            "ella (se mueve y escala con la capa) y sigue su entrada y su escala. Se puede mover y redimensionar por "
+            "separado. Se quita al desmarcarlo o al quitar el False Color.");
     }
     if (const FcScale* cur = FcFindScale(g.ui, l.fc)) {
         ImGui::Dummy(ImVec2(0, 2));
@@ -3128,17 +3155,28 @@ static void LutSection(LayerConfig& l) {
 }
 
 // ---- copiar, pegar y duplicar capas
+static std::vector<LayerConfig> KidsOf(const LayoutConfig& L, int id) {
+    std::vector<LayerConfig> k;
+    for (const LayerConfig& x : L.layers)
+        if (x.parent == id) k.push_back(x);
+    return k;
+}
+
 static void CopyLayer(const LayoutConfig& L, int idx) {
     if (idx < 0 || idx >= (int)L.layers.size()) return;
     g.clip = L.layers[idx];
+    g.clipKids = g.clip.parent ? std::vector<LayerConfig>() : KidsOf(L, g.clip.id);
     g.hasClip = true;
     g.clipLayoutUid = L.uid;
 }
 
-// Pega delante de las demás. En el mismo layout, un poco desplazada para que se vea que hay dos;
-// en otro layout, en la misma posición. Devuelve el índice de la capa nueva.
-static int PasteLayer(LayoutConfig& L, const LayerConfig& src, bool offset) {
+// Pega delante de las demás, con sus subcapas. En el mismo layout, un poco desplazada para que se vea que hay
+// dos; en otro layout, en la misma posición. Una subcapa solo se pega si su capa está en el layout.
+// Devuelve el índice de la capa nueva (-1 si no se pega).
+static int PasteLayer(LayoutConfig& L, const LayerConfig& src, const std::vector<LayerConfig>& kids, bool offset) {
     LayerConfig l = src;
+    const int owner = l.parent ? LayerIndexById(L.layers, l.parent) : -1;
+    if (l.parent && owner < 0) return -1;
     l.id = NextLayerId(L);
     if (offset) {
         const float d = 0.03f;
@@ -3149,22 +3187,62 @@ static int PasteLayer(LayoutConfig& L, const LayerConfig& src, bool offset) {
             ClampCell(c);
         }
         for (int k = 0; k < 4; ++k) l.cell[k] = c[k];
+        if (l.parent) ComputeRel(l, L.layers[owner]);
     }
     L.layers.push_back(l);
-    return (int)L.layers.size() - 1;
+    for (LayerConfig k : kids) {
+        k.id = NextLayerId(L);
+        k.parent = l.id;
+        if (offset && !k.anchored) {
+            float c[4] = {k.cell[0] + l.cell[0] - src.cell[0], k.cell[1] + l.cell[1] - src.cell[1], k.cell[2], k.cell[3]};
+            ClampCell(c);
+            for (int q = 0; q < 4; ++q) k.cell[q] = c[q];
+        }
+        L.layers.push_back(k);
+    }
+    SyncSubLayers(L);
+    return LayerIndexById(L.layers, l.id);
 }
 
 static void PasteClip(LayoutConfig& L) {
     if (!g.hasClip) return;
-    g.selLayer = PasteLayer(L, g.clip, L.uid == g.clipLayoutUid);
+    const int i = PasteLayer(L, g.clip, g.clipKids, L.uid == g.clipLayoutUid);
+    if (i >= 0) g.selLayer = i;
     MarkDirty();
 }
 
 static void DuplicateLayer(LayoutConfig& L, int idx) {
     if (idx < 0 || idx >= (int)L.layers.size()) return;
-    LayerConfig copy = L.layers[idx];
-    g.selLayer = PasteLayer(L, copy, true);
+    const LayerConfig copy = L.layers[idx];
+    const int i = PasteLayer(L, copy, copy.parent ? std::vector<LayerConfig>() : KidsOf(L, copy.id), true);
+    if (i >= 0) g.selLayer = i;
     MarkDirty();
+}
+
+// Panel de una subcapa (leyenda o scope): anclada o suelta y su sitio.
+static void SubLayerPanel(LayoutConfig& L, LayerConfig& l) {
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LayerColor(l)));
+    Section(LayerLabel(l).c_str());
+    ImGui::PopStyleColor();
+    const int oi = LayerIndexById(L.layers, l.parent);
+    if (ImGui::Checkbox("Anclado a la capa", &l.anchored)) {
+        if (l.anchored && oi >= 0) ComputeRel(l, L.layers[oi]);
+        MarkDirty();
+    }
+    Tip("Anclado: se mueve y escala con su capa. Suelto: se queda donde está aunque la capa se mueva.");
+    ImGui::PushItemWidth(-1);
+    Field("Posición y tamaño  (X, Y, ancho, alto en %)");
+    float pct[4] = {l.cell[0] * 100, l.cell[1] * 100, l.cell[2] * 100, l.cell[3] * 100};
+    if (ImGui::DragFloat4("##posicionSub", pct, 0.1f, 0, 100, "%.1f")) {
+        for (int k = 0; k < 4; ++k) l.cell[k] = pct[k] / 100;
+        ClampCell(l.cell);
+        if (oi >= 0) ComputeRel(l, L.layers[oi]);
+        MarkDirty();
+    }
+    ImGui::PopItemWidth();
+    if (l.kind == 1)
+        Hint(("Sigue la entrada y la escala de la Capa " + std::to_string(l.parent) + ". Se quita desde su False Color.").c_str());
 }
 
 static void RightPanel(std::vector<void*>& refs) {
@@ -3217,21 +3295,23 @@ static void RightPanel(std::vector<void*>& refs) {
     ImGui::EndDisabled();
     if (!CanReset(*L)) Hint("Layout propio sin guardar: pulsa Guardar para tener un punto de restablecer.");
 
-    // ---- capas (la primera de la lista es la de delante)
-    FcSyncLegends(*L);
+    // ---- capas (la primera de la lista es la de delante); bajo cada capa, sus subcapas
+    SyncLayout(*L);
     ImGui::Spacing();
     Section("Capas");
     int n = (int)L->layers.size();
-    // Lista: la primera es la de delante (la última del vector). Arrastrar una capa arriba o abajo
-    // la cambia de orden.
-    for (int d = 0; d < n; ++d) {
-        const int i = n - 1 - d;
+    std::vector<int> top;  // capas (sin subcapas), en orden del vector: la última es la de delante
+    for (int i = 0; i < n; ++i)
+        if (!L->layers[i].parent) top.push_back(i);
+    const int nt = (int)top.size();
+    auto layerRow = [&](int i, bool sub) {
         const LayerConfig& l = L->layers[i];
         ImGui::PushID(l.id);
+        if (sub) ImGui::Indent(ImGui::GetFontSize() * 1.2f);
         {   // ojo: deshabilitar la capa sin borrarla
             LayerConfig& lw = L->layers[i];
             bool vis = !lw.hidden;
-            const char* tipV = "Mostrar u ocultar la capa sin borrarla.";
+            const char* tipV = sub ? "Mostrar u ocultar la subcapa sin borrarla." : "Mostrar u ocultar la capa (y sus subcapas) sin borrarla.";
             if (gIcons) {
                 const float h = ImGui::GetTextLineHeight() + 2;
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
@@ -3248,28 +3328,39 @@ static void RightPanel(std::vector<void*>& refs) {
             if (vis == lw.hidden) { lw.hidden = !vis; MarkDirty(); }
             ImGui::SameLine();
         }
-        ColorDot(LayerColor(l));
-        std::string lab = LayerLabel(l);
+        if (!sub) ColorDot(LayerColor(l));
+        std::string lab = sub ? SubLayerName(l) : LayerLabel(l);
         if (l.hidden) lab += "   · oculta";
-        if (l.rotation) lab += "   " + std::to_string(l.rotation) + "°";
-        if (!l.lut.empty()) lab += "   · LUT";
-        if (l.scaleCustom) lab += "   · escalado propio";
+        if (sub && !l.anchored) lab += "   · suelta";
+        if (!sub && l.rotation) lab += "   " + std::to_string(l.rotation) + "°";
+        if (!sub && !l.lut.empty()) lab += "   · LUT";
+        if (!sub && l.scaleCustom) lab += "   · escalado propio";
         if (ImGui::Selectable(lab.c_str(), i == g.selLayer)) g.selLayer = i;
-        if (ImGui::IsItemActive() && !ImGui::IsItemHovered()) {
+        if (sub) ImGui::Unindent(ImGui::GetFontSize() * 1.2f);
+        ImGui::PopID();
+        return ImGui::IsItemActive() && !ImGui::IsItemHovered();
+    };
+    // Lista: la primera es la de delante. Arrastrar una capa arriba o abajo la cambia de orden (con sus subcapas).
+    for (int d = 0; d < nt; ++d) {
+        const int i = top[nt - 1 - d];
+        const int pid = L->layers[i].id;
+        const bool dragging = layerRow(i, false);
+        if (dragging) {
             const float dy = ImGui::GetMouseDragDelta(0).y;
             const int dd = d + (dy < 0 ? -1 : 1);
-            if (dd >= 0 && dd < n && std::fabs(dy) > 2) {
-                const int j = n - 1 - dd;
+            if (dd >= 0 && dd < nt && std::fabs(dy) > 2) {
+                const int j = top[nt - 1 - dd];
                 std::swap(L->layers[i], L->layers[j]);
                 if (g.selLayer == i) g.selLayer = j;
                 else if (g.selLayer == j) g.selLayer = i;
                 ImGui::ResetMouseDragDelta();
                 MarkDirty();
             }
-        }
-        if (ImGui::IsItemHovered() && !ImGui::IsItemActive())
+        } else if (ImGui::IsItemHovered() && !ImGui::IsItemActive()) {
             ImGui::SetTooltip("Arrastra arriba o abajo para cambiar el orden (la primera queda delante).");
-        ImGui::PopID();
+        }
+        for (int k = n - 1; k >= 0; --k)
+            if (L->layers[k].parent == pid) layerRow(k, true);
     }
     if (n == 0) Hint("Sin capas. Añade una o crea un layout desde una plantilla o rejilla (+ en la barra de arriba).");
     if (IconButton("nuevaCapa", ICON_ADD, "+ Capa", "Añadir una capa delante de las demás")) {
@@ -3287,14 +3378,14 @@ static void RightPanel(std::vector<void*>& refs) {
                    "Duplicar la capa con todos sus ajustes (" KEY_MOD "+D). " KEY_MOD "+C y " KEY_MOD "+V copian y pegan, también en otro layout."))
         DuplicateLayer(*L, g.selLayer);
     ImGui::SameLine();
-    if (IconButton("borrarCapa", ICON_DELETE, "Borrar", "Borrar la capa (" KEY_DEL ")")) {
-        L->layers.erase(L->layers.begin() + g.selLayer);
-        g.selLayer = -1;
-        MarkDirty();
-    }
+    if (IconButton("borrarCapa", ICON_DELETE, "Borrar", "Borrar la capa y sus subcapas (" KEY_DEL ")")) DeleteLayer(*L, g.selLayer);
     ImGui::EndDisabled();
 
     // ---- capa seleccionada
+    if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size() && L->layers[g.selLayer].parent) {
+        SubLayerPanel(*L, L->layers[g.selLayer]);
+        return;
+    }
     if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) {
         LayerConfig& l = L->layers[g.selLayer];
         ImGui::Spacing();
@@ -4345,15 +4436,43 @@ static void RunRenderChecks(SelfTest& st) {
                 own.fc = "rotato";
                 lg.id = 2;
                 lg.kind = 1;
-                lg.legendOf = 1;
+                lg.parent = 1;
                 S.layers = {own, lg};
-                const int keepSel = g.selLayer;
-                FcSyncLegends(S);
+                SyncSubLayers(S);
                 const bool kept = S.layers.size() == 2 && S.layers[1].fc == "rotato";
                 S.layers[0].fc.clear();
-                FcSyncLegends(S);
-                g.selLayer = keepSel;
+                SyncSubLayers(S);
                 st.Check(none0 && kept && S.layers.size() == 1, "Capas: ocultar no dibuja la capa; la leyenda sigue a su capa y se va con su False Color");
+            }
+            {   // subcapas: ancladas a su capa (se mueven y escalan con ella), delante de ella al dibujar, sueltas se quedan
+                LayoutConfig S;
+                LayerConfig own, other, lg, sc;
+                own.id = 1; own.fc = "rotato";
+                own.cell[0] = 0.5f; own.cell[1] = 0; own.cell[2] = 0.5f; own.cell[3] = 0.5f;
+                other.id = 2;
+                lg.id = 3; lg.kind = 1; lg.parent = 1;
+                lg.rel[0] = 0; lg.rel[1] = 0.9f; lg.rel[2] = 1; lg.rel[3] = 0.1f;
+                sc.id = 4; sc.kind = 2; sc.parent = 1; sc.anchored = false;
+                sc.cell[0] = 0.1f; sc.cell[1] = 0.1f; sc.cell[2] = 0.2f; sc.cell[3] = 0.2f;
+                S.layers = {lg, own, sc, other};  // orden del vector: la subcapa delante de su capa da igual
+                SyncSubLayers(S);
+                const LayerConfig& L3 = S.layers[LayerIndexById(S.layers, 3)];
+                bool ok = std::fabs(L3.cell[0] - 0.5f) < 1e-5f && std::fabs(L3.cell[1] - 0.45f) < 1e-5f &&
+                          std::fabs(L3.cell[2] - 0.5f) < 1e-5f && std::fabs(L3.cell[3] - 0.05f) < 1e-5f;
+                S.layers[LayerIndexById(S.layers, 1)].cell[0] = 0;  // se mueve la capa a la izquierda y se agranda
+                S.layers[LayerIndexById(S.layers, 1)].cell[2] = 1;
+                SyncSubLayers(S);
+                const LayerConfig& L3b = S.layers[LayerIndexById(S.layers, 3)];
+                const LayerConfig& L4 = S.layers[LayerIndexById(S.layers, 4)];
+                ok = ok && std::fabs(L3b.cell[0]) < 1e-5f && std::fabs(L3b.cell[2] - 1) < 1e-5f && std::fabs(L4.cell[0] - 0.1f) < 1e-5f;
+                const std::vector<int> o = DrawOrder(S.layers);  // own, sus subcapas (lg, sc), other
+                std::vector<int> ids;
+                for (int k : o) ids.push_back(S.layers[k].id);
+                ok = ok && ids == std::vector<int>({1, 3, 4, 2});
+                S.layers.erase(S.layers.begin() + LayerIndexById(S.layers, 1));  // borrar la capa se lleva sus subcapas
+                SyncSubLayers(S);
+                ok = ok && S.layers.size() == 1 && S.layers[0].id == 2;
+                st.Check(ok, "Subcapas: ancladas siguen a su capa, sueltas se quedan, se dibujan delante de ella y se van con ella");
             }
             viewOk = !d.empty() && g.comp->RenderView(d, 2560, 720) && g.comp->ViewNativeTexture() != nullptr;
         }
@@ -4894,6 +5013,18 @@ static void RunRenderChecks(SelfTest& st) {
         a.layouts[1].layers[0].custom.scaler = 1;
         a.layouts[1].layers[0].custom.sharpen = 0.15f;
         a.extWindows = {{a.layouts[0].name, true}, {a.layouts[1].name, false}};
+        {   // subcapas: una leyenda anclada y un scope suelto en la capa de delante del primer layout
+            LayoutConfig& L0 = a.layouts[0];
+            L0.layers.back().fc = "rotato";
+            LayerConfig lg, sc;
+            lg.kind = 1; lg.parent = L0.layers.back().id; lg.id = NextLayerId(L0);
+            lg.rel[0] = 0.1f; lg.rel[1] = 0.8f; lg.rel[2] = 0.8f; lg.rel[3] = 0.15f;
+            L0.layers.push_back(lg);
+            sc.kind = 2; sc.parent = lg.parent; sc.id = NextLayerId(L0); sc.anchored = false;
+            sc.cell[0] = 0.6f; sc.cell[1] = 0.6f; sc.cell[2] = 0.3f; sc.cell[3] = 0.3f;
+            L0.layers.push_back(sc);
+            SyncSubLayers(L0);
+        }
         std::string err2;
         bool ok = SaveConfig(p, a) && LoadConfig(p, b, err2);
         const ScalePreset* bu = ok ? FindScalePreset(b, "u1") : nullptr;
@@ -4905,8 +5036,35 @@ static void RunRenderChecks(SelfTest& st) {
                     b.extWindows[0].layout == a.layouts[0].name && b.extWindows[0].open && !b.extWindows[1].open &&
                     b.extWindows[1].layout == a.layouts[1].name;
         for (size_t i = 0; same && i < a.layouts.size(); ++i) same = SameLayers(a.layouts[i].layers, b.layouts[i].layers);
-        st.Check(same, ok ? "configuración: guardar y leer conserva layouts, plantillas, recortes, presets de escalado y ventanas virtuales"
+        st.Check(same, ok ? "configuración: guardar y leer conserva layouts, plantillas, recortes, presets de escalado, subcapas y ventanas virtuales"
                           : ("configuración: error al leer: " + err2).c_str());
+        {   // versión anterior: la leyenda era una capa con legendof=N y su propia celda: pasa a subcapa anclada en su sitio
+            std::string txt, err3;
+            if (FILE* f = plat::OpenFile(p, "rb")) {
+                char bf[4096];
+                size_t r;
+                while ((r = fread(bf, 1, sizeof(bf), f)) > 0) txt.append(bf, r);
+                fclose(f);
+            }
+            std::string old;
+            std::istringstream ls(txt);
+            std::string line;
+            while (std::getline(ls, line)) {
+                size_t q;
+                if ((q = line.find(" parent=")) != std::string::npos) line.replace(q, 8, " legendof=");
+                if ((q = line.find(" rel=")) != std::string::npos) line.erase(q, line.find(' ', q + 1) == std::string::npos ? std::string::npos : line.find(' ', q + 1) - q);
+                old += line + "\n";
+            }
+            const std::string p2 = st.dir + "/config_antigua.ini";
+            AppConfig c2;
+            bool ok2 = WriteTextFile(p2, old) && LoadConfig(p2, c2, err3) && !c2.layouts.empty();
+            const LayerConfig* leg = nullptr;
+            if (ok2)
+                for (const LayerConfig& x : c2.layouts[0].layers)
+                    if (x.kind == 1 && x.parent) leg = &x;
+            ok2 = ok2 && leg && leg->anchored && std::fabs(leg->rel[0] - 0.1f) < 1e-3f && std::fabs(leg->rel[3] - 0.15f) < 1e-3f;
+            st.Check(ok2, ("configuración anterior: la leyenda (legendof) pasa a subcapa anclada en el mismo sitio " + err3).c_str());
+        }
     }
 
     float cell[4] = {1.4f, -0.3f, 0.5f, 0.5f};
@@ -5105,13 +5263,13 @@ int RotatoMain(int argc, char** argv) {
                 g.ui.inputs[0].curve = kCurveLogC4;
                 g.ui.inputs[0].ei = 800;
                 g.ui.layouts[sc.layout].layers[sc.sel].fc = "rotato";
-                LayerConfig lg;  // y la leyenda como capa, abajo
+                LayerConfig lg;  // y la leyenda como subcapa, abajo
                 lg.kind = 1;
-                lg.input = 0;
-                lg.fc = "rotato";
-                lg.cell[0] = 0.05f; lg.cell[1] = 0.9f; lg.cell[2] = 0.9f; lg.cell[3] = 0.08f;
+                lg.parent = g.ui.layouts[sc.layout].layers[sc.sel].id;
+                lg.rel[0] = 0.05f; lg.rel[1] = 0.88f; lg.rel[2] = 0.9f; lg.rel[3] = 0.1f;
                 lg.id = NextLayerId(g.ui.layouts[sc.layout]);
                 g.ui.layouts[sc.layout].layers.push_back(lg);
+                SyncSubLayers(g.ui.layouts[sc.layout]);
                 g.editing.insert(0);
                 FcOpenEditor("rotato", 0, g.ui.layouts[sc.layout].layers[sc.sel].id);
                 g.fcSel = 10;
@@ -5166,11 +5324,8 @@ int RotatoMain(int argc, char** argv) {
                 if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_1 + k), false) && k < (int)g.ui.layouts.size()) SelectLayout(k);
             LayoutConfig* L = CurrentLayout();
             if (L && g.selLayer >= 0 && g.selLayer < (int)L->layers.size() &&
-                (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false))) {
-                L->layers.erase(L->layers.begin() + g.selLayer);
-                g.selLayer = -1;
-                MarkDirty();
-            }
+                (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false)))
+                DeleteLayer(*L, g.selLayer);
             // Copiar, pegar y duplicar capas (Ctrl en Windows, Cmd en Mac)
             if (L && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_C)) CopyLayer(*L, g.selLayer);
             if (L && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_V)) PasteClip(*L);

@@ -109,9 +109,15 @@ struct LayerConfig {
     std::string lut;               // LUT de la biblioteca ("l1"...), vacío = sin LUT
     std::string fc;                // escala de falso color ("rotato"...), vacío = imagen normal
     // 0 = imagen de la entrada; 1 = leyenda del falso color (barra con los colores y los diafragmas de la
-    // escala 'fc', con la curva y el quemado de la entrada 'input').
+    // escala 'fc', con la curva y el quemado de la entrada 'input'); 2 = scope.
     int kind = 0;
-    int legendOf = 0;              // leyenda creada desde la capa con este id: la sigue (entrada y escala) y se va con ella
+    // Subcapa: pertenece a la capa con este id (0 = capa normal). Sigue su entrada (y su escala, la leyenda),
+    // se dibuja delante de ella y se va con ella.
+    int parent = 0;
+    // Anclada: su sitio es 'rel' (x y w h dentro de la celda de su capa, 0..1) y se mueve y escala con la capa.
+    // rel[2] < 0: aún sin calcular (se saca de 'cell' la primera vez).
+    bool anchored = true;
+    float rel[4] = {0, 0, -1, -1};
     bool hidden = false;           // capa deshabilitada (no se dibuja, pero no se borra)
 };
 
@@ -202,6 +208,17 @@ struct LayerPlacement {
     float zoom;      // cuánto se amplía (>1) o reduce (<1) la imagen, media de los dos ejes
     int rotation;
 };
+
+// Subcapas: quita las que se han quedado sin su capa (o la leyenda de una capa sin False Color), les pasa la
+// entrada (y la escala, a la leyenda) de su capa y coloca las ancladas dentro de la celda de su capa.
+// Devuelve true si ha cambiado algo.
+bool SyncSubLayers(LayoutConfig& L);
+// Índice de la capa con este id (-1 si no está).
+int LayerIndexById(const std::vector<LayerConfig>& layers, int id);
+// Orden de dibujo, del fondo al frente: cada capa seguida de sus subcapas (delante de ella).
+std::vector<int> DrawOrder(const std::vector<LayerConfig>& layers);
+// 'rel' a partir de la celda de la subcapa y la de su capa.
+void ComputeRel(LayerConfig& sub, const LayerConfig& owner);
 
 bool PlaceLayer(const LayerConfig& layer, const InputConfig& input,
                 int srcW, int srcH, int outW, int outH, LayerPlacement& out);
