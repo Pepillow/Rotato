@@ -1893,12 +1893,13 @@ static bool LutInUse(const std::string& id) {
 }
 
 // La biblioteca guarda las LUTs elegidas, la última al final (la lista enseña las 4 últimas). Las que ninguna
-// capa usa y no están entre las 8 últimas se olvidan (el archivo no se toca).
+// capa usa y no están entre las 4 últimas se olvidan (el archivo no se toca).
+static bool gKeepAllLuts = false;  // solo en las autopruebas, que cargan varias seguidas sin ponerlas en capas
 static void RemoveLut(const std::string& id);
 static void PruneLuts(const std::string& keep) {
     const int n = (int)g.ui.luts.size();
     std::vector<std::string> drop;
-    for (int k = 0; k < n - 8; ++k) {
+    for (int k = 0; !gKeepAllLuts && k < n - 4; ++k) {
         const LutEntry& e = g.ui.luts[k];
         if (e.id != keep && !LutInUse(e.id)) drop.push_back(e.id);
     }
@@ -4619,6 +4620,7 @@ static void RunRenderChecks(SelfTest& st) {
             o[0] = o[1] = o[2] = y;
         }));
         const std::string pGam = write("gamma.cube", cube(65, [](const float* i, float* o) { for (int k = 0; k < 3; ++k) o[k] = std::pow(i[k], 1 / 2.4f); }));
+        gKeepAllLuts = true;
         const std::string idId = AddLut(pId), idInv = AddLut(pInv), idRed = AddLut(pRed), idGray = AddLut(pGray), idGam = AddLut(pGam);
         auto handle = [&](const std::string& id) {
             std::lock_guard<std::mutex> lk(g.gpu);
@@ -4720,6 +4722,17 @@ static void RunRenderChecks(SelfTest& st) {
         st.Check(g.ui.layouts[0].layers[0].lut.empty() && !FindLut(idRed) && handle(idRed) < 0,
                  "LUT: quitarlo de la biblioteca lo quita de las capas y de la GPU");
         for (const std::string& id : {idId, idInv, idGray, idGam}) RemoveLut(id);
+        gKeepAllLuts = false;
+        {   // la biblioteca se queda en las 4 últimas elegidas (más las que usen las capas)
+            for (const std::string& pp : {pId, pInv, pRed, pGray, pGam}) AddLut(pp);
+            size_t unusedOld = 0;
+            for (size_t k = 0; k + 4 < g.ui.luts.size(); ++k) unusedOld += !LutInUse(g.ui.luts[k].id);
+            const bool last = !g.ui.luts.empty() && g.ui.luts.back().path == pGam;
+            st.Check(unusedOld == 0 && last, "LUT: la lista guarda las 4 últimas elegidas y las que usan las capas");
+            for (const std::string& pp : {pId, pInv, pRed, pGray, pGam})
+                for (const LutEntry& e : std::vector<LutEntry>(g.ui.luts))
+                    if (e.path == pp && !LutInUse(e.id)) RemoveLut(e.id);
+        }
     }
 
     // Buscar tarjetas sin drivers instalados (como en este equipo) no debe fallar.
