@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
 
@@ -245,6 +246,14 @@ void SetNoDialogs(bool on) { gNoDialogs = on; }
 void ShowError(const std::string& msg) {
     if (gNoDialogs) { fprintf(stderr, "%s\n", msg.c_str()); return; }
     MessageBoxW(gHwnd, Wide(msg).c_str(), L"Rotato", MB_ICONERROR);
+}
+
+void OpenFolder(const std::string& path) {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    std::wstring w(n > 0 ? n : 1, L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &w[0], n);
+    CreateDirectoryW(w.c_str(), nullptr);
+    ShellExecuteW(nullptr, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 std::string ChooseFile(const char* title, const char* filterName, const char* ext) {

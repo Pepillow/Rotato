@@ -22,6 +22,7 @@ void SetNoDialogs(bool on);                 // autoprueba: sin ventanas modales
 void ShowError(const std::string& msg);
 // Diálogo de abrir archivo; "" si se cancela. 'ext' sin punto ("cube").
 std::string ChooseFile(const char* title, const char* filterName, const char* ext);
+void OpenFolder(const std::string& path);  // en el Explorador o el Finder
 // Diálogo de guardar; "" si se cancela. Añade la extensión si falta.
 std::string ChooseSaveFile(const char* title, const char* filterName, const char* ext, const std::string& defaultName);
 // Vigilante: segunda copia sin ventana que, si Rotato muere sin cerrar, deja la salida en negro.

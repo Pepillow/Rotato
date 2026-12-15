@@ -1881,9 +1881,41 @@ static const LutEntry* FindLut(const std::string& id) {
 }
 
 // Añade un .cube a la biblioteca (si ya estaba, lo reutiliza y lo vuelve a leer). Devuelve su id.
+static bool LutInUse(const std::string& id) {
+    auto uses = [&](const std::vector<LayerConfig>& ls) {
+        return std::any_of(ls.begin(), ls.end(), [&](const LayerConfig& l) { return l.lut == id; });
+    };
+    for (const LayoutConfig& L : g.ui.layouts)
+        if (uses(L.layers) || uses(L.saved)) return true;
+    for (const LayoutConfig& L : g.ui.templates)
+        if (uses(L.layers) || uses(L.saved)) return true;
+    return false;
+}
+
+// La biblioteca guarda las LUTs elegidas, la última al final (la lista enseña las 4 últimas). Las que ninguna
+// capa usa y no están entre las 8 últimas se olvidan (el archivo no se toca).
+static void RemoveLut(const std::string& id);
+static void PruneLuts(const std::string& keep) {
+    const int n = (int)g.ui.luts.size();
+    std::vector<std::string> drop;
+    for (int k = 0; k < n - 8; ++k) {
+        const LutEntry& e = g.ui.luts[k];
+        if (e.id != keep && !LutInUse(e.id)) drop.push_back(e.id);
+    }
+    for (const std::string& id : drop) RemoveLut(id);  // ninguna capa la usa: solo se libera
+}
+
 static std::string AddLut(const std::string& path) {
-    for (const LutEntry& e : g.ui.luts)
-        if (e.path == path) { LoadLutEntry(e); return e.id; }
+    for (size_t k = 0; k < g.ui.luts.size(); ++k)
+        if (g.ui.luts[k].path == path) {
+            const LutEntry e = g.ui.luts[k];
+            g.ui.luts.erase(g.ui.luts.begin() + k);  // pasa al final: la más reciente
+            g.ui.luts.push_back(e);
+            LoadLutEntry(e);
+            PruneLuts(e.id);
+            MarkDirty();
+            return e.id;
+        }
     LutEntry e;
     for (int n = 1;; ++n) {
         e.id = "l" + std::to_string(n);
@@ -1892,6 +1924,7 @@ static std::string AddLut(const std::string& path) {
     e.path = path;
     g.ui.luts.push_back(e);
     LoadLutEntry(e);
+    PruneLuts(e.id);
     MarkDirty();
     return e.id;
 }
@@ -2209,7 +2242,7 @@ static void LogMeasure(const InputConfig& ic, int slot, const char* what, double
     InputConfig pub = ic;  // valor publicado en ese EI (sin medidas)
     pub.measures.clear();
     const FcLimits P = FcInputLimits(pub);
-    const bool clip = what[0] == 'q';
+    const bool clip = what[0] == 's';
     const double pubV = clip ? (P.clipFrom == 1 ? P.clipV : -1) : (P.floorFrom == 1 ? P.floorV : -1);
     const double code = ic.fullLevels ? v * 1023.0 : 64.0 + v * 876.0;
     auto n = [](double x, int d) {  // con coma decimal, como lo abre Excel en español
@@ -2219,7 +2252,7 @@ static void LogMeasure(const InputConfig& ic, int slot, const char* what, double
         return r;
     };
     fprintf(f, "%s;%s;%s;%s;%d;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%dx%d;%s;%s\r\n", date, SlotName(slot).c_str(), FcCurveName(ic.curve),
-            cam.name, ic.ei, FcModeActive(ic) ? cam.mode : "-", ic.fullLevels ? "Full" : "Legal", clip ? "quemado" : "ruido",
+            cam.name, ic.ei, FcModeActive(ic) ? cam.mode : "-", ic.fullLevels ? "Full" : "Legal", clip ? "saturacion" : "umbral",
             n(v * 100, 2).c_str(), n(code, 1).c_str(), n(ch ? ch[0] * 100 : -1e9, 2).c_str(), n(ch ? ch[1] * 100 : -1e9, 2).c_str(),
             n(ch ? ch[2] * 100 : -1e9, 2).c_str(), n(FcStopsAt(ic.curve, ic.ei, ic.fullLevels, v), 2).c_str(),
             n(pubV >= 0 ? FcStopsAt(ic.curve, ic.ei, ic.fullLevels, pubV) : -1e9, 2).c_str(), w, h, n(st.fps, 3).c_str(),
@@ -2317,15 +2350,21 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
     };
     const std::string clipT = L.clipFrom ? stopsAt(L.clipV) : "sin medir";
     const std::string floorT = L.floorV >= 0 ? stopsAt(L.floorV) : "sin medir";
+    std::string range;
+    if (L.clipFrom && L.floorV >= 0)  // rango dinámico de este EI: de la saturación al umbral
+        range = "  ·  Rango " + Num(std::round((FcStopsAt(ic.curve, ic.ei, ic.fullLevels, L.clipV) -
+                                                 FcStopsAt(ic.curve, ic.ei, ic.fullLevels, L.floorV)) * 10) / 10.0, 1) + " Stops";
     const bool warn = L.clipFrom == 0 || L.clipFromEi;
-    Wrapped(warn ? kAmber : ImGui::GetStyle().Colors[ImGuiCol_TextDisabled], "Quemado %s  ·  Ruido %s", clipT.c_str(), floorT.c_str());
+    Wrapped(warn ? kAmber : ImGui::GetStyle().Colors[ImGuiCol_TextDisabled], "Saturación %s  ·  Umbral %s%s", clipT.c_str(),
+            floorT.c_str(), range.c_str());
     if (ImGui::IsItemHovered()) {
-        std::string t = "Stops sobre el gris medio.\nQuemado: " +
+        std::string t = "Stops sobre y bajo el gris medio.\nSaturación (saturated signal, donde quema el sensor): " +
                         (L.clipFrom ? "señal " + Num(L.clipV * 100, 1) + " %, " + source(L.clipFrom, L.clipFromEi)
-                                    : std::string("sin medir: el aviso de quemado no salta hasta que lo midas")) +
-                        "\nRuido de fondo: " +
+                                    : std::string("sin medir: el aviso de quemado no salta hasta que la midas")) +
+                        "\nUmbral de sensibilidad (sensitivity threshold, donde el ruido tapa la imagen): " +
                         (L.floorV >= 0 ? "señal " + Num(L.floorV * 100, 1) + " %, " + source(L.floorFrom, L.floorFromEi)
-                                       : std::string("sin medir"));
+                                       : std::string("sin medir")) +
+                        (range.empty() ? std::string() : "\nRango dinámico de este EI: la suma de los dos. Cambia con el EI.");
         if (camera.note) t += std::string("\n\n") + camera.note;
         ImGui::SetTooltip("%s", t.c_str());
     }
@@ -2339,37 +2378,37 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
             fh = h;
             r = floor ? FcMeasureFloor(p, w, h, rb, fmt, ic.fullLevels) : FcMeasureClip(p, w, h, rb, fmt, ic.fullLevels, ch);
         });
-        if (r >= 0) LogMeasure(ic, s, floor ? "ruido" : "quemado", r, floor ? nullptr : ch, fw, fh, g.conns[c].cap->GetStatus());
+        if (r >= 0) LogMeasure(ic, s, floor ? "umbral" : "saturacion", r, floor ? nullptr : ch, fw, fh, g.conns[c].cap->GetStatus());
         return r;
     };
     const std::string forEi = pickEi ? " a EI " + std::to_string(ic.ei) + (L.modeOn ? " (" + std::string(camera.mode) + ")" : "") : "";
     ImGui::BeginDisabled(!live);
-    if (ImGui::SmallButton("Medir quemado")) {
+    if (ImGui::SmallButton("Medir saturación")) {
         const double r = measure(false);
-        if (r < 0) g.fcMeasureMsg[s] = "No hay nada quemado en cuadro.";
+        if (r < 0) g.fcMeasureMsg[s] = "No hay nada saturado en cuadro.";
         else {
             FcMeasure& m = FcCurrentMeasureRef(ic);
             m.clipV = (float)r;
             for (int k = 0; k < 3; ++k) m.clipCh[k] = (float)ch[k];
-            g.fcMeasureMsg[s] = "Quemado" + forEi + ": " + stopsAt(r) + ".";
+            g.fcMeasureMsg[s] = "Saturación" + forEi + ": " + stopsAt(r) + ".";
             MarkDirty();
         }
     }
     Tip(("Antes, pon aquí el EI" + std::string(camera.mode ? " y el modo" : "") +
-         " de la cámara. Con algo muy quemado en cuadro (sin óptica y mucha luz, o una fuente directa), pulsa: Rotato toma el "
+         " de la cámara. Saturación: con algo muy quemado en cuadro (sin óptica y mucha luz, o una fuente directa), pulsa: Rotato toma el "
          "último fotograma y busca, en cada canal, el nivel donde se amontonan los píxeles. Se guarda" + forEi +
          " y se apunta en \"Mediciones False Color.csv\" en la carpeta de ajustes.").c_str());
     ImGui::SameLine();
-    if (ImGui::SmallButton("Medir ruido")) {
+    if (ImGui::SmallButton("Medir umbral")) {
         const double r = measure(true);
         if (r < 0) g.fcMeasureMsg[s] = "No se pudo medir.";
         else {
             FcCurrentMeasureRef(ic).floorV = (float)r;
-            g.fcMeasureMsg[s] = "Ruido" + forEi + ": " + stopsAt(r) + ".";
+            g.fcMeasureMsg[s] = "Umbral" + forEi + ": " + stopsAt(r) + ".";
             MarkDirty();
         }
     }
-    Tip(("Con la tapa puesta, pulsa: Rotato toma el nivel por debajo del cual queda el 99,5 % del ruido. Se guarda" + forEi + ".")
+    Tip(("Umbral de sensibilidad: con la tapa puesta, pulsa. Rotato toma el nivel por debajo del cual queda el 99,5 % del ruido. Se guarda" + forEi + ".")
             .c_str());
     ImGui::EndDisabled();
     const FcMeasure* cur = FcCurrentMeasure(ic);
@@ -3011,22 +3050,25 @@ static void FalseColorEditor() {
 
 static void LutSection(LayerConfig& l) {
     Field("LUT");
-    const float rb = (gIcons ? ImGui::GetFrameHeight() : ImGui::CalcTextSize("Refrescar").x + ImGui::GetStyle().FramePadding.x * 2) +
-                     ImGui::GetStyle().ItemSpacing.x;
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - rb);
+    ImGui::SetNextItemWidth(-1);
     {
         const float cw = ImGui::GetContentRegionAvail().x;
         ImGui::SetNextWindowSizeConstraints(ImVec2(cw, 0), ImVec2(cw, FLT_MAX));
     }
     if (ImGui::BeginCombo("##lut", l.lut.empty() ? "Sin LUT" : LutLabel(l.lut).c_str())) {
         if (ImGui::Selectable("Sin LUT", l.lut.empty())) { l.lut.clear(); MarkDirty(); }
-        if (!g.ui.luts.empty()) ImGui::Separator();
+        if (ImGui::IsWindowAppearing()) gLutTree = ScanLutTree(UserLutFolder());  // la carpeta, leída al abrir la lista
+        // recientes: las 4 últimas elegidas (la más reciente arriba)
+        std::vector<const LutEntry*> recent;
+        for (auto it = g.ui.luts.rbegin(); it != g.ui.luts.rend() && recent.size() < 4; ++it) recent.push_back(&*it);
+        if (!recent.empty()) ImGui::Separator();
         std::string toRemove;
-        for (const LutEntry& e : g.ui.luts) {
+        for (const LutEntry* ep : recent) {
+            const LutEntry& e = *ep;
             ImGui::PushID(e.id.c_str());
             const float xw = ImGui::GetFrameHeight();
             if (ImGui::Selectable(LutLabel(e.id).c_str(), l.lut == e.id, 0, ImVec2(ImGui::GetContentRegionAvail().x - xw - 4, 0))) {
-                l.lut = e.id;
+                l.lut = AddLut(e.path);  // pasa a ser la más reciente
                 MarkDirty();
             }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", e.path.c_str());
@@ -3036,7 +3078,6 @@ static void LutSection(LayerConfig& l) {
         }
         if (!toRemove.empty()) RemoveLut(toRemove);
         ImGui::Separator();
-        if (!gLutTreeScanned) { gLutTree = ScanLutTree(UserLutFolder()); gLutTreeScanned = true; }
         // carpetas como submenús con su nombre, y los .cube sueltos de la carpeta de LUTs debajo
         std::function<void(const LutDir&)> tree = [&](const LutDir& d) {
             for (const auto& [name, sub] : d.dirs)
@@ -3061,12 +3102,8 @@ static void LutSection(LayerConfig& l) {
         "con interpolación tetraédrica y sin retraso. Varias capas de la misma entrada pueden llevar LUTs distintos. "
         "Los .cube suelen esperar la señal en rango completo (0-1): así trabaja Rotato una vez leída la entrada con su "
         "ajuste de niveles.");
-    ImGui::SameLine();
-    if (IconButton("refrescarLuts", ICON_RESET, "Refrescar",
-                   "Vuelve a leer la carpeta de LUTs: para que salgan los .cube y carpetas que acabas de copiar.")) {
-        gLutTree = ScanLutTree(UserLutFolder());
-        gLutTreeScanned = true;
-    }
+    if (ImGui::SmallButton("Abrir carpeta de LUTs")) plat::OpenFolder(UserLutFolder());
+    Tip("Abre la carpeta de LUTs (las de fabricante y las tuyas). Lo que copies ahí sale en la lista al volver a abrirla.");
     if (!l.lut.empty()) {
         const LutEntry* e = FindLut(l.lut);
         std::string info, err;
@@ -4135,6 +4172,12 @@ static void RunRenderChecks(SelfTest& st) {
             c3.measures[FcMeasureKey(800, false)].floorV = 0.1f;
             st.Check(b.clipFromEi == 800 && std::fabs(b.clipV - 0.9) < 1e-6 && own.clipFromEi == 0 && FcInputLimits(c3).floorV < 0,
                      "False Color: EI sin medir usa la medida de la ISO nativa (avisando); LogC3 no");
+        }
+        {   // cámaras por nombre: VENICE y VENICE 2 6K son la misma entrada (mismo sensor)
+            const int a = FcCameraIndex(kCurveSLog3, "Sony VENICE"), b = FcCameraIndex(kCurveSLog3, "Sony VENICE 2 6K");
+            const int fx6 = FcCameraIndex(kCurveSLog3, "Sony FX6");
+            st.Check(a >= 0 && a == b && fx6 > 0 && FcCameras(kCurveSLog3)[fx6].nativeOff[1] == 12800,
+                     "False Color: VENICE y VENICE 2 6K comparten entrada (y medidas); las cámaras se buscan por su nombre");
         }
         // ALEXA 35 Enhanced Sensitivity: misma curva y mismo quemado; el ruido publicado deja de valer
         {

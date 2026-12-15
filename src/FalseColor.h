@@ -47,6 +47,7 @@ struct FcCamera {
 };
 const std::vector<FcCamera>& FcCameras(int curve);
 const FcCamera& FcCameraOf(const InputConfig& in);
+int FcCameraIndex(int curve, const std::string& name);  // -1 si no está
 bool FcModeActive(const InputConfig& in);   // el modo está marcado, la cámara lo tiene y el EI lo admite
 bool FcIsNativeEI(const InputConfig& in, int ei);
 // Medida de la entrada para su EI y modo actuales (nullptr si no hay), y para escribirla.

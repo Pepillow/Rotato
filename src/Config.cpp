@@ -150,6 +150,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             else if (key == "curve") in.curve = FcCurveFromKey(Lower(val));
             else if (key == "ei") in.ei = std::max(1, atoi(val.c_str()));
             else if (key == "cam") in.camera = std::max(0, atoi(val.c_str()));
+            else if (key == "camera_name") in.cameraName = val;
             else if (key == "camera") in.camera = -1 - std::max(0, atoi(val.c_str()));  // versión anterior, ver abajo
             else if (key == "boost") in.mode = atoi(val.c_str()) != 0;
             else if (key == "clip_boost") in.measures[FcMeasureKey(in.ei, true)].clipV = (float)atof(val.c_str());
@@ -265,6 +266,11 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             const bool hadGeneric = in.curve == kCurveSLog3 || in.curve == kCurveVLog || in.curve == kCurveDLog || in.curve == kCurveFLog2;
             in.camera = std::max(0, hadGeneric ? n - 1 : n);
         }
+    for (auto& [id, in] : c.inputs)
+        if (!in.cameraName.empty()) {
+            in.camera = std::max(0, FcCameraIndex(in.curve, in.cameraName));
+            in.cameraName.clear();
+        }
     for (FcScale& fs : c.fcScales) FcSortBands(fs);
     c.luts.erase(std::remove_if(c.luts.begin(), c.luts.end(), [](const LutEntry& e2) { return e2.id.empty() || e2.path.empty(); }),
                  c.luts.end());
@@ -372,7 +378,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (!in.name.empty()) fprintf(f, "name = %s\n", in.name.c_str());
         fprintf(f, "crop = %.5f %.5f %.5f %.5f\nlevels = %s\ncurve = %s\nei = %d\n", in.crop[0], in.crop[1], in.crop[2],
                 in.crop[3], in.fullLevels ? "full" : "video", FcCurveKey(in.curve), in.ei);
-        if (in.camera > 0) fprintf(f, "cam = %d\n", in.camera);
+        if (!FcCameras(in.curve).empty() && FcCameraOf(in).name[0]) fprintf(f, "camera_name = %s\n", FcCameraOf(in).name);
         if (in.mode) fprintf(f, "mode = 1\n");
         for (auto& [k, m] : in.measures) {
             if (m.clipV < 0 && m.floorV < 0) continue;

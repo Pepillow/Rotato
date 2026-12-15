@@ -140,6 +140,14 @@ void ShowError(const std::string& msg) {
     }
 }
 
+void OpenFolder(const std::string& path) {
+    @autoreleasepool {
+        NSString* p = [NSString stringWithUTF8String:path.c_str()];
+        [[NSFileManager defaultManager] createDirectoryAtPath:p withIntermediateDirectories:YES attributes:nil error:nil];
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:p isDirectory:YES]];
+    }
+}
+
 std::string ChooseFile(const char* title, const char*, const char* ext) {
     @autoreleasepool {
         NSOpenPanel* p = [NSOpenPanel openPanel];

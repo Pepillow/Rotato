@@ -28,6 +28,7 @@ struct InputConfig {
     // Enhanced Sensitivity en ALEXA 35). Las medidas se guardan por EI y modo.
     int curve = 0;
     int camera = 0;
+    std::string cameraName;  // solo al leer: la cámara se guarda por su nombre
     int ei = 800;
     bool mode = false;
     std::map<std::string, FcMeasure> measures;

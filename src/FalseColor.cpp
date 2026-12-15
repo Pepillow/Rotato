@@ -125,7 +125,7 @@ const std::vector<FcCamera>& FcCameras(int c) {
         const std::vector<int> gen = GenericEIs();
         // Curvas sin cámaras con datos: una entrada sin nombre (no se muestra el desplegable de cámara).
         for (int k = 1; k < kCurveCount; ++k) table[k] = {{"", gen, {}, {}, nullptr, 0, 0,
-                                                           "Sin datos publicados de quemado: mídelo en la entrada."}};
+                                                           "Sin datos publicados de saturación: mídela en la entrada."}};
         {
             std::vector<int> e;
             for (auto& p : kLogC3) e.push_back(p.ei);
@@ -144,19 +144,20 @@ const std::vector<FcCamera>& FcCameras(int c) {
         table[kCurveDLog].clear();
         table[kCurveFLog2].clear();
         // Sony: todas usan la misma curva S-Log3; cambian el sensor (quemado, sin publicar) y las ISO nativas.
-        table[kCurveSLog3].push_back({"Sony VENICE", gen, {500, 2500}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
-        table[kCurveSLog3].push_back({"Sony VENICE 2 8K", gen, {800, 3200}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
-        table[kCurveSLog3].push_back({"Sony VENICE 2 6K", gen, {500, 2500}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
-        table[kCurveSLog3].push_back({"Sony BURANO", gen, {800, 3200}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
-        table[kCurveSLog3].push_back({"Sony FX9", gen, {800, 4000}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
-        table[kCurveSLog3].push_back({"Sony FX6", gen, {800, 12800}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
+        // VENICE y VENICE 2 6K llevan el mismo sensor: una sola entrada (comparten las medidas)
+        table[kCurveSLog3].push_back({"Sony VENICE / VENICE 2 6K", gen, {500, 2500}, {}, nullptr, 0, 0,
+                                      "Mismo sensor en las dos. Sin datos publicados de saturación: mídela."});
+        table[kCurveSLog3].push_back({"Sony VENICE 2 8K", gen, {800, 3200}, {}, nullptr, 0, 0, "Sin datos publicados de saturación: mídela."});
+        table[kCurveSLog3].push_back({"Sony BURANO", gen, {800, 3200}, {}, nullptr, 0, 0, "Sin datos publicados de saturación: mídela."});
+        table[kCurveSLog3].push_back({"Sony FX9", gen, {800, 4000}, {}, nullptr, 0, 0, "Sin datos publicados de saturación: mídela."});
+        table[kCurveSLog3].push_back({"Sony FX6", gen, {800, 12800}, {}, nullptr, 0, 0, "Sin datos publicados de saturación: mídela."});
         table[kCurveSLog3].push_back({"Sony FX5", gen, {800, 4000, 12800}, {800}, "Dual Gain", 1, 3200,
-                                      "Sin datos publicados de quemado: mídelo, con y sin Dual Gain. Con Dual Gain la base es 800 "
+                                      "Sin datos publicados de saturación: mídela, con y sin Dual Gain. Con Dual Gain la base es 800 "
                                       "y el EI llega como mucho a 3200."});
-        table[kCurveSLog3].push_back({"Sony FX3", gen, {800, 12800}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
-        table[kCurveSLog3].push_back({"Sony FX30", gen, {800, 2500}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
+        table[kCurveSLog3].push_back({"Sony FX3", gen, {800, 12800}, {}, nullptr, 0, 0, "Sin datos publicados de saturación: mídela."});
+        table[kCurveSLog3].push_back({"Sony FX30", gen, {800, 2500}, {}, nullptr, 0, 0, "Sin datos publicados de saturación: mídela."});
         table[kCurveVLog].push_back({"Panasonic", gen, {}, {}, "DR Expansion / Boost", 0, 0,
-                                     "Sin datos publicados de quemado: mídelo (con y sin Dynamic Range Boost si la cámara lo tiene)."});
+                                     "Sin datos publicados de saturación: mídela (con y sin Dynamic Range Boost si la cámara lo tiene)."});
         {
             std::vector<int> e;
             for (auto& p : kX9) e.push_back(p.ei);
@@ -170,22 +171,31 @@ const std::vector<FcCamera>& FcCameras(int c) {
         }
         // Cámaras que usan la curva pero no están en la lista
         for (int k : {(int)kCurveLogC4, (int)kCurveSLog3, (int)kCurveDLog, (int)kCurveFLog2})
-            table[k].push_back({"Otra cámara", gen, {}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo en la entrada."});
+            table[k].push_back({"Otra cámara", gen, {}, {}, nullptr, 0, 0, "Sin datos publicados de saturación: mídela en la entrada."});
         // GoPro: la ISO es ganancia, la curva es la misma: no se elige EI.
         table[kCurveGPLog] = {{"", {}, {}, {}, nullptr, 0, 0,
                                "Curva de GoPro (base 400), con el gris donde lo pone la LUT \"GoPro GP-Log to Rec709 2EV\" (+2 EV, señal "
-                               "49 %, expuesto 2 Stops por debajo para ganar altas luces). La señal al 100 % está a +4,5 Stops del gris. El quemado no está publicado: mídelo."}};
+                               "49 %, expuesto 2 Stops por debajo para ganar altas luces). La señal al 100 % está a +4,5 Stops del gris. La saturación no está publicada: mídela."}};
         table[kCurveProtune] = {{"", {}, {}, {}, nullptr, 0, 0,
                                  "Curva de GoPro (base 113), con el gris donde lo pone la LUT \"GoPro Protune Flat to Rec709 2EV\" (señal "
                                  "38 %, expuesto 2 Stops por debajo para ganar altas luces). La señal al 100 % está a +4,5 Stops "
-                                 "del gris. El quemado no está publicado: mídelo."}};
+                                 "del gris. La saturación no está publicada: mídela."}};
         table[kCurveGPLog2] = {{"", {}, {}, {}, nullptr, 0, 0,
                                 "GP-Log2 llega como mucho a +4,3 Stops sobre el gris (señal 100 %); el quemado del sensor "
                                 "no está publicado: mídelo."}};
         table[kCurveFLog2].push_back({"Fujifilm GFX ETERNA 55", gen, {800, 3200}, {}, nullptr, 0, 0,
-                                      "Sin datos publicados de quemado: mídelo."});
+                                      "Sin datos publicados de saturación: mídela."});
     }
     return c > 0 && c < kCurveCount ? table[c] : none;
+}
+
+int FcCameraIndex(int curve, const std::string& name) {
+    const std::vector<FcCamera>& v = FcCameras(curve);
+    for (int k = 0; k < (int)v.size(); ++k)
+        if (name == v[k].name) return k;
+    // nombres de versiones anteriores
+    if (name == "Sony VENICE" || name == "Sony VENICE 2 6K") return FcCameraIndex(curve, "Sony VENICE / VENICE 2 6K");
+    return -1;
 }
 
 const FcCamera& FcCameraOf(const InputConfig& in) {
