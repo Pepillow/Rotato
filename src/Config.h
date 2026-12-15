@@ -146,6 +146,7 @@ struct LayerConfig {
     ScopeConfig scope;             // kind == 2
     bool scopeHiRes = false;       // sus scopes (o este, si es una capa de scope) a resolución completa
     bool gamut = false;            // aviso de fuera de gamut: rayas sobre lo que se sale de 0-100 %
+    std::vector<float> pins;       // marcadores fijos: pares u v en la imagen de la entrada (0..1), hasta 8
 };
 
 struct ExtWindowConfig {

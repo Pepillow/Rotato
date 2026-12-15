@@ -108,6 +108,12 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
                 err = "posición de subcapa mal formada: " + tok;
                 return false;
             }
+        } else if (tok.rfind("pin=", 0) == 0) {
+            float u = 0, v = 0;
+            if (sscanf(tok.c_str() + 4, "%f,%f", &u, &v) == 2 && l.pins.size() < 16) {
+                l.pins.push_back(std::clamp(u, 0.0f, 1.0f));
+                l.pins.push_back(std::clamp(v, 0.0f, 1.0f));
+            }
         } else if (tok == "gamut") {
             l.gamut = true;
         } else if (tok == "scopehires") {
@@ -475,6 +481,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (l.fcAfterLut) fprintf(f, " fcafterlut");
         if (l.scopeHiRes) fprintf(f, " scopehires");
         if (l.gamut) fprintf(f, " gamut");
+        for (size_t k = 0; k + 1 < l.pins.size(); k += 2) fprintf(f, " pin=%.5f,%.5f", l.pins[k], l.pins[k + 1]);
         if (l.kind == 1) fprintf(f, " legend");
         if (l.kind == 2) fprintf(f, " scope=%s", ScopeText(l.scope).c_str());
         if (l.parent) {
@@ -550,7 +557,7 @@ bool SameLayers(const std::vector<LayerConfig>& a, const std::vector<LayerConfig
         if (p.scale != q.scale || p.scaleCustom != q.scaleCustom || p.lut != q.lut || p.fc != q.fc || p.kind != q.kind) return false;
         if (p.kind == 2 && !SameScope(p.scope, q.scope)) return false;
         if (p.parent != q.parent || p.hidden != q.hidden || p.anchored != q.anchored || p.fcAfterLut != q.fcAfterLut ||
-            p.scopeHiRes != q.scopeHiRes || p.gamut != q.gamut)
+            p.scopeHiRes != q.scopeHiRes || p.gamut != q.gamut || p.pins != q.pins)
             return false;
         if (p.scaleCustom && (p.custom.scaler != q.custom.scaler || !eq(p.custom.antiRing, q.custom.antiRing, 1e-3f) ||
                               !eq(p.custom.sharpen, q.custom.sharpen, 1e-3f)))

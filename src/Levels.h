@@ -168,3 +168,44 @@ inline FrameLevels AnalyzeFrame(const uint8_t* p, int w, int h, int rb, int fmt)
 }
 inline int GuessLevels(const uint8_t* p, int w, int h, int rb, int fmt) { return AnalyzeFrame(p, w, h, rb, fmt).levels; }
 inline int GuessRgbLevels(const uint8_t* p, int w, int h, int rb) { return GuessLevels(p, w, h, rb, 2); }
+
+// Códigos de 10 bits (R G B y la luma Y) de un píxel del cuadro, para el cuentagotas y los marcadores.
+// En YUV, el RGB es Rec.709 en códigos (Vídeo: 64-940 en los dos lados).
+inline bool SampleCodes(const uint8_t* p, int w, int h, int rb, int fmt, int x, int y, float rgb[3], float& luma) {
+    if (!p || x < 0 || y < 0 || x >= w || y >= h) return false;
+    const uint8_t* row = p + (size_t)y * rb;
+    auto be32 = [](const uint8_t* q) { return (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3]; };
+    auto le32 = [](const uint8_t* q) { return (uint32_t)q[3] << 24 | (uint32_t)q[2] << 16 | (uint32_t)q[1] << 8 | q[0]; };
+    if (fmt == 2 || fmt == 3) {
+        uint32_t v = be32(row + (size_t)x * 4);
+        if (fmt == 3) v >>= 2;
+        rgb[0] = (float)(v >> 20 & 1023);
+        rgb[1] = (float)(v >> 10 & 1023);
+        rgb[2] = (float)(v & 1023);
+        luma = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
+        return true;
+    }
+    float Y, cb, cr;
+    if (fmt == 1) {  // v210: 6 píxeles cada 16 bytes
+        const uint8_t* q = row + (size_t)(x / 6) * 16;
+        const uint32_t w0 = le32(q), w1 = le32(q + 4), w2 = le32(q + 8), w3 = le32(q + 12);
+        const uint32_t Ys[6] = {w0 >> 10 & 1023, w1 & 1023, w1 >> 20 & 1023, w2 >> 10 & 1023, w3 & 1023, w3 >> 20 & 1023};
+        const uint32_t Cb[3] = {w0 & 1023, w1 >> 10 & 1023, w2 >> 20 & 1023};
+        const uint32_t Cr[3] = {w0 >> 20 & 1023, w2 & 1023, w3 >> 10 & 1023};
+        Y = (float)Ys[x % 6];
+        cb = (float)Cb[(x % 6) / 2];
+        cr = (float)Cr[(x % 6) / 2];
+    } else {  // UYVY 8 bits
+        const uint8_t* q = row + (size_t)(x / 2) * 4;
+        Y = q[x % 2 ? 3 : 1] * 4.0f;
+        cb = q[0] * 4.0f;
+        cr = q[2] * 4.0f;
+    }
+    const float k = 876.0f / 896.0f;  // de excursión de croma a la de luma
+    const float pb = (cb - 512) * k, pr = (cr - 512) * k;
+    rgb[0] = Y + 1.5748f * pr;
+    rgb[1] = Y - 0.1873f * pb - 0.4681f * pr;
+    rgb[2] = Y + 1.8556f * pb;
+    luma = Y;
+    return true;
+}

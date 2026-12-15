@@ -160,7 +160,22 @@ struct App {
     float canvas[4] = {0, 0, 0, 0};  // lienzo en pantalla (x y w h), para soltar archivos encima
     std::string fileMsg;             // resultado de añadir un archivo
     bool fileMsgErr = false;
+    std::atomic<int> soloId{0};      // modo solo: id de la capa que llena la salida (0 = todas)
 } g;
+
+// Modo solo: la capa (con su leyenda) ocupando toda la salida. Si ya no existe, todas.
+static std::vector<LayerConfig> SoloLayers(const std::vector<LayerConfig>& layers, int id) {
+    const int i = id ? LayerIndexById(layers, id) : -1;
+    if (i < 0 || layers[i].parent) return layers;
+    std::vector<LayerConfig> v{layers[i]};
+    LayerConfig& s = v[0];
+    s.cell[0] = s.cell[1] = 0;
+    s.cell[2] = s.cell[3] = 1;
+    s.hidden = false;
+    for (const LayerConfig& k : layers)
+        if (k.parent == id) v.push_back(k);
+    return v;
+}
 
 // Carta de prueba UYVY: degradado de color por entrada, bloque rojo arriba a la
 // izquierda, verde arriba a la derecha, flecha blanca hacia arriba y tantas barras
@@ -479,7 +494,7 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
     {
         std::lock_guard<std::mutex> lk(g.state);
         for (auto& [c, in] : g.caps) { in->Retain(); caps.push_back({c, in}); }
-        if (g.layout >= 0 && g.layout < (int)g.cfg.layouts.size()) layers = g.cfg.layouts[g.layout].layers;
+        if (g.layout >= 0 && g.layout < (int)g.cfg.layouts.size()) layers = SoloLayers(g.cfg.layouts[g.layout].layers, g.soloId);
         slots = g.cfg.inputs;
         presets.scalePresets = g.cfg.scalePresets;
         presets.fcScales = g.cfg.fcScales;
@@ -984,9 +999,11 @@ static bool gIcons = false;            // fuente de iconos de Windows (Segoe MDL
 #ifdef __APPLE__
 #define KEY_MOD "Cmd"
 #define KEY_DEL "Borrar"
+#define KEY_ALT "Option"
 #else
 #define KEY_MOD "Ctrl"
 #define KEY_DEL "Supr"
+#define KEY_ALT "Alt"
 #endif
 #define ICON_SAVE "\xee\x9d\x8e"     // E74E
 #define ICON_RESET "\xee\x9c\xac"    // E72C
@@ -1718,6 +1735,134 @@ static void CropSection(LayerConfig& l, std::vector<void*>& refs);
 static void PasteClip(LayoutConfig& L);
 static void DuplicateLayer(LayoutConfig& L, int idx);
 
+
+// ============================================================ cuentagotas y marcadores
+static int gSoloLayout = -1;  // layout en el que se entró en modo solo
+
+// Códigos de 10 bits de un punto (u v, 0..1) de la imagen de una entrada, del último cuadro que ha llegado.
+static bool SampleInput(int input, float u, float v, float rgb[3], float& y, bool& full) {
+    auto it = g.ui.inputs.find(input);
+    if (it == g.ui.inputs.end()) return false;
+    const int dev = it->second.device;
+    if (dev < 0 || dev >= (int)g.conns.size() || !g.conns[dev].cap) return false;
+    full = it->second.fullLevels;
+    bool ok = false;
+    g.conns[dev].cap->WithLatestFrame(0, [&](const uint8_t* p, int w, int h, int rb, bool, int fmt) {
+        ok = SampleCodes(p, w, h, rb, fmt, std::clamp((int)(u * w), 0, w - 1), std::clamp((int)(v * h), 0, h - 1), rgb, y);
+    });
+    return ok;
+}
+
+// Dónde va la imagen de una capa en la salida (con la señal que llega ahora).
+static bool PlaceForView(const LayerConfig& l, LayerPlacement& pl, int ow, int oh) {
+    auto it = g.ui.inputs.find(l.input);
+    if (it == g.ui.inputs.end() || it->second.device < 0) return false;
+    int sw = 0, sh = 0;
+    {
+        std::lock_guard<std::mutex> lk(g.gpu);
+        g.comp->InputSize(it->second.device, sw, sh);
+    }
+    return sw && PlaceLayer(l, it->second, sw, sh, ow, oh, pl);
+}
+
+// Punto de la imagen de la entrada (u v) -> punto de la salida en píxeles, y al revés (false si cae fuera).
+static ImVec2 SrcToOut(const LayerPlacement& pl, float u, float v) {
+    const float s = (u - pl.crop[0]) / pl.crop[2], t = (v - pl.crop[1]) / pl.crop[3];
+    float x = s, y = t;
+    if (pl.rotation == 90) { x = 1 - t; y = s; }
+    else if (pl.rotation == 180) { x = 1 - s; y = 1 - t; }
+    else if (pl.rotation == 270) { x = t; y = 1 - s; }
+    return ImVec2(pl.dest[0] + x * pl.dest[2], pl.dest[1] + y * pl.dest[3]);
+}
+static bool OutToSrc(const LayerPlacement& pl, float ox, float oy, float& u, float& v) {
+    const float x = (ox - pl.dest[0]) / pl.dest[2], y = (oy - pl.dest[1]) / pl.dest[3];
+    if (x < 0 || y < 0 || x >= 1 || y >= 1) return false;
+    float s = x, t = y;
+    if (pl.rotation == 90) { s = y; t = 1 - x; }
+    else if (pl.rotation == 180) { s = 1 - x; t = 1 - y; }
+    else if (pl.rotation == 270) { s = 1 - y; t = x; }
+    u = pl.crop[0] + s * pl.crop[2];
+    v = pl.crop[1] + t * pl.crop[3];
+    return true;
+}
+
+// Texto del valor: los tres canales en códigos de 10 bits y la luma en %.
+static std::string PinText(const float rgb[3], float y, bool full) {
+    const float ire = full ? y / 1023.0f * 100 : (y - 64) / 876.0f * 100;
+    char b[96];
+    snprintf(b, sizeof(b), "R %d  G %d  B %d\nY %.0f %%", (int)std::lround(rgb[0]), (int)std::lround(rgb[1]),
+             (int)std::lround(rgb[2]), ire);
+    return b;
+}
+
+// Marcadores de las capas a la vista y cuentagotas con Alt (Option). Alt+clic deja un marcador fijo.
+// Devuelve true si el clic era para un marcador.
+static bool PinsOverlay(LayoutConfig& L, const std::vector<LayerConfig>& view, ImVec2 p0, ImVec2 size, int ow, int oh,
+                        bool hovered, bool clicked, ImDrawList* dl) {
+    auto toCanvas = [&](ImVec2 o) { return ImVec2(p0.x + o.x / ow * size.x, p0.y + o.y / oh * size.y); };
+    auto label = [&](ImVec2 c, const std::string& head, const std::string& txt, ImU32 col) {
+        const std::string all = head + txt;
+        const ImVec2 ts = ImGui::CalcTextSize(all.c_str());
+        ImVec2 a(c.x + 9 * g.dpi, c.y + 6 * g.dpi);
+        if (a.x + ts.x + 8 > p0.x + size.x) a.x = c.x - 9 * g.dpi - ts.x - 8;
+        if (a.y + ts.y + 6 > p0.y + size.y) a.y = c.y - 6 * g.dpi - ts.y - 6;
+        dl->AddRectFilled(a, ImVec2(a.x + ts.x + 8, a.y + ts.y + 6), IM_COL32(0, 0, 0, 190), 4);
+        dl->AddText(ImVec2(a.x + 4, a.y + 3), col, all.c_str());
+    };
+    auto cross = [&](ImVec2 c, ImU32 col) {
+        const float r = 6 * g.dpi;
+        for (int k = 0; k < 2; ++k) {
+            const ImU32 cc = k ? col : IM_COL32(0, 0, 0, 220);
+            const float th = k ? 1.5f : 3.5f;
+            dl->AddLine(ImVec2(c.x - r, c.y), ImVec2(c.x - 2, c.y), cc, th);
+            dl->AddLine(ImVec2(c.x + 2, c.y), ImVec2(c.x + r, c.y), cc, th);
+            dl->AddLine(ImVec2(c.x, c.y - r), ImVec2(c.x, c.y - 2), cc, th);
+            dl->AddLine(ImVec2(c.x, c.y + 2), ImVec2(c.x, c.y + r), cc, th);
+        }
+    };
+    for (const LayerConfig& l : view) {  // marcadores fijos
+        if (l.kind != 0 || l.parent || l.hidden || l.pins.empty()) continue;
+        LayerPlacement pl;
+        if (!PlaceForView(l, pl, ow, oh)) continue;
+        for (size_t k = 0; k + 1 < l.pins.size(); k += 2) {
+            const ImVec2 c = toCanvas(SrcToOut(pl, l.pins[k], l.pins[k + 1]));
+            cross(c, IM_COL32(255, 220, 60, 255));
+            float rgb[3], y;
+            bool full = false;
+            const std::string head = std::to_string(k / 2 + 1) + "  ";
+            label(c, head, SampleInput(l.input, l.pins[k], l.pins[k + 1], rgb, y, full) ? PinText(rgb, y, full) : "sin señal",
+                  IM_COL32(255, 220, 60, 255));
+        }
+    }
+    if (!hovered || !ImGui::GetIO().KeyAlt) return false;
+    const ImVec2 m = ImGui::GetMousePos();
+    const float ox = (m.x - p0.x) / size.x * ow, oy = (m.y - p0.y) / size.y * oh;
+    const std::vector<int> order = DrawOrder(view);
+    for (int k = (int)order.size() - 1; k >= 0; --k) {  // la imagen de delante bajo el ratón
+        const LayerConfig& l = view[order[k]];
+        if (l.kind != 0 || l.parent || l.hidden) continue;
+        LayerPlacement pl;
+        float u, v;
+        if (!PlaceForView(l, pl, ow, oh) || !OutToSrc(pl, ox, oy, u, v)) continue;
+        ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+        cross(m, IM_COL32(255, 255, 255, 255));
+        float rgb[3], y;
+        bool full = false;
+        label(m, "", SampleInput(l.input, u, v, rgb, y, full) ? PinText(rgb, y, full) : "sin señal", IM_COL32(255, 255, 255, 255));
+        if (clicked) {
+            const int ri = LayerIndexById(L.layers, l.id);
+            if (ri >= 0 && L.layers[ri].pins.size() < 16) {
+                L.layers[ri].pins.push_back(u);
+                L.layers[ri].pins.push_back(v);
+                MarkDirty();
+            }
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 static void EditorPanel(std::vector<void*>& refs) {
     void* srv = nullptr;
     int ow, oh;
@@ -1748,6 +1893,23 @@ static void EditorPanel(std::vector<void*>& refs) {
     dl->PushClipRect(p0, ImVec2(p0.x + size.x, p0.y + size.y), true);
 
     LayoutConfig* L = CurrentLayout();
+    if (g.soloId && (g.uiLayout != gSoloLayout || !L || LayerIndexById(L->layers, g.soloId) < 0)) g.soloId = 0;
+    if (L) {  // marcadores y cuentagotas (Alt), sobre lo que se ve: todas las capas o la del modo solo
+        const int solo = g.soloId;
+        if (PinsOverlay(*L, solo ? SoloLayers(L->layers, solo) : L->layers, p0, size, ow, oh, hovered, clicked, dl)) {
+            ImGui::ClearActiveID();
+            clicked = active = false;
+        }
+    }
+    if (L && g.soloId) {  // modo solo: la capa llena la salida; doble clic o Esc para volver
+        const std::string t = "Solo: " + LayerLabel(L->layers[LayerIndexById(L->layers, g.soloId)]) + "   ·   doble clic o Esc para volver";
+        const ImVec2 ts = ImGui::CalcTextSize(t.c_str());
+        const ImVec2 a(p0.x + (size.x - ts.x) / 2 - 8, p0.y + 8);
+        dl->AddRectFilled(a, ImVec2(a.x + ts.x + 16, a.y + ts.y + 8), IM_COL32(0, 0, 0, 190), 5);
+        dl->AddText(ImVec2(a.x + 8, a.y + 4), IM_COL32(255, 255, 255, 230), t.c_str());
+        if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !ImGui::GetIO().KeyAlt) g.soloId = 0;
+        L = nullptr;  // en modo solo no se mueve ni se redimensiona nada
+    }
     if (L) {
         if (g.selLayer >= (int)L->layers.size()) g.selLayer = -1;
         auto cellRect = [&](const LayerConfig& l, ImVec2& a, ImVec2& b) {
@@ -1886,6 +2048,12 @@ static void EditorPanel(std::vector<void*>& refs) {
                 startMouse = m;
             }
         }
+        // doble clic: la capa (o la de su leyenda) llena la salida
+        if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && g.selLayer >= 0 && !ImGui::GetIO().KeyAlt) {
+            const LayerConfig& sl = L->layers[g.selLayer];
+            g.soloId = sl.parent ? sl.parent : sl.id;
+            gSoloLayout = g.uiLayout;
+        }
         // botón derecho: la capa bajo el ratón (o ninguna) y su menú
         if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             g.selLayer = -1;
@@ -1941,6 +2109,15 @@ static void EditorPanel(std::vector<void*>& refs) {
                 MarkDirty();
             }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reparte las capas por el lienzo y las mantiene repartidas al añadir o quitar.");
+            if (has && ImGui::MenuItem("Ver solo esta capa", "doble clic")) {
+                const LayerConfig& sl = L->layers[g.selLayer];
+                g.soloId = sl.parent ? sl.parent : sl.id;
+                gSoloLayout = g.uiLayout;
+            }
+            if (has && !L->layers[g.selLayer].pins.empty() && ImGui::MenuItem("Quitar los marcadores")) {
+                L->layers[g.selLayer].pins.clear();
+                MarkDirty();
+            }
             if (has && ImGui::MenuItem(L->layers[g.selLayer].hidden ? "Mostrar" : "Ocultar")) {
                 L->layers[g.selLayer].hidden = !L->layers[g.selLayer].hidden;
                 MarkDirty();
@@ -2011,7 +2188,7 @@ static void EditorPanel(std::vector<void*>& refs) {
     std::string info = std::to_string(ow) + "×" + std::to_string(oh);
     float iw = ImGui::CalcTextSize(info.c_str()).x;
     {  // atajos, solo si caben sin pisar la resolución
-        const char* longH = "Clic: seleccionar  ·  Arrastrar: mover  ·  Bordes: tamaño  ·  " KEY_MOD "+C/V/D: copiar, pegar, duplicar  ·  " KEY_DEL ": borrar  ·  1-9: layout";
+        const char* longH = "Clic: seleccionar  ·  Arrastrar: mover  ·  Doble clic: solo  ·  " KEY_ALT ": cuentagotas  ·  " KEY_MOD "+C/V/D  ·  " KEY_DEL ": borrar  ·  1-9: layout";
         const char* shortH = KEY_DEL ": borrar  ·  1-9: layout";
         ImGui::SameLine();
         float room = (p0.x + size.x - iw - 20) - ImGui::GetCursorScreenPos().x;
@@ -4104,6 +4281,21 @@ static void RightPanel(std::vector<void*>& refs) {
             if (ImGui::Checkbox("Aviso de fuera de gamut", &L->layers[g.selLayer].gamut)) MarkDirty();
             Tip("Raya en magenta lo que pasa del 100 % (código 940) y en azul lo que baja del 0 % (código 64), en la imagen "
                 "tal como sale: con su LUT o su False Color.");
+            LayerConfig& lp = L->layers[g.selLayer];
+            ImGui::Spacing();
+            const int np = (int)lp.pins.size() / 2;
+            if (np) {
+                ImGui::TextDisabled("%d marcador%s", np, np == 1 ? "" : "es");
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Quitar##pins")) {
+                    lp.pins.clear();
+                    MarkDirty();
+                }
+            } else {
+                ImGui::TextDisabled("Sin marcadores");
+            }
+            Tip(KEY_ALT " sobre la imagen: cuentagotas con los códigos de 10 bits de R, G y B y la luma en %, de la señal de "
+                "la entrada (sin LUT). " KEY_ALT "+clic deja un marcador fijo con su valor (hasta 8).");
         }
         ImGui::Spacing();
         if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) ScaleSection(L->layers[g.selLayer]);
@@ -4599,6 +4791,44 @@ static void RunRenderChecks(SelfTest& st) {
         st.Check(s100 < 1e-4f && s097 < 0.01f && s070 > s097 && s070 < red && std::fabs(s003 - red) < 1e-4f && s120 > 0 && s120 < amp &&
                      std::fabs(s300 - amp) < 1e-4f,
                  what);
+    }
+    {   // cuentagotas: lectura de un píxel en v210 y r210, y del lienzo a la imagen con giro y recorte
+        const int w = 12;
+        uint16_t Y[w], cb[w / 2], cr[w / 2];
+        for (int i = 0; i < w; ++i) Y[i] = (uint16_t)(100 + i * 50);
+        for (int i = 0; i < w / 2; ++i) { cb[i] = (uint16_t)(512 + i); cr[i] = 512; }
+        uint8_t line[64] = {};
+        PackV210Line(Y, cb, cr, w, line);
+        bool okv = true;
+        for (int x = 0; x < w; ++x) {
+            float rgb[3], yy;
+            okv = okv && SampleCodes(line, w, 1, 64, 1, x, 0, rgb, yy) && yy == Y[x] && std::fabs(rgb[2] - (Y[x] + 1.8556f * (x / 2) * 876.0f / 896.0f)) < 0.01f;
+        }
+        const uint32_t px = 900u << 20 | 500u << 10 | 70u;
+        const uint8_t r210[4] = {(uint8_t)(px >> 24), (uint8_t)(px >> 16), (uint8_t)(px >> 8), (uint8_t)px};
+        float rgb[3], yy;
+        const bool okr = SampleCodes(r210, 1, 1, 4, 2, 0, 0, rgb, yy) && rgb[0] == 900 && rgb[1] == 500 && rgb[2] == 70;
+        bool okm = true;
+        for (int rot : {0, 90, 180, 270}) {
+            LayerPlacement pl{{100, 50, 400, 300}, {0.1f, 0.2f, 0.5f, 0.6f}, {1, 1}, 1, rot};
+            float u, v;
+            const ImVec2 o = SrcToOut(pl, 0.3f, 0.65f);
+            okm = okm && OutToSrc(pl, o.x, o.y, u, v) && std::fabs(u - 0.3f) < 1e-4f && std::fabs(v - 0.65f) < 1e-4f;
+        }
+        LayerConfig lp;
+        lp.pins = {0.25f, 0.5f, 0.75f, 0.125f};
+        LayoutConfig Lp;
+        Lp.layers = {lp};
+        AppConfig cp;
+        cp.layouts = {Lp};
+        const std::string tmp = (fsys::temp_directory_path() / "rotato_pins.ini").string();
+        std::string err;
+        AppConfig rd;
+        const bool okc = SaveConfig(tmp, cp) && LoadConfig(tmp, rd, err) && rd.layouts.size() == 1 && rd.layouts[0].layers.size() == 1 &&
+                         rd.layouts[0].layers[0].pins == lp.pins;
+        char what[160];
+        snprintf(what, sizeof(what), "cuentagotas: v210 %d, r210 %d, lienzo-imagen con giro %d, marcadores guardados %d", okv, okr, okm, okc);
+        st.Check(okv && okr && okm && okc, what);
     }
 
     LayoutConfig lc;
@@ -6300,6 +6530,7 @@ int RotatoMain(int argc, char** argv) {
                     it->second.device < (int)g.conns.size() && g.conns[it->second.device].cap)
                     if (IFilePlayer* pl = dynamic_cast<IFilePlayer*>(g.conns[it->second.device].cap)) pl->SetPlaying(!pl->Playing());
             }
+            if (g.soloId && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) g.soloId = 0;  // salir del modo solo
             // Flechas arriba y abajo: la capa anterior o siguiente de la lista
             if (L && !L->layers.empty() && (ImGui::IsKeyPressed(ImGuiKey_UpArrow) || ImGui::IsKeyPressed(ImGuiKey_DownArrow))) {
                 const std::vector<int> rows = ListOrder(*L);
