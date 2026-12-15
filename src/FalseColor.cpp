@@ -38,6 +38,7 @@ const CurveDef kCurves[kCurveCount] = {
     {"flog2", "Fujifilm F-Log2 / F-Log2 C"},
     {"gplog2", "GoPro GP-Log2"},
     {"gplog", "GoPro GP-Log (HERO)"},
+    {"protune", "GoPro Protune Flat (HERO)"},
 };
 
 // ARRI LogC3 (SUP 3.x, "Linear Scene Exposure Factor"): cut, a, b, c, d, e, f por EI.
@@ -162,8 +163,11 @@ const std::vector<FcCamera>& FcCameras(int c) {
         for (int k : {(int)kCurveLogC4, (int)kCurveSLog3, (int)kCurveDLog, (int)kCurveFLog2})
             table[k].push_back({"Otra cámara", gen, {}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo en la entrada."});
         table[kCurveGPLog] = {{"", gen, {}, {}, nullptr, 0, 0,
-                               "Curva reconstruida por la comunidad (no la publica GoPro). La posición del gris es la de "
-                               "GP-Log2 (sin confirmar): compruébala con una carta de gris. El quemado no está publicado: mídelo."}};
+                               "Curva reconstruida por la comunidad (no la publica GoPro), con el gris donde lo ponen sus LUTs "
+                               "(señal 71,6 %). La señal al 100 % está a +2,5 Stops del gris. El quemado no está publicado: mídelo."}};
+        table[kCurveProtune] = {{"", gen, {}, {}, nullptr, 0, 0,
+                                 "Curva reconstruida por la comunidad (no la publica GoPro), con el gris donde lo ponen sus LUTs "
+                                 "(señal 64,6 %). La señal al 100 % está a +2,5 Stops del gris. El quemado no está publicado: mídelo."}};
         table[kCurveGPLog2] = {{"", gen, {}, {}, nullptr, 0, 0,
                                 "GP-Log2 llega como mucho a +4,3 Stops sobre el gris (señal 100 %); el quemado del sensor "
                                 "no está publicado: mídelo."}};
@@ -248,9 +252,13 @@ double FcDecode(int curve, int ei, double y) {
     case kCurveFLog:  // Fujifilm, "F-Log Data Sheet"
         return y < 0.100537775223865 ? (y - 0.092864) / 8.735631
                                      : std::pow(10.0, (y - 0.790453) / 0.344676) / 0.555556 - 0.009468 / 0.555556;
-    case kCurveGPLog:  // GP-Log de las HERO: base 400 (reconstruida, github.com/xtremestuff/protune-transforms);
-                       // gris donde GoPro lo pone en GP-Log2 (L = 0,0517), sin dato publicado para esta curva
-        return (std::pow(400.0, y) - 1.0) / 399.0 * (0.18 / 0.0517);
+    // GoPro HERO (github.com/xtremestuff/protune-transforms, curvas reconstruidas): L = (B^v - 1) / (B - 1), base 400
+    // en GP-Log y 113 en Protune Flat. Sus transformadas toman L directamente como luz de escena (sin ajuste de
+    // exposición), así que el gris del 18 % es L = 0,18, como en sus LUTs.
+    case kCurveGPLog:
+        return (std::pow(400.0, y) - 1.0) / 399.0;
+    case kCurveProtune:
+        return (std::pow(113.0, y) - 1.0) / 112.0;
     case kCurveGPLog2:  // GoPro, "GP-Log2 & Logarithmic Exposure": L = (600^v - 1) / 599, gris del 18 % en L = 0,0517
         return (std::pow(600.0, y) - 1.0) / 599.0 * (0.18 / 0.0517);
     case kCurveFLog2:  // Fujifilm, "F-Log2 Data Sheet" (F-Log2 C usa la misma curva con otro gamut)
