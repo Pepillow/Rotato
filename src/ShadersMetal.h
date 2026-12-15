@@ -528,6 +528,11 @@ vertex ScPt VSScopePts(uint id [[vertex_id]], texture2d<float, access::read> src
     float2 m;
     float3 col;
     bool ok = ScopeMap(c, ch, uv.x, m, col, k);
+    int zone = (int)k.pk.w;  // solo una zona de luminancia (bajas, medias, altas)
+    if (zone > 0) {
+        float yl = dot(c, float3(0.2126, 0.7152, 0.0722));
+        ok = ok && (zone == 1 ? yl < 1.0 / 3 : zone == 2 ? (yl >= 1.0 / 3 && yl < 2.0 / 3) : yl >= 2.0 / 3);
+    }
     o.pos = ok ? float4(m.x * 2.0 - 1.0, 1.0 - m.y * 2.0, 0, 1) : float4(-9, -9, 0, 1);
     o.size = 1.0;
     o.col = col;
@@ -656,5 +661,15 @@ fragment float4 PSScopeShow(VOut in [[stage_in]], texture2d<float, access::read>
     float3 c = saturate(tr + ov);
     float a = max(k.acc.w, max(max(c.r, c.g), c.b));
     return float4(c, a);
+}
+
+// ---------------------------------------------------------------- aviso de fuera de gamut (ver Shaders.h)
+fragment float4 PSGamut(VOut in [[stage_in]], texture2d<float, access::read> src [[texture(0)]]) {
+    int2 p = int2(in.pos.xy);
+    float3 c = src.read(uint2(p)).rgb;
+    bool stripe = ((p.x + p.y) / 6) % 2 == 0;
+    if (stripe && any(c > 1.002)) return float4(1, 0, 1, 1);
+    if (stripe && any(c < -0.002)) return float4(0, 0.45, 1, 1);
+    return float4(c, 1);
 }
 )MSL";

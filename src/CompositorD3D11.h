@@ -115,6 +115,10 @@ private:
     ID3D11PixelShader* psFc_ = nullptr;
     ID3D11Buffer* cbFc_ = nullptr;
     ID3D11ShaderResourceView* GradedInput(int slot, int lut, int fc);
+    // La imagen de la capa: la entrada, con LUT y/o falso color, y con el aviso de gamut si se pide (nullptr = la entrada)
+    ID3D11ShaderResourceView* LayerSource(const LayerDraw& l);
+    std::map<std::tuple<int, int, int>, Graded> gamut_;  // (entrada, LUT, falso color) -> con el aviso de gamut
+    ID3D11PixelShader* psGamut_ = nullptr;
     void ComposeLayers(const std::vector<LayerDraw>& layers, ID3D11RenderTargetView* rtv, int W, int H);
     // Scopes: acumulación (una textura por scope del fotograma) y su dibujo encima de la composición
     struct Accum {

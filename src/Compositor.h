@@ -32,6 +32,7 @@ struct ScopeDraw {
     bool peaks = false;     // Waveform: marcas de máximo y mínimo de cada canal con su número
     int scale = 0;          // escala de los números de las marcas (ScopeConfig::scale)
     int fontScale = 1;      // tamaño de la letra de las marcas
+    int zone = 0;           // solo los píxeles de una zona de luminancia: 1 bajas, 2 medias, 3 altas (0 = todos)
 };
 
 struct LayerDraw {
@@ -48,6 +49,7 @@ struct LayerDraw {
     // Scope: mide la entrada 'slot' (con el LUT si 'lut' >= 0) en el recorte 'crop' y con el giro 'rotation' de su
     // capa, y se dibuja en 'dest'.
     ScopeDraw scope;
+    bool gamut = false;    // rayas sobre lo que se sale de 0-100 % (después del LUT o del falso color)
 };
 
 struct RenderOptions {

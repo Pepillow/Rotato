@@ -26,7 +26,7 @@ std::string Ext(const std::string& path) {
 
 bool IsStillImageFile(const std::string& path) {
     const std::string e = Ext(path);
-    return e == "png" || e == "jpg" || e == "jpeg" || e == "tif" || e == "tiff" || e == "dpx";
+    return e == "png" || e == "jpg" || e == "jpeg" || e == "tif" || e == "tiff" || e == "dpx" || e == "exr";
 }
 
 bool IsMediaFile(const std::string& path) {
@@ -34,7 +34,7 @@ bool IsMediaFile(const std::string& path) {
     return IsStillImageFile(path) || e == "mov" || e == "mp4" || e == "m4v" || e == "mxf" || e == "mkv";
 }
 
-const char* MediaFileExtensions() { return "mov, mp4, m4v, mxf, mkv, png, jpg, tif, dpx"; }
+const char* MediaFileExtensions() { return "mov, mp4, m4v, mxf, mkv, png, jpg, tif, dpx, exr"; }
 
 std::string MediaFileName(const std::string& path) {
     const size_t s = path.find_last_of("/\\");

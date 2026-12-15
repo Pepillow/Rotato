@@ -567,6 +567,11 @@ ScPt VSScopePts(uint id : SV_VertexID) {
     float2 m;
     float3 col;
     bool ok = ScopeMap(c, ch, uv.x, m, col);
+    int zone = (int)gScPk.w;  // solo una zona de luminancia (bajas, medias, altas)
+    if (zone > 0) {
+        float yl = dot(c, float3(0.2126, 0.7152, 0.0722));
+        ok = ok && (zone == 1 ? yl < 1.0 / 3 : zone == 2 ? (yl >= 1.0 / 3 && yl < 2.0 / 3) : yl >= 2.0 / 3);
+    }
     o.pos = ok ? float4(m.x * 2.0 - 1.0, 1.0 - m.y * 2.0, 0, 1) : float4(-9, -9, 0, 1);
     o.col = col;
     return o;
@@ -694,5 +699,17 @@ float4 PSScopeShow(float4 pos : SV_Position) : SV_Target {
     float3 c = saturate(tr + ov);
     float a = max(gScAcc.w, max(max(c.r, c.g), c.b));
     return float4(c, a);
+}
+
+// ---------------------------------------------------------------- aviso de fuera de gamut
+// Rayas sobre lo que se sale de 0-100 % (códigos 64-940): magenta por encima, azul por debajo.
+Texture2D<float4> gGamSrc : register(t0);
+float4 PSGamut(float4 pos : SV_Position) : SV_Target {
+    int2 p = int2(pos.xy);
+    float3 c = gGamSrc.Load(int3(p, 0)).rgb;
+    bool stripe = ((p.x + p.y) / 6) % 2 == 0;
+    if (stripe && any(c > 1.002)) return float4(1, 0, 1, 1);
+    if (stripe && any(c < -0.002)) return float4(0, 0.45, 1, 1);
+    return float4(c, 1);
 }
 )HLSL";

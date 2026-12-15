@@ -51,6 +51,8 @@ CompositorD3D11::~CompositorD3D11() {
     for (auto& [k, gr] : graded_) gr.Release();
     for (auto& a : accums_) a.Release();
     for (auto& a : peaks_) a.Release();
+    for (auto& [k, gr] : gamut_) gr.Release();
+    SafeRelease(psGamut_);
     SafeRelease(vsPeaks_); SafeRelease(blendMax_);
     SafeRelease(vsScope_); SafeRelease(psScopePts_); SafeRelease(psScopeShow_); SafeRelease(cbScope_);
     SafeRelease(blendAdd_); SafeRelease(blendPremul_);
@@ -157,6 +159,10 @@ bool CompositorD3D11::Init(std::string& err) {
         }
         dev_->CreateVertexShader(bpk->GetBufferPointer(), bpk->GetBufferSize(), nullptr, &vsPeaks_);
         SafeRelease(bpk);
+        ID3DBlob* bgm = nullptr;
+        if (!Compile("PSGamut", "ps_5_0", &bgm, err)) return false;
+        dev_->CreatePixelShader(bgm->GetBufferPointer(), bgm->GetBufferSize(), nullptr, &psGamut_);
+        SafeRelease(bgm);
         dev_->CreateVertexShader(bsv->GetBufferPointer(), bsv->GetBufferSize(), nullptr, &vsScope_);
         dev_->CreatePixelShader(bsp->GetBufferPointer(), bsp->GetBufferSize(), nullptr, &psScopePts_);
         dev_->CreatePixelShader(bss->GetBufferPointer(), bss->GetBufferSize(), nullptr, &psScopeShow_);
@@ -378,6 +384,10 @@ void CompositorD3D11::DestroyLut(int id) {
         if (std::get<1>(g->first) == id) { g->second.Release(); g = graded_.erase(g); }
         else ++g;
     }
+    for (auto g = gamut_.begin(); g != gamut_.end();) {
+        if (std::get<1>(g->first) == id) { g->second.Release(); g = gamut_.erase(g); }
+        else ++g;
+    }
 }
 
 int CompositorD3D11::CreateFalseColor(const FcBuilt& fc, std::string& err) {
@@ -412,6 +422,10 @@ void CompositorD3D11::DestroyFalseColor(int id) {
     fcs_.erase(it);
     for (auto g = graded_.begin(); g != graded_.end();) {
         if (std::get<2>(g->first) == id) { g->second.Release(); g = graded_.erase(g); }
+        else ++g;
+    }
+    for (auto g = gamut_.begin(); g != gamut_.end();) {
+        if (std::get<2>(g->first) == id) { g->second.Release(); g = gamut_.erase(g); }
         else ++g;
     }
 }
@@ -496,7 +510,7 @@ void CompositorD3D11::DrawScope(const LayerDraw& l, ID3D11ShaderResourceView* sr
     for (int q = 0; q < 3; ++q) { cb.m0[q] = sd.xyz[q]; cb.m1[q] = sd.xyz[3 + q]; cb.m2[q] = sd.xyz[6 + q]; }
     cb.ex[0] = sd.bright; cb.ex[1] = sd.gridAlpha; cb.ex[2] = (float)sd.rot;
     cb.loc[0] = (float)sd.localW; cb.loc[1] = (float)sd.localH; cb.loc[2] = l.dest[2]; cb.loc[3] = l.dest[3];
-    cb.pk[0] = sd.peaks && sd.type == 0 ? 1.0f : 0.0f; cb.pk[1] = (float)sd.scale; cb.pk[2] = (float)sd.fontScale;
+    cb.pk[0] = sd.peaks && sd.type == 0 ? 1.0f : 0.0f; cb.pk[1] = (float)sd.scale; cb.pk[2] = (float)sd.fontScale; cb.pk[3] = (float)sd.zone;
     UpdateCB(cbScope_, cb);
     ID3D11ShaderResourceView* nulls[2] = {nullptr, nullptr};
 
@@ -558,16 +572,45 @@ void CompositorD3D11::DrawScope(const LayerDraw& l, ID3D11ShaderResourceView* sr
     ctx_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
 }
 
+ID3D11ShaderResourceView* CompositorD3D11::LayerSource(const LayerDraw& l) {
+    if (!HasInput(l.slot)) return nullptr;
+    const InputTex& in = inputs_[l.slot];
+    ID3D11ShaderResourceView* src = (l.lut >= 0 || l.fc >= 0) ? GradedInput(l.slot, l.lut, l.fc) : nullptr;
+    if (!l.gamut) return src;
+    if (!src) src = in.rgbSRV;
+    Graded& gr = gamut_[{l.slot, l.lut, l.fc}];
+    if (gr.w != in.w || gr.h != in.h || !gr.tex) {
+        gr.Release();
+        gr.tex = MakeTex(dev_, in.w, in.h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
+                         D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
+        if (!gr.tex) return src;
+        dev_->CreateRenderTargetView(gr.tex, nullptr, &gr.rtv);
+        dev_->CreateShaderResourceView(gr.tex, nullptr, &gr.srv);
+        gr.w = in.w;
+        gr.h = in.h;
+    }
+    ctx_->RSSetState(rsNoScissor_);
+    ctx_->OMSetRenderTargets(1, &gr.rtv, nullptr);
+    SetViewport(ctx_, in.w, in.h);
+    ctx_->PSSetShader(psGamut_, nullptr, 0);
+    ctx_->PSSetShaderResources(0, 1, &src);
+    ctx_->Draw(3, 0);
+    ID3D11ShaderResourceView* nullSRV = nullptr;
+    ctx_->PSSetShaderResources(0, 1, &nullSRV);
+    ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+    return gr.srv;
+}
+
 // Compone las capas en 'rtv' (W x H): LUTs y falso color, escalado y recorte de cada capa.
 void CompositorD3D11::ComposeLayers(const std::vector<LayerDraw>& layers, ID3D11RenderTargetView* rtv, int W, int H) {
     ID3D11ShaderResourceView* nullSRV = nullptr;
     const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};  // RGB 0 -> negro legal (código 16)
     // 0) LUTs y falso color: cada combinación entrada + LUT + escala que se usa, una vez
-    auto keyOf = [](const LayerDraw& l) { return std::make_tuple(l.slot, l.lut, l.fc); };
-    auto graded = [](const LayerDraw& l) { return l.lut >= 0 || l.fc >= 0; };
-    std::map<std::tuple<int, int, int>, ID3D11ShaderResourceView*> gradedSrv;
+    auto keyOf = [](const LayerDraw& l) { return std::make_tuple(l.slot, l.lut, l.fc, l.gamut ? 1 : 0); };
+    auto graded = [](const LayerDraw& l) { return l.lut >= 0 || l.fc >= 0 || l.gamut; };
+    std::map<std::tuple<int, int, int, int>, ID3D11ShaderResourceView*> gradedSrv;
     for (const LayerDraw& l : layers)
-        if (graded(l) && HasInput(l.slot) && !gradedSrv.count(keyOf(l))) gradedSrv[keyOf(l)] = GradedInput(l.slot, l.lut, l.fc);
+        if (graded(l) && HasInput(l.slot) && !gradedSrv.count(keyOf(l))) gradedSrv[keyOf(l)] = LayerSource(l);
 
     // 1) composición
     ctx_->OMSetRenderTargets(1, &rtv, nullptr);

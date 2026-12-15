@@ -356,6 +356,7 @@ static LayerDraw ScopeLayerDraw(const ScopeConfig& sc, int slot, int srcW, int s
     s.peaks = sc.peaks && sc.type == kScopeWaveform;
     s.scale = sc.scale;
     s.fontScale = ScopeFontScale(s.localW, s.localH);
+    s.zone = sc.type == kScopeVector ? sc.zone : 0;
     ScopeRgbToXyz(sc.mode, s.xyz);
     return d;
 }
@@ -434,6 +435,7 @@ static std::vector<LayerDraw> BuildDraws(const std::vector<LayerConfig>& layers,
                 auto lr = g.lutRt.find(l.lut);
                 if (lr != g.lutRt.end()) d.lut = lr->second.handle;
             }
+            d.gamut = l.gamut;
             if (!l.fc.empty()) {  // falso color: mide la señal de la cámara (sin el LUT) o la imagen ya con el LUT
                 const bool after = FcAfterLut(l);
                 const InputConfig min = FcMeasuredInput(it->second, after);
@@ -1504,10 +1506,10 @@ static void InputsPanel(std::vector<void*>& refs) {
         MarkDirty();
     }
     if ((int)g.ui.inputs.size() < kMaxInputs && ImGui::Button("Añadir archivo...", ImVec2(-1, 0))) {
-        const std::string f = plat::ChooseFile("Añadir archivo", "Vídeo e imágenes", "mov;mp4;m4v;mxf;mkv;png;jpg;jpeg;tif;tiff;dpx");
+        const std::string f = plat::ChooseFile("Añadir archivo", "Vídeo e imágenes", "mov;mp4;m4v;mxf;mkv;png;jpg;jpeg;tif;tiff;dpx;exr");
         if (!f.empty()) AddFileInput(f);
     }
-    Tip("Un vídeo (ProRes, H.264, HEVC) o una imagen (PNG, JPG, TIFF, DPX) como una entrada más. "
+    Tip("Un vídeo (ProRes, H.264, HEVC) o una imagen (PNG, JPG, TIFF, DPX, EXR) como una entrada más. "
         "También se puede arrastrar el archivo aquí o al lienzo.");
     if (!g.fileMsg.empty()) Wrapped(g.fileMsgErr ? kRed : kGreen, "%s", g.fileMsg.c_str());
     if (g.ui.inputs.empty()) Hint("Añade una entrada por cada cámara o señal y elige su conector, o arrastra aquí un vídeo o una imagen.");
@@ -3781,6 +3783,11 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
             "entrada (midiendo la señal de la cámara), o nits para señales HDR en PQ o HLG.");
     }
     if (sc.type == kScopeVector) {
+        Field("Zona");
+        const char* zones[4] = {"Toda la imagen", "Bajas (sombras)", "Medias", "Altas (luces)"};
+        combo("##zona", sc.zone, 4, [&](int k) { return zones[std::clamp(k, 0, 3)]; });
+        Tip("Solo los píxeles de un tercio de la luminancia: para ver el color de las sombras, los medios tonos o las luces "
+            "por separado (p. ej. una dominante solo en las sombras).");
         bool z2 = sc.zoom == 2;
         if (ImGui::Checkbox("Zoom ×2", &z2)) sc.zoom = z2 ? 2 : 1;
         Tip("Amplía la señal al doble; la retícula y las cajas se quedan en su sitio.");
@@ -4092,6 +4099,12 @@ static void RightPanel(std::vector<void*>& refs) {
         FalseColorSection(L->layers[g.selLayer]);
         ImGui::Spacing();
         if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) LutSection(L->layers[g.selLayer]);
+        if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) {
+            ImGui::Spacing();
+            if (ImGui::Checkbox("Aviso de fuera de gamut", &L->layers[g.selLayer].gamut)) MarkDirty();
+            Tip("Raya en magenta lo que pasa del 100 % (código 940) y en azul lo que baja del 0 % (código 64), en la imagen "
+                "tal como sale: con su LUT o su False Color.");
+        }
         ImGui::Spacing();
         if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) ScaleSection(L->layers[g.selLayer]);
     }
@@ -5434,6 +5447,30 @@ static void RunRenderChecks(SelfTest& st) {
             snprintf(what, sizeof(what), "scopes en la GPU: la traza cae donde la calcula la CPU (%d scopes y modos, y girado)%s%s", tested,
                      bad.empty() ? "" : "; fallan:", bad.c_str());
             st.Check(bad.empty() && tested == 17, what);
+        }
+        {   // aviso de fuera de gamut: un blanco por encima de 940 sale rayado en magenta
+            std::vector<uint8_t> hot((size_t)RBR * H);
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    const uint32_t v = 1000u << 20 | 1000u << 10 | 1000u;
+                    uint8_t* d = &hot[(size_t)y * RBR + (size_t)x * 4];
+                    d[0] = (uint8_t)(v >> 24); d[1] = (uint8_t)(v >> 16); d[2] = (uint8_t)(v >> 8); d[3] = (uint8_t)v;
+                }
+            {
+                std::lock_guard<std::mutex> lk(g.gpu);
+                g.comp->UploadInput(15, hot.data(), W, H, RBR, false, 2);
+                LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
+                d.scaler = 1;
+                d.gamut = true;
+                RenderOptions o;
+                g.comp->Render({d}, o, buf.data(), RB);
+            }
+            float a[3], b[3];
+            UyvyToRgb(buf.data(), RB, 400, 300, a);  // (400 + 300) / 6 = 116: raya
+            UyvyToRgb(buf.data(), RB, 406, 300, b);  // 117: imagen
+            snprintf(what, sizeof(what), "aviso de fuera de gamut: raya magenta (%.2f %.2f %.2f) junto a la imagen (%.2f %.2f %.2f)", a[0], a[1],
+                     a[2], b[0], b[1], b[2]);
+            st.Check(a[0] > 0.8f && a[1] < 0.25f && a[2] > 0.8f && b[1] > 0.8f, what);
         }
         // Medida del quemado sobre la misma imagen: el rojo apilado en 900
         const double mv = FcMeasureClip(in.data(), W, H, RBR, 2, false);

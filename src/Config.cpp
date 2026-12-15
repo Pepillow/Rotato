@@ -23,17 +23,17 @@ bool SameScope(const ScopeConfig& a, const ScopeConfig& b) {
     return a.type == b.type && a.mode == b.mode && a.scale == b.scale && a.grid == b.grid && a.afterLut == b.afterLut &&
            std::fabs(a.intensity - b.intensity) < 1e-3f && std::fabs(a.bg - b.bg) < 1e-3f && a.zoom == b.zoom &&
            a.skin == b.skin && a.boxes75 == b.boxes75 && std::fabs(a.gridAlpha - b.gridAlpha) < 1e-3f && a.rotate == b.rotate &&
-           a.peaks == b.peaks;
+           a.peaks == b.peaks && a.zone == b.zone;
 }
 
 // scope=tipo,modo,escala,opciones,intensidad,fondo,zoom,retícula  (opciones: 1 retícula, 2 después del LUT, 4 piel,
 // 8 cajas 75 %, 16 no gira con su capa)
 static std::string ScopeText(const ScopeConfig& s) {
-    char b[112];
-    snprintf(b, sizeof(b), "%d,%d,%d,%d,%.3f,%.3f,%d,%.3f", s.type, s.mode, s.scale,
+    char b[128];
+    snprintf(b, sizeof(b), "%d,%d,%d,%d,%.3f,%.3f,%d,%.3f,%d", s.type, s.mode, s.scale,
              (s.grid ? 1 : 0) | (s.afterLut ? 2 : 0) | (s.skin ? 4 : 0) | (s.boxes75 ? 8 : 0) | (s.rotate ? 0 : 16) | (s.peaks ? 0 : 32),
              s.intensity, s.bg,
-             s.zoom, s.gridAlpha);
+             s.zoom, s.gridAlpha, s.zone);
     return b;
 }
 
@@ -47,6 +47,8 @@ static bool ParseScope(std::string v, ScopeConfig& s) {
     s.grid = fl & 1; s.afterLut = fl & 2; s.skin = fl & 4; s.boxes75 = fl & 8; s.rotate = !(fl & 16); s.peaks = !(fl & 32);
     float ga;
     if (cs >> ga) s.gridAlpha = std::clamp(ga, 0.0f, 1.0f);  // versiones anteriores: sin este campo
+    int zn;
+    if (cs >> zn) s.zone = std::clamp(zn, 0, 3);
     s.intensity = std::clamp(s.intensity, 0.0f, 1.0f);
     s.bg = std::clamp(s.bg, 0.0f, 1.0f);
     s.zoom = s.zoom == 2 ? 2 : 1;
@@ -106,6 +108,8 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
                 err = "posición de subcapa mal formada: " + tok;
                 return false;
             }
+        } else if (tok == "gamut") {
+            l.gamut = true;
         } else if (tok == "scopehires") {
             l.scopeHiRes = true;
         } else if (tok == "fcafterlut") {
@@ -470,6 +474,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (!l.fc.empty()) fprintf(f, " fc=%s", l.fc.c_str());
         if (l.fcAfterLut) fprintf(f, " fcafterlut");
         if (l.scopeHiRes) fprintf(f, " scopehires");
+        if (l.gamut) fprintf(f, " gamut");
         if (l.kind == 1) fprintf(f, " legend");
         if (l.kind == 2) fprintf(f, " scope=%s", ScopeText(l.scope).c_str());
         if (l.parent) {
@@ -545,7 +550,7 @@ bool SameLayers(const std::vector<LayerConfig>& a, const std::vector<LayerConfig
         if (p.scale != q.scale || p.scaleCustom != q.scaleCustom || p.lut != q.lut || p.fc != q.fc || p.kind != q.kind) return false;
         if (p.kind == 2 && !SameScope(p.scope, q.scope)) return false;
         if (p.parent != q.parent || p.hidden != q.hidden || p.anchored != q.anchored || p.fcAfterLut != q.fcAfterLut ||
-            p.scopeHiRes != q.scopeHiRes)
+            p.scopeHiRes != q.scopeHiRes || p.gamut != q.gamut)
             return false;
         if (p.scaleCustom && (p.custom.scaler != q.custom.scaler || !eq(p.custom.antiRing, q.custom.antiRing, 1e-3f) ||
                               !eq(p.custom.sharpen, q.custom.sharpen, 1e-3f)))

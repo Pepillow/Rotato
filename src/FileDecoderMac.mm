@@ -167,7 +167,7 @@ private:
         image_.data.assign((size_t)image_.rowBytes * h_, 0);
         for (int y = 0; y < h_; ++y) PackR210VideoLine(&px[(size_t)y * w_ * 4], w_, 4, &image_.data[(size_t)y * image_.rowBytes]);
         NSString* ext = url.pathExtension.lowercaseString;
-        codec_ = [ext isEqualToString:@"png"] ? "PNG" : ([ext hasPrefix:@"tif"] ? "TIFF" : "JPEG");
+        codec_ = [ext isEqualToString:@"png"] ? "PNG" : [ext hasPrefix:@"tif"] ? "TIFF" : [ext isEqualToString:@"exr"] ? "OpenEXR" : "JPEG";
         return true;
     }
 

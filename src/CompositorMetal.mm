@@ -94,6 +94,10 @@ private:
     bool EnsureMid(int w, int h);
     // Imagen de la entrada con el LUT y/o el falso color (-1 = sin él); con los dos, el falso color mide la imagen con el LUT.
     id<MTLTexture> GradedInput(id<MTLCommandBuffer> cb, int slot, int lut, int fc);
+    // La imagen de la capa: la entrada, con LUT y/o falso color, y con el aviso de gamut si se pide (nil = la entrada)
+    id<MTLTexture> LayerSource(id<MTLCommandBuffer> cb, const LayerDraw& l);
+    std::map<std::tuple<int, int, int>, Graded> gamut_;
+    id<MTLRenderPipelineState> psGamut_;
     static void Draw(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> p, int vw, int vh);
     void ComposeLayers(id<MTLCommandBuffer> cb, const std::vector<LayerDraw>& layers, id<MTLTexture> target, int W, int H);
     // Scopes: acumulación (una textura por scope del fotograma) y su dibujo encima de la composición
@@ -162,7 +166,7 @@ bool CompositorMetal::Init(std::string& err) {
         !(psScaleV_ = Pipeline(@"PSScaleV", F16, err)) || !(psEncode_ = Pipeline(@"PSEncode", MTLPixelFormatRGBA8Unorm, err)) ||
         !(psEncodeV210_ = Pipeline(@"PSEncodeV210", MTLPixelFormatRGB10A2Unorm, err)) ||
         !(psPreview_ = Pipeline(@"PSPreview", MTLPixelFormatRGBA8Unorm, err)) ||
-        !(psPreviewBGRA_ = Pipeline(@"PSPreview", MTLPixelFormatBGRA8Unorm, err)))
+        !(psPreviewBGRA_ = Pipeline(@"PSPreview", MTLPixelFormatBGRA8Unorm, err)) || !(psGamut_ = Pipeline(@"PSGamut", F16, err)))
         return false;
     {   // scopes: puntos sumando (aditivo) y la traza encima de la composición (premultiplicado)
         MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
@@ -338,6 +342,10 @@ void CompositorMetal::DestroyLut(int id) {
         if (std::get<1>(g->first) == id) g = graded_.erase(g);
         else ++g;
     }
+    for (auto g = gamut_.begin(); g != gamut_.end();) {
+        if (std::get<1>(g->first) == id) g = gamut_.erase(g);
+        else ++g;
+    }
 }
 
 int CompositorMetal::CreateFalseColor(const FcBuilt& fc, std::string& err) {
@@ -361,6 +369,10 @@ void CompositorMetal::DestroyFalseColor(int id) {
     fcs_.erase(id);
     for (auto g = graded_.begin(); g != graded_.end();) {
         if (std::get<2>(g->first) == id) g = graded_.erase(g);
+        else ++g;
+    }
+    for (auto g = gamut_.begin(); g != gamut_.end();) {
+        if (std::get<2>(g->first) == id) g = gamut_.erase(g);
         else ++g;
     }
 }
@@ -403,6 +415,26 @@ id<MTLTexture> CompositorMetal::GradedInput(id<MTLCommandBuffer> cb, int slot, i
 
 static MTLScissorRect Clip(const float* dest, int ow, int oh);
 
+id<MTLTexture> CompositorMetal::LayerSource(id<MTLCommandBuffer> cb, const LayerDraw& l) {
+    if (!HasInput(l.slot)) return nil;
+    const InputTex& in = inputs_[l.slot];
+    id<MTLTexture> src = (l.lut >= 0 || l.fc >= 0) ? GradedInput(cb, l.slot, l.lut, l.fc) : nil;
+    if (!l.gamut) return src;
+    if (!src) src = in.rgb;
+    Graded& gr = gamut_[std::make_tuple(l.slot, l.lut, l.fc)];
+    if (gr.w != in.w || gr.h != in.h || !gr.tex) {
+        gr.tex = MakeTex(in.w, in.h, MTLPixelFormatRGBA16Float, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        if (!gr.tex) return src;
+        gr.w = in.w;
+        gr.h = in.h;
+    }
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:Pass(gr.tex, false)];
+    [e setFragmentTexture:src atIndex:0];
+    Draw(e, psGamut_, in.w, in.h);
+    [e endEncoding];
+    return gr.tex;
+}
+
 // Scope k del fotograma: acumula la traza de 'src' y la dibuja (con su retícula y fondo) en el rectángulo de la capa.
 void CompositorMetal::DrawScope(id<MTLCommandBuffer> cb, const LayerDraw& l, id<MTLTexture> src, int srcW, int srcH,
                                 id<MTLTexture> target, int W, int H, int k, bool& cleared) {
@@ -425,7 +457,7 @@ void CompositorMetal::DrawScope(id<MTLCommandBuffer> cb, const LayerDraw& l, id<
     for (int q = 0; q < 3; ++q) { c.m0[q] = sd.xyz[q]; c.m1[q] = sd.xyz[3 + q]; c.m2[q] = sd.xyz[6 + q]; }
     c.ex[0] = sd.bright; c.ex[1] = sd.gridAlpha; c.ex[2] = (float)sd.rot;
     c.loc[0] = (float)sd.localW; c.loc[1] = (float)sd.localH; c.loc[2] = l.dest[2]; c.loc[3] = l.dest[3];
-    c.pk[0] = sd.peaks && sd.type == 0 ? 1.0f : 0.0f; c.pk[1] = (float)sd.scale; c.pk[2] = (float)sd.fontScale;
+    c.pk[0] = sd.peaks && sd.type == 0 ? 1.0f : 0.0f; c.pk[1] = (float)sd.scale; c.pk[2] = (float)sd.fontScale; c.pk[3] = (float)sd.zone;
 
     // 1) acumulación
     MTLRenderPassDescriptor* p = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -484,11 +516,11 @@ static MTLScissorRect Clip(const float* dest, int ow, int oh) {
 
 void CompositorMetal::ComposeLayers(id<MTLCommandBuffer> cb, const std::vector<LayerDraw>& layers, id<MTLTexture> target, int W, int H) {
     // 0) LUTs y falso color: cada combinación entrada + LUT (o escala) que se usa, una vez
-    auto keyOf = [](const LayerDraw& l) { return std::make_tuple(l.slot, l.lut, l.fc); };
-    auto isGraded = [](const LayerDraw& l) { return l.lut >= 0 || l.fc >= 0; };
-    std::map<std::tuple<int, int, int>, id<MTLTexture>> graded;
+    auto keyOf = [](const LayerDraw& l) { return std::make_tuple(l.slot, l.lut, l.fc, l.gamut ? 1 : 0); };
+    auto isGraded = [](const LayerDraw& l) { return l.lut >= 0 || l.fc >= 0 || l.gamut; };
+    std::map<std::tuple<int, int, int, int>, id<MTLTexture>> graded;
     for (const LayerDraw& l : layers)
-        if (isGraded(l) && HasInput(l.slot) && !graded.count(keyOf(l))) graded[keyOf(l)] = GradedInput(cb, l.slot, l.lut, l.fc);
+        if (isGraded(l) && HasInput(l.slot) && !graded.count(keyOf(l))) graded[keyOf(l)] = LayerSource(cb, l);
 
     // 1) composición: el fondo a negro y cada capa encima, recortada a su rectángulo
     bool cleared = false;
