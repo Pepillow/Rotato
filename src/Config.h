@@ -105,6 +105,8 @@ struct ScopeConfig {
     int zoom = 1;             // vectorscopio: 1 o 2
     bool skin = true;         // vectorscopio: indicador de piel
     bool boxes75 = true;      // vectorscopio: cajas al 75 % (si no, al 100 %)
+    float gridAlpha = 1.0f;   // opacidad de la retícula, 0..1
+    bool rotate = true;       // gira con su capa (monitor girado)
 };
 bool SameScope(const ScopeConfig& a, const ScopeConfig& b);
 
@@ -138,8 +140,9 @@ struct LayerConfig {
     // rel[2] < 0: aún sin calcular (se saca de 'cell' la primera vez).
     bool anchored = true;
     float rel[4] = {0, 0, -1, -1};
-    bool hidden = false;           // capa deshabilitada (no se dibuja, pero no se borra)
+    bool hidden = false;           // capa deshabilitada (no se dibuja, pero no se borra); en una capa con subcapas, solo su imagen
     ScopeConfig scope;             // kind == 2
+    bool scopeHiRes = false;       // sus scopes (o este, si es una capa de scope) a resolución completa
 };
 
 struct ExtWindowConfig {
@@ -238,7 +241,8 @@ struct LayerPlacement {
 bool SyncSubLayers(LayoutConfig& L);
 // Índice de la capa con este id (-1 si no está).
 int LayerIndexById(const std::vector<LayerConfig>& layers, int id);
-// Orden de dibujo, del fondo al frente: cada capa seguida de sus subcapas (delante de ella).
+// Orden de dibujo, del fondo al frente: cada capa seguida de sus subcapas ancladas (delante de ella); las subcapas
+// sueltas, en su sitio del vector como una capa más.
 std::vector<int> DrawOrder(const std::vector<LayerConfig>& layers);
 // 'rel' a partir de la celda de la subcapa y la de su capa.
 void ComputeRel(LayerConfig& sub, const LayerConfig& owner);

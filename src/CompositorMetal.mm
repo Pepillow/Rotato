@@ -34,8 +34,10 @@ struct ScopeCB {
     int32_t cfg[4];
     float opt[4];
     float m0[4], m1[4], m2[4];
+    float ex[4];   // brillo, opacidad de la retícula, giro
+    float loc[4];  // tamaño sin girar y del rectángulo en la salida
 };
-static_assert(sizeof(ScopeCB) == 144, "ScopeCB");
+static_assert(sizeof(ScopeCB) == 176, "ScopeCB");
 static_assert(sizeof(FcParams) == 16 * (4 + 2 * kFcMaxBands), "FcCB en Metal");
 static_assert(sizeof(DecodeCB) == 32 && sizeof(LayerCB) == 64 && sizeof(EncodeCB) == 16 && sizeof(LutCB) == 32 &&
               sizeof(ScaleCB) == 96, "mismo tamaño que en Metal");
@@ -402,10 +404,12 @@ void CompositorMetal::DrawScope(id<MTLCommandBuffer> cb, const LayerDraw& l, id<
     memcpy(c.crop, l.crop, sizeof(c.crop));
     c.src[0] = (float)srcW; c.src[1] = (float)srcH; c.src[2] = (float)sd.gridW; c.src[3] = (float)sd.gridH;
     c.acc[0] = (float)sd.accW; c.acc[1] = (float)sd.accH; c.acc[2] = sd.gain; c.acc[3] = sd.bg;
-    c.cfg[0] = sd.type; c.cfg[1] = sd.mode; c.cfg[2] = sd.chans; c.cfg[3] = l.rotation;
+    c.cfg[0] = sd.type; c.cfg[1] = sd.mode; c.cfg[2] = sd.chans; c.cfg[3] = sd.sampleRot;
     id<MTLTexture> over = sd.overlay >= 0 && HasInput(sd.overlay) ? inputs_[sd.overlay].rgb : nil;
     c.opt[0] = sd.zoom; c.opt[1] = l.dest[0]; c.opt[2] = l.dest[1]; c.opt[3] = over ? 1.0f : 0.0f;
     for (int q = 0; q < 3; ++q) { c.m0[q] = sd.xyz[q]; c.m1[q] = sd.xyz[3 + q]; c.m2[q] = sd.xyz[6 + q]; }
+    c.ex[0] = sd.bright; c.ex[1] = sd.gridAlpha; c.ex[2] = (float)sd.rot;
+    c.loc[0] = (float)sd.localW; c.loc[1] = (float)sd.localH; c.loc[2] = l.dest[2]; c.loc[3] = l.dest[3];
 
     // 1) acumulación
     MTLRenderPassDescriptor* p = [MTLRenderPassDescriptor renderPassDescriptor];

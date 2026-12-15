@@ -437,6 +437,8 @@ struct ScopeCB {
     int4   cfg;    // tipo, modo, canales, giro
     float4 opt;    // zoom, origen de la subcapa (x, y), con retícula
     float4 m0, m1, m2;
+    float4 ex;     // brillo, opacidad de la retícula, giro del scope en la salida
+    float4 loc;    // tamaño del scope sin girar (ancho, alto) y de su rectángulo en la salida
 };
 
 inline float ScCy(float v) { return (64.0 + 876.0 * v) / 1023.0; }
@@ -535,7 +537,15 @@ fragment float4 PSScopePts(ScPt in [[stage_in]]) { return float4(in.col, 1); }
 
 fragment float4 PSScopeShow(VOut in [[stage_in]], texture2d<float, access::read> acc [[texture(0)]],
                             texture2d<float, access::read> over [[texture(1)]], constant ScopeCB& k [[buffer(0)]]) {
-    float2 u = (in.pos.xy - k.plot.xy) / k.plot.zw;
+    float2 d = (in.pos.xy - k.opt.yz) / k.loc.zw;
+    int rot = (int)k.ex.z;
+    float2 st;
+    if (rot == 90)       st = float2(d.y, 1.0 - d.x);
+    else if (rot == 180) st = 1.0 - d;
+    else if (rot == 270) st = float2(1.0 - d.y, d.x);
+    else                 st = d;
+    float2 lp = st * k.loc.xy;
+    float2 u = (lp - k.plot.xy) / k.plot.zw;
     float3 tr = float3(0, 0, 0);
     if (all(u >= 0.0) && all(u < 1.0)) {
         float2 a0 = u * k.acc.xy;
@@ -547,9 +557,10 @@ fragment float4 PSScopeShow(VOut in [[stage_in]], texture2d<float, access::read>
                 int2 q = min(int2(a0 + float2(x, y) * fp / float2(n)), int2(k.acc.xy) - 1);
                 sum += acc.read(uint2(q)).rgb;
             }
-        tr = 1.0 - exp(-sum / float(n.x * n.y) * k.acc.z);
+        tr = (1.0 - exp(-sum / float(n.x * n.y) * k.acc.z)) * k.ex.x;
     }
-    float3 ov = k.opt.w > 0.5 ? over.read(uint2(int2(in.pos.xy - k.opt.yz))).rgb : float3(0, 0, 0);
+    float3 ov = k.opt.w > 0.5 ? over.read(uint2(clamp(int2(lp), int2(0, 0), int2(over.get_width(), over.get_height()) - 1))).rgb * k.ex.y
+                              : float3(0, 0, 0);
     float3 c = saturate(tr + ov);
     float a = max(k.acc.w, max(max(c.r, c.g), c.b));
     return float4(c, a);

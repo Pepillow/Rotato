@@ -474,6 +474,8 @@ cbuffer ScopeCB : register(b0) {
     int4   gScCfg;    // tipo, modo, canales, giro
     float4 gScOpt;    // zoom, origen de la subcapa (x, y), con retícula
     float4 gScM0, gScM1, gScM2;  // CIE: RGB lineal -> XYZ
+    float4 gScEx;     // brillo, opacidad de la retícula, giro del scope en la salida
+    float4 gScLoc;    // tamaño del scope sin girar (ancho, alto) y de su rectángulo en la salida
 };
 
 static const float kScPi = 3.14159265;
@@ -571,7 +573,16 @@ ScPt VSScopePts(uint id : SV_VertexID) {
 float4 PSScopePts(ScPt i) : SV_Target { return float4(i.col, 1); }
 
 float4 PSScopeShow(float4 pos : SV_Position) : SV_Target {
-    float2 u = (pos.xy - gScPlot.xy) / gScPlot.zw;
+    // de la salida al scope sin girar (como PSLayer); el gráfico y la retícula van en esas coordenadas
+    float2 d = (pos.xy - gScOpt.yz) / gScLoc.zw;
+    int rot = (int)gScEx.z;
+    float2 st;
+    if (rot == 90)       st = float2(d.y, 1.0 - d.x);
+    else if (rot == 180) st = 1.0 - d;
+    else if (rot == 270) st = float2(1.0 - d.y, d.x);
+    else                 st = d;
+    float2 lp = st * gScLoc.xy;
+    float2 u = (lp - gScPlot.xy) / gScPlot.zw;
     float3 tr = float3(0, 0, 0);
     if (all(u >= 0.0) && all(u < 1.0)) {
         // la acumulación bajo este píxel (media de un bloque de hasta 4 x 4 si el gráfico es más pequeño)
@@ -584,9 +595,9 @@ float4 PSScopeShow(float4 pos : SV_Position) : SV_Target {
                 int2 q = min(int2(a0 + float2(x, y) * fp / n), int2(gScAcc.xy) - 1);
                 sum += gScTex.Load(int3(q, 0)).rgb;
             }
-        tr = 1.0 - exp(-sum / (n.x * n.y) * gScAcc.z);
+        tr = (1.0 - exp(-sum / (n.x * n.y) * gScAcc.z)) * gScEx.x;
     }
-    float3 ov = gScOpt.w > 0.5 ? gScOver.Load(int3(int2(pos.xy - gScOpt.yz), 0)).rgb : float3(0, 0, 0);
+    float3 ov = gScOpt.w > 0.5 ? gScOver.Load(int3(int2(lp), 0)).rgb * gScEx.y : float3(0, 0, 0);
     float3 c = saturate(tr + ov);
     float a = max(gScAcc.w, max(max(c.r, c.g), c.b));
     return float4(c, a);

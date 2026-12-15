@@ -28,5 +28,7 @@ void ScopeRgbToXyz(int space, float m[9]);
 // Retícula con números a W x H, en r210 (como FcLegendImage). 'curveIn': entrada con curva log para la escala en
 // Stops (nullptr = sin Stops).
 std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s, const InputConfig* curveIn, int W, int H);
-// Ganancia de la traza: brillo = 1 - exp(-cuenta * ganancia)
+// Ganancia de la traza: brillo = (1 - exp(-cuenta * ganancia)) * ScopeBrightness. La intensidad sube el brillo de
+// toda la traza por igual (sin despertar antes los puntos sueltos).
 float ScopeGain(const ScopeConfig& s, int accW, int accH, int points);
+float ScopeBrightness(const ScopeConfig& s);

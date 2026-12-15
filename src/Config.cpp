@@ -22,14 +22,16 @@ static std::string Lower(std::string s) {
 bool SameScope(const ScopeConfig& a, const ScopeConfig& b) {
     return a.type == b.type && a.mode == b.mode && a.scale == b.scale && a.grid == b.grid && a.afterLut == b.afterLut &&
            std::fabs(a.intensity - b.intensity) < 1e-3f && std::fabs(a.bg - b.bg) < 1e-3f && a.zoom == b.zoom &&
-           a.skin == b.skin && a.boxes75 == b.boxes75;
+           a.skin == b.skin && a.boxes75 == b.boxes75 && std::fabs(a.gridAlpha - b.gridAlpha) < 1e-3f && a.rotate == b.rotate;
 }
 
-// scope=tipo,modo,escala,opciones,intensidad,fondo,zoom  (opciones: 1 retícula, 2 después del LUT, 4 piel, 8 cajas 75 %)
+// scope=tipo,modo,escala,opciones,intensidad,fondo,zoom,retícula  (opciones: 1 retícula, 2 después del LUT, 4 piel,
+// 8 cajas 75 %, 16 no gira con su capa)
 static std::string ScopeText(const ScopeConfig& s) {
-    char b[96];
-    snprintf(b, sizeof(b), "%d,%d,%d,%d,%.3f,%.3f,%d", s.type, s.mode, s.scale,
-             (s.grid ? 1 : 0) | (s.afterLut ? 2 : 0) | (s.skin ? 4 : 0) | (s.boxes75 ? 8 : 0), s.intensity, s.bg, s.zoom);
+    char b[112];
+    snprintf(b, sizeof(b), "%d,%d,%d,%d,%.3f,%.3f,%d,%.3f", s.type, s.mode, s.scale,
+             (s.grid ? 1 : 0) | (s.afterLut ? 2 : 0) | (s.skin ? 4 : 0) | (s.boxes75 ? 8 : 0) | (s.rotate ? 0 : 16), s.intensity, s.bg,
+             s.zoom, s.gridAlpha);
     return b;
 }
 
@@ -39,7 +41,9 @@ static bool ParseScope(std::string v, ScopeConfig& s) {
     int fl = 0;
     if (!(cs >> s.type >> s.mode >> s.scale >> fl >> s.intensity >> s.bg >> s.zoom)) return false;
     if (s.type < 0 || s.type >= kScopeTypes) return false;
-    s.grid = fl & 1; s.afterLut = fl & 2; s.skin = fl & 4; s.boxes75 = fl & 8;
+    s.grid = fl & 1; s.afterLut = fl & 2; s.skin = fl & 4; s.boxes75 = fl & 8; s.rotate = !(fl & 16);
+    float ga;
+    if (cs >> ga) s.gridAlpha = std::clamp(ga, 0.0f, 1.0f);  // versiones anteriores: sin este campo
     s.intensity = std::clamp(s.intensity, 0.0f, 1.0f);
     s.bg = std::clamp(s.bg, 0.0f, 1.0f);
     s.zoom = s.zoom == 2 ? 2 : 1;
@@ -99,6 +103,8 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
                 err = "posición de subcapa mal formada: " + tok;
                 return false;
             }
+        } else if (tok == "scopehires") {
+            l.scopeHiRes = true;
         } else if (tok == "fcafterlut") {
             l.fcAfterLut = true;
         } else if (tok == "unanchored") {
@@ -459,6 +465,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (!l.lut.empty()) fprintf(f, " lut=%s", l.lut.c_str());
         if (!l.fc.empty()) fprintf(f, " fc=%s", l.fc.c_str());
         if (l.fcAfterLut) fprintf(f, " fcafterlut");
+        if (l.scopeHiRes) fprintf(f, " scopehires");
         if (l.kind == 1) fprintf(f, " legend");
         if (l.kind == 2) fprintf(f, " scope=%s", ScopeText(l.scope).c_str());
         if (l.parent) {
@@ -532,7 +539,9 @@ bool SameLayers(const std::vector<LayerConfig>& a, const std::vector<LayerConfig
         if (p.input != q.input || p.rotation != q.rotation || p.fit != q.fit || p.cropMode != q.cropMode || p.cropOn != q.cropOn) return false;
         if (p.scale != q.scale || p.scaleCustom != q.scaleCustom || p.lut != q.lut || p.fc != q.fc || p.kind != q.kind) return false;
         if (p.kind == 2 && !SameScope(p.scope, q.scope)) return false;
-        if (p.parent != q.parent || p.hidden != q.hidden || p.anchored != q.anchored || p.fcAfterLut != q.fcAfterLut) return false;
+        if (p.parent != q.parent || p.hidden != q.hidden || p.anchored != q.anchored || p.fcAfterLut != q.fcAfterLut ||
+            p.scopeHiRes != q.scopeHiRes)
+            return false;
         if (p.scaleCustom && (p.custom.scaler != q.custom.scaler || !eq(p.custom.antiRing, q.custom.antiRing, 1e-3f) ||
                               !eq(p.custom.sharpen, q.custom.sharpen, 1e-3f)))
             return false;
@@ -589,14 +598,17 @@ bool SyncSubLayers(LayoutConfig& L) {
 }
 
 std::vector<int> DrawOrder(const std::vector<LayerConfig>& layers) {
+    // Del fondo al frente, en el orden del vector. Una subcapa anclada va justo delante de su capa; una suelta tiene
+    // su propio sitio en el orden, como cualquier capa.
     std::vector<int> o;
     std::vector<char> done(layers.size(), 0);
     for (int i = 0; i < (int)layers.size(); ++i) {
-        if (layers[i].parent) continue;
+        if (layers[i].parent && layers[i].anchored) continue;
         o.push_back(i);
         done[i] = 1;
+        if (layers[i].parent) continue;
         for (int j = 0; j < (int)layers.size(); ++j)
-            if (layers[j].parent == layers[i].id && !done[j]) { o.push_back(j); done[j] = 1; }
+            if (layers[j].parent == layers[i].id && layers[j].anchored && !done[j]) { o.push_back(j); done[j] = 1; }
     }
     for (int i = 0; i < (int)layers.size(); ++i)
         if (!done[i]) o.push_back(i);  // subcapa sin su capa (no debería quedar ninguna)

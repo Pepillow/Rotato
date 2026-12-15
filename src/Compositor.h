@@ -21,9 +21,14 @@ struct ScopeDraw {
     float zoom = 1;
     float gain = 1;         // brillo = 1 - exp(-cuenta * gain)
     float bg = 0.7f;        // opacidad del fondo
-    float plot[4] = {0, 0, 0, 0};  // rectángulo del gráfico en píxeles de salida
+    float plot[4] = {0, 0, 0, 0};  // rectángulo del gráfico, en píxeles del scope sin girar
     int overlay = -1;       // ranura con la retícula (del tamaño de 'dest'), -1 = sin ella
     float xyz[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};  // CIE: RGB lineal -> XYZ
+    float bright = 1;       // brillo de la traza (intensidad)
+    float gridAlpha = 1;    // opacidad de la retícula
+    int sampleRot = 0;      // giro con el que se mide la imagen (el de su capa si el scope no gira con ella)
+    int rot = 0;            // giro del scope en la salida (0/90/180/270, horario)
+    int localW = 0, localH = 0;  // tamaño del scope sin girar ('plot' y la retícula van en estas coordenadas)
 };
 
 struct LayerDraw {

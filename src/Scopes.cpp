@@ -44,6 +44,7 @@ const uint8_t* Glyph(char c) {
     static const uint8_t plus[7] = {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00};
     static const uint8_t minus[7] = {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00};
     static const uint8_t pct[7] = {0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03};
+    static const uint8_t dot[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C};
     static const uint8_t R[7] = {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11};
     static const uint8_t G[7] = {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F};
     static const uint8_t B[7] = {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E};
@@ -56,6 +57,7 @@ const uint8_t* Glyph(char c) {
         case '+': return plus;
         case '-': return minus;
         case '%': return pct;
+        case '.': return dot;
         case 'R': return R;
         case 'G': return G;
         case 'B': return B;
@@ -201,11 +203,11 @@ void ScopePlotRect(const ScopeConfig& s, int W, int H, float out[4]) {
     const int fs = FontScale(W, H);
     const float m = (float)(2 * fs);
     float x0 = m, y0 = m, x1 = W - m, y1 = H - m;
-    if (s.type == kScopeWaveform || s.type == kScopeSatLum) {
-        x0 = (float)(fs * 6 * 4 + fs * 4);  // números a la izquierda (hasta 4 cifras)
+    if (s.type == kScopeWaveform || s.type == kScopeSatLum || s.type == kScopeCie) {
+        x0 = (float)(fs * 6 * (s.type == kScopeCie ? 3 : 4) + fs * 4);  // números a la izquierda (hasta 4 cifras)
         y0 = (float)(fs * 5);
         y1 = H - (float)(fs * 5);
-        if (s.type == kScopeSatLum) y1 = H - (float)(fs * 12);  // y debajo
+        if (s.type != kScopeWaveform) y1 = H - (float)(fs * 12);  // y debajo
     }
     const float a = ScopeAspect(s.type);
     if (a > 0) {
@@ -315,12 +317,16 @@ bool ScopeMap(const ScopeConfig& s, const float* c, int ch, float x0, float& u, 
     }
 }
 
-float ScopeGain(const ScopeConfig& s, int accW, int accH, int points) {
-    const float k = 0.6f * std::pow(16.0f, s.intensity - 0.5f);
-    return k * (float)accW * (float)accH / (float)std::max(points, 1);
+float ScopeGain(const ScopeConfig&, int accW, int accH, int points) {
+    // Lo que se ve depende de la densidad de puntos por celda, no del tamaño: con más celdas o menos puntos, más ganancia
+    return 0.6f * (float)accW * (float)accH / (float)std::max(points, 1);
 }
 
-std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s, const InputConfig* curveIn, int W, int H) {
+float ScopeBrightness(const ScopeConfig& s) { return std::pow(3.0f, 2.0f * (s.intensity - 0.5f)); }
+
+std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s0, const InputConfig* curveIn, int W, int H) {
+    ScopeConfig s = s0;
+    s.zoom = 1;  // el zoom amplía la señal; la retícula y las cajas se quedan donde están
     Canvas cv(std::max(1, W), std::max(1, H));
     W = cv.W; H = cv.H;
     float pr[4];
@@ -489,8 +495,10 @@ std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s, const InputConfig* 
                 P(-1, 1, up, b[0], b[1]);  // verde solo
                 P(0, 2, up, c[0], c[1]);   // blanco
                 P(1, 1, up, d[0], d[1]);   // azul (arriba) o rojo (abajo) solo
-                cv.Line(a[0], a[1], b[0], b[1], strong); cv.Line(b[0], b[1], c[0], c[1], strong);
-                cv.Line(c[0], c[1], d[0], d[1], strong); cv.Line(d[0], d[1], a[0], a[1], strong);
+                // los bordes de fuera (hacia el blanco) en el color del canal que llega al 100 %
+                const float gC[3] = {0.25f, 0.75f, 0.3f}, bC[3] = {0.3f, 0.4f, 0.95f}, rC[3] = {0.9f, 0.28f, 0.25f};
+                cv.Line(a[0], a[1], b[0], b[1], strong); cv.Line(b[0], b[1], c[0], c[1], gC, 1.5f);
+                cv.Line(c[0], c[1], d[0], d[1], up ? bC : rC, 1.5f); cv.Line(d[0], d[1], a[0], a[1], strong);
                 float m1[2], m2[2];  // diamante interior al 50 %
                 P(-0.5f, 0.5f, up, m1[0], m1[1]); P(0.5f, 0.5f, up, m2[0], m2[1]);
                 float cc[2];
@@ -536,6 +544,20 @@ std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s, const InputConfig* 
                 cv.HLine(a1, px0, px0 + pw, line);
             }
             cv.NoClip();
+            cv.Rect(px0, py0, px0 + pw, py0 + ph, line);
+            for (int k = 0; k <= 9; ++k) {  // números: x abajo (0,0 a 0,8) e y a la izquierda (0,0 a 0,9)
+                char t[8];
+                snprintf(t, sizeof(t), "0.%d", k);
+                float a0, a1;
+                if (k <= 8 && (k % 2 == 0 || pw > fs * 160)) {
+                    P(k / 10.0f, 0, a0, a1);
+                    cv.Text((int)(a0 - Canvas::TextW(t, fs) / 2), (int)(py0 + ph + fs * 3), t, fs, text);
+                }
+                if (k % 2 == 0 || ph > fs * 160) {
+                    P(0, k / 10.0f, a0, a1);
+                    cv.Text((int)px0 - fs * 3 - Canvas::TextW(t, fs), (int)(a1 - fs * 3.5f), t, fs, text);
+                }
+            }
             break;
         }
         default: break;

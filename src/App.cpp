@@ -310,14 +310,17 @@ static int ScopeOverlaySlot(const ScopeConfig& sc, const InputConfig* curveIn, i
     return rt.slot;
 }
 
-// Scope que mide la entrada 'slot' (srcW x srcH) en el recorte y giro de su capa, dibujado en 'dest' (píxeles de
-// salida). 'curveIn': entrada con curva log para la escala en Stops (nullptr = sin Stops). Con 'gpu' tomado.
-static LayerDraw ScopeLayerDraw(const ScopeConfig& sc, int slot, int srcW, int srcH, const float* crop, int rotation, const float* dest,
-                                const InputConfig* curveIn, int lut) {
+// Scope que mide la entrada 'slot' (srcW x srcH) en el recorte 'crop' girada 'sampleRot', dibujado en 'dest' (píxeles de
+// salida) girado 'rot'. 'curveIn': entrada con curva log para la escala en Stops (nullptr = sin Stops). 'hiRes': mide
+// la imagen entera y acumula al tamaño del gráfico en pantalla. Con 'gpu' tomado.
+static LayerDraw ScopeLayerDraw(const ScopeConfig& sc, int slot, int srcW, int srcH, const float* crop, int sampleRot, int rot,
+                                const float* dest0, const InputConfig* curveIn, int lut, bool hiRes) {
     LayerDraw d;
     d.slot = slot;
     memcpy(d.crop, crop, sizeof(d.crop));
-    d.rotation = rotation;
+    d.rotation = sampleRot;
+    // tamaños pares (las texturas de la interfaz no admiten anchos impares)
+    const float dest[4] = {dest0[0], dest0[1], (float)((int)dest0[2] & ~1), (float)((int)dest0[3] & ~1)};
     memcpy(d.dest, dest, sizeof(d.dest));
     d.kscale[0] = d.kscale[1] = 1;
     d.lut = lut;
@@ -325,20 +328,30 @@ static LayerDraw ScopeLayerDraw(const ScopeConfig& sc, int slot, int srcW, int s
     s.type = sc.type;
     s.mode = sc.mode;
     s.chans = ScopeChannels(sc);
-    const bool swap = rotation == 90 || rotation == 270;
+    s.sampleRot = sampleRot;
+    s.rot = rot;
+    const bool turn = rot == 90 || rot == 270;
+    s.localW = (int)(turn ? dest[3] : dest[2]);
+    s.localH = (int)(turn ? dest[2] : dest[3]);
+    ScopePlotRect(sc, s.localW, s.localH, s.plot);
     int cw = std::max(1, (int)std::lround(crop[2] * srcW)), ch = std::max(1, (int)std::lround(crop[3] * srcH));
-    if (swap) std::swap(cw, ch);
-    s.gridW = std::min(cw, sc.type == kScopeWaveform ? 1024 : 960);
-    s.gridH = std::min(ch, 540);
-    ScopeAccumSize(sc.type, s.gridW, s.accW, s.accH);
+    if (sampleRot == 90 || sampleRot == 270) std::swap(cw, ch);
+    if (hiRes) {  // la imagen entera (hasta 4K) y la traza al tamaño del gráfico
+        s.gridW = std::min(cw, 3840);
+        s.gridH = std::min(ch, 2160);
+        s.accW = std::clamp((int)std::lround(s.plot[2]), 64, 4096);
+        s.accH = std::clamp((int)std::lround(s.plot[3]), 64, 4096);
+    } else {
+        s.gridW = std::min(cw, sc.type == kScopeWaveform ? 1024 : 960);
+        s.gridH = std::min(ch, 540);
+        ScopeAccumSize(sc.type, s.gridW, s.accW, s.accH);
+    }
     s.zoom = (float)sc.zoom;
     s.gain = ScopeGain(sc, s.accW, s.accH, s.gridW * s.gridH);
+    s.bright = ScopeBrightness(sc);
+    s.gridAlpha = sc.gridAlpha;
     s.bg = sc.bg;
-    const int W = (int)dest[2], H = (int)dest[3];
-    ScopePlotRect(sc, W, H, s.plot);
-    s.plot[0] += dest[0];
-    s.plot[1] += dest[1];
-    s.overlay = ScopeOverlaySlot(sc, curveIn, W, H);
+    s.overlay = ScopeOverlaySlot(sc, curveIn, s.localW, s.localH);
     ScopeRgbToXyz(sc.mode, s.xyz);
     return d;
 }
@@ -349,14 +362,11 @@ static std::vector<LayerDraw> BuildDraws(const std::vector<LayerConfig>& layers,
                                          const AppConfig& presets, const std::vector<std::pair<int, ICapture*>>& caps, int ow,
                                          int oh) {
     std::vector<LayerDraw> draws;
-    std::set<int> hiddenIds;
-    for (const LayerConfig& l : layers)
-        if (l.hidden) hiddenIds.insert(l.id);
     for (int li : DrawOrder(layers)) {  // cada capa con sus subcapas delante
         const LayerConfig& l = layers[li];
-        if (l.hidden || (l.parent && hiddenIds.count(l.parent))) continue;  // deshabilitada (o su capa)
+        if (l.hidden) continue;  // deshabilitada (en una capa con subcapas, solo su imagen: las subcapas tienen su ojo)
         if (l.kind == 2) {  // scope: mide la imagen de su capa (su entrada, recorte y giro), con el LUT si se pide
-            const int oi = LayerIndexById(layers, l.parent);
+            const int oi = l.parent ? LayerIndexById(layers, l.parent) : li;  // capa de scope suelta: ella misma
             if (oi < 0) continue;
             const LayerConfig& o = layers[oi];
             auto it2 = slots.find(o.input);
@@ -378,7 +388,9 @@ static std::vector<LayerDraw> BuildDraws(const std::vector<LayerConfig>& layers,
             const float dest[4] = {std::round(l.cell[0] * ow), std::round(l.cell[1] * oh), std::round(l.cell[2] * ow),
                                    std::round(l.cell[3] * oh)};
             if (dest[2] < 8 || dest[3] < 8) continue;
-            draws.push_back(ScopeLayerDraw(l.scope, dev, sw, sh, pl.crop, pl.rotation, dest, stopsOk ? &it2->second : nullptr, lut));
+            const int lrot = l.parent ? pl.rotation : l.rotation;  // el giro de su capa (o el suyo, si va suelta)
+            draws.push_back(ScopeLayerDraw(l.scope, dev, sw, sh, pl.crop, l.scope.rotate ? 0 : lrot, l.scope.rotate ? lrot : 0, dest,
+                                           stopsOk ? &it2->second : nullptr, lut, o.scopeHiRes));
             continue;
         }
         auto it = slots.find(l.input);
@@ -3500,7 +3512,7 @@ static void AddScopeMenuItems(LayoutConfig& L, int idx) {
 static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
     ScopeConfig& sc = sl.scope;
     const ScopeConfig before = sc;
-    const int oi = LayerIndexById(L.layers, sl.parent);
+    const int oi = sl.parent ? LayerIndexById(L.layers, sl.parent) : LayerIndexById(L.layers, sl.id);  // suelta: ella misma
     const LayerConfig* owner = oi >= 0 ? &L.layers[oi] : nullptr;
     const InputConfig in = owner ? FcRefInput(owner->input) : InputConfig();
     const bool hasLut = owner && !owner->lut.empty();
@@ -3547,6 +3559,12 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
     }
     ImGui::Checkbox("Retícula", &sc.grid);
     Tip("Líneas y números de la escala.");
+    if (sc.grid) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x));
+        ImGui::SliderFloat("##opacidadReticula", &sc.gridAlpha, 0.05f, 1, "Opacidad %.2f");
+        Tip("Opacidad de las líneas y los números de la retícula.");
+    }
     if (sc.type != kScopeCie) {
         ImGui::SameLine();
         ImGui::BeginDisabled(!hasLut);
@@ -3558,10 +3576,13 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
     } else if (!hasLut && FcCurveIsLog(in.curve)) {
         Hint("El CIE mide la imagen de salida: con una entrada log, pon un LUT en la capa.");
     }
+    ImGui::Checkbox("Girar con la capa", &sc.rotate);
+    Tip("Con la capa girada (monitor vertical), el scope gira con ella y se lee derecho en el monitor girado. "
+        "Desmarcado: el scope queda horizontal y mide la imagen tal como se ve girada.");
     ImGui::PushItemWidth(-1);
     Field("Intensidad");
     ImGui::SliderFloat("##intensidad", &sc.intensity, 0, 1, "%.2f");
-    Tip("Brillo de la traza.");
+    Tip("Brillo de toda la traza por igual: la zona densa y los puntos sueltos suben a la vez, sin despertar antes el ruido.");
     Field("Fondo");
     ImGui::SliderFloat("##fondo", &sc.bg, 0, 1, "%.2f");
     Tip("Opacidad del fondo negro detrás del scope (0 = transparente).");
@@ -3598,6 +3619,13 @@ static void ScopesSection(LayoutConfig& L, int idx) {
     if (ImGui::BeginPopup("##anadirScope")) {
         AddScopeMenuItems(L, idx);
         ImGui::EndPopup();
+    }
+    bool anyScope = false;
+    for (const LayerConfig& x : L.layers) anyScope |= x.kind == 2 && x.parent == ownerId;
+    if (anyScope) {
+        if (ImGui::Checkbox("Alta resolución", &L.layers[idx].scopeHiRes)) MarkDirty();
+        Tip("Todos los scopes de esta capa miden la imagen entera (hasta 4K) y dibujan la traza al tamaño que tienen en "
+            "pantalla: más detalle, más trabajo para la GPU. No cambia la latencia de la salida.");
     }
     int remove = -1;
     for (int k = 0; k < (int)L.layers.size(); ++k) {
@@ -5117,7 +5145,7 @@ static void RunRenderChecks(SelfTest& st) {
                     {
                         std::lock_guard<std::mutex> lk(g.gpu);
                         g.comp->UploadInput(15, flat.data(), W, H, RBR, false, 2);
-                        d = ScopeLayerDraw(sc, 15, W, H, crop, 0, dest, nullptr, -1);
+                        d = ScopeLayerDraw(sc, 15, W, H, crop, 0, 0, dest, nullptr, -1, false);
                         RenderOptions o;
                         g.comp->Render({d}, o, buf.data(), RB);
                     }
@@ -5149,7 +5177,34 @@ static void RunRenderChecks(SelfTest& st) {
                     ++tested;
                     if (!ok) bad += std::string(" ") + ScopeLabel(sc);
                 }
-            snprintf(what, sizeof(what), "scopes en la GPU: la traza cae donde la calcula la CPU (%d scopes y modos)%s%s", tested,
+            {   // girado 90° (monitor vertical) y en alta resolución: el punto del vectorscopio, girado con el scope
+                ScopeConfig sc;
+                sc.type = kScopeVector;
+                sc.grid = false;
+                sc.bg = 1;
+                const float crop[4] = {0, 0, 1, 1}, dest[4] = {200, 100, 600, 800};
+                LayerDraw d;
+                {
+                    std::lock_guard<std::mutex> lk(g.gpu);
+                    d = ScopeLayerDraw(sc, 15, W, H, crop, 0, 90, dest, nullptr, -1, true);
+                    RenderOptions o;
+                    g.comp->Render({d}, o, buf.data(), RB);
+                }
+                float u, v;
+                ScopeMap(sc, col, 0, 0.5f, u, v);
+                // sin girar (localW x localH = 800 x 600): lx, ly; girado 90° horario: x = 600 - ly, y = lx
+                const float lx = d.scope.plot[0] + u * d.scope.plot[2], ly = d.scope.plot[1] + v * d.scope.plot[3];
+                const int ox = (int)(dest[0] + 600 - ly), oy = (int)(dest[1] + lx);
+                float best = 0;
+                for (int y = oy - 3; y <= oy + 3; ++y)
+                    for (int x = ox - 3; x <= ox + 3; ++x) {
+                        float c[3];
+                        UyvyToRgb(buf.data(), RB, x, y, c);
+                        best = std::max(best, std::max(c[0], std::max(c[1], c[2])));
+                    }
+                if (best < 0.35f || d.scope.localW != 800 || d.scope.accW < 400) bad += " girado/alta resolución";
+            }
+            snprintf(what, sizeof(what), "scopes en la GPU: la traza cae donde la calcula la CPU (%d scopes y modos, y girado)%s%s", tested,
                      bad.empty() ? "" : "; fallan:", bad.c_str());
             st.Check(bad.empty() && tested == 17, what);
         }

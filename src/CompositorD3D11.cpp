@@ -19,6 +19,8 @@ struct ScopeCB {
     int32_t cfg[4];
     float opt[4];
     float m0[4], m1[4], m2[4];
+    float ex[4];   // brillo, opacidad de la retícula, giro
+    float loc[4];  // tamaño sin girar y del rectángulo en la salida
 };
 struct ScaleCB {
     float dest[4]; float crop[4]; float size[2]; float k[2];
@@ -474,10 +476,12 @@ void CompositorD3D11::DrawScope(const LayerDraw& l, ID3D11ShaderResourceView* sr
     memcpy(cb.crop, l.crop, sizeof(cb.crop));
     cb.src[0] = (float)srcW; cb.src[1] = (float)srcH; cb.src[2] = (float)sd.gridW; cb.src[3] = (float)sd.gridH;
     cb.acc[0] = (float)sd.accW; cb.acc[1] = (float)sd.accH; cb.acc[2] = sd.gain; cb.acc[3] = sd.bg;
-    cb.cfg[0] = sd.type; cb.cfg[1] = sd.mode; cb.cfg[2] = sd.chans; cb.cfg[3] = l.rotation;
+    cb.cfg[0] = sd.type; cb.cfg[1] = sd.mode; cb.cfg[2] = sd.chans; cb.cfg[3] = sd.sampleRot;
     ID3D11ShaderResourceView* over = sd.overlay >= 0 && HasInput(sd.overlay) ? inputs_[sd.overlay].rgbSRV : nullptr;
     cb.opt[0] = sd.zoom; cb.opt[1] = l.dest[0]; cb.opt[2] = l.dest[1]; cb.opt[3] = over ? 1.0f : 0.0f;
     for (int q = 0; q < 3; ++q) { cb.m0[q] = sd.xyz[q]; cb.m1[q] = sd.xyz[3 + q]; cb.m2[q] = sd.xyz[6 + q]; }
+    cb.ex[0] = sd.bright; cb.ex[1] = sd.gridAlpha; cb.ex[2] = (float)sd.rot;
+    cb.loc[0] = (float)sd.localW; cb.loc[1] = (float)sd.localH; cb.loc[2] = l.dest[2]; cb.loc[3] = l.dest[3];
     UpdateCB(cbScope_, cb);
     ID3D11ShaderResourceView* nulls[2] = {nullptr, nullptr};
 
