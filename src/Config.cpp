@@ -794,10 +794,23 @@ ScaleSettings ResolveScale(const AppConfig& c, const LayerConfig& l, float zoom,
         if (usedId) usedId->clear();
         return l.custom;
     }
-    std::string id = l.scale == "auto" || !FindScalePreset(c, l.scale) ? AutoScalePresetId(zoom) : l.scale;
+    const bool autoMode = l.scale == "auto" || !FindScalePreset(c, l.scale);
+    std::string id = autoMode ? AutoScalePresetId(zoom) : l.scale;
     if (usedId) *usedId = id;
-    if (const ScalePreset* p = FindScalePreset(c, id)) return p->s;
-    for (const ScalePreset& b : BuiltinScalePresets())
-        if (b.id == id) return b.s;
-    return ScaleSettings();
+    auto get = [&](const std::string& pid) {
+        if (const ScalePreset* p = FindScalePreset(c, pid)) return p->s;
+        for (const ScalePreset& b : BuiltinScalePresets())
+            if (b.id == pid) return b.s;
+        return ScaleSettings();
+    };
+    if (!autoMode) return get(id);
+    // Automático, continuo: de Neutro (1:1) a Reducción o Ampliación según cuánto se escala de verdad. El efecto
+    // completo llega a la mitad o al doble; a x0,97 casi no hay nitidez y a x0,03, toda la de Reducción.
+    const ScaleSettings n = get("neutro"), t = get(zoom >= 1 ? "ampliacion" : "reduccion");
+    const float k = std::clamp(std::fabs(std::log2(std::max(zoom, 1e-4f))), 0.0f, 1.0f);
+    ScaleSettings r;
+    r.scaler = id == "neutro" ? n.scaler : t.scaler;
+    r.sharpen = n.sharpen + (t.sharpen - n.sharpen) * k;
+    r.antiRing = n.antiRing + (t.antiRing - n.antiRing) * k;
+    return r;
 }

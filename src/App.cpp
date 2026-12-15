@@ -4165,7 +4165,12 @@ static void ScaleSection(LayerConfig& l) {
 
     Field("Escalado");
     std::string label;
-    if (l.scale == "auto") label = "Automático → " + ScalePresetName(baseId);
+    if (l.scale == "auto") {
+        char b[96];
+        snprintf(b, sizeof(b), "Automático · nitidez %.2f", cur.sharpen);
+        label = b;
+        (void)baseId;
+    }
     else label = ScalePresetName(l.scale);
     if (l.scaleCustom) label += " (modificado)";
     ImGui::SetNextItemWidth(-1);
@@ -4200,8 +4205,9 @@ static void ScaleSection(LayerConfig& l) {
         if (!toDelete.empty()) DeleteScalePreset(toDelete);
         ImGui::EndCombo();
     }
-    Tip("Automático elige según cuánto se escala la capa: Neutro a 1:1, Reducción al reducir y Ampliación al ampliar. "
-        "Los presets están enlazados: si cambias uno, cambian todas las capas que lo usan, en todos los layouts.");
+    Tip("Automático ajusta la nitidez y el anti-ringing según cuánto se escala de verdad la capa (el recorte por el tamaño): "
+        "nada a 1:1 y, de forma continua, hasta los valores de Reducción al reducir a la mitad o menos, o de Ampliación al "
+        "ampliar al doble o más. Los presets están enlazados: si cambias uno, cambian todas las capas que lo usan.");
     Hint(known ? ("Esta capa: " + ZoomText(zoom)).c_str() : "Esta capa: escala desconocida (sin señal)");
     // un preset de serie elegido a mano que ya no es el que toca (p. ej. Neutro en una capa ampliada)
     const ScalePreset* fixedP = l.scale != "auto" ? FindScalePreset(g.ui, l.scale) : nullptr;
@@ -4567,6 +4573,19 @@ static void RunRenderChecks(SelfTest& st) {
         char what[128];
         snprintf(what, sizeof(what), "escalado Automático a 1:1 usa Neutro: diferencia media %.3f códigos", diff);
         st.Check(diff < 0.6, what);
+    }
+    {   // Automático continuo: la nitidez crece con cuánto se escala (x0,97 casi nada; x0,03 la de Reducción)
+        LayerConfig al;
+        const float s100 = ResolveScale(g.ui, al, 1.0f).sharpen, s097 = ResolveScale(g.ui, al, 0.97f).sharpen,
+                    s070 = ResolveScale(g.ui, al, 0.7f).sharpen, s003 = ResolveScale(g.ui, al, 0.03f).sharpen,
+                    s120 = ResolveScale(g.ui, al, 1.2f).sharpen, s300 = ResolveScale(g.ui, al, 3.0f).sharpen;
+        const float red = FindScalePreset(g.ui, "reduccion")->s.sharpen, amp = FindScalePreset(g.ui, "ampliacion")->s.sharpen;
+        char what[200];
+        snprintf(what, sizeof(what), "escalado Automático continuo: nitidez %.3f (1:1) %.3f (x0,97) %.3f (x0,7) %.3f (x0,03) %.3f (x1,2) %.3f (x3)",
+                 s100, s097, s070, s003, s120, s300);
+        st.Check(s100 < 1e-4f && s097 < 0.01f && s070 > s097 && s070 < red && std::fabs(s003 - red) < 1e-4f && s120 > 0 && s120 < amp &&
+                     std::fabs(s300 - amp) < 1e-4f,
+                 what);
     }
 
     LayoutConfig lc;
