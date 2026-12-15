@@ -566,6 +566,13 @@ static void SaveFcFolder() {
 }
 
 struct LutFile { std::string group, name, path; };
+// Carpeta de LUTs como árbol: cada subcarpeta con su nombre, como en el disco.
+struct LutDir {
+    std::map<std::string, LutDir> dirs;
+    std::vector<LutFile> files;
+};
+static LutDir gLutTree;
+static bool gLutTreeScanned = false;
 // .cube de una carpeta y sus subcarpetas; 'group' = subcarpeta (el fabricante).
 static std::vector<LutFile> ScanLuts(const std::string& root) {
     std::vector<LutFile> v;
@@ -585,6 +592,28 @@ static std::vector<LutFile> ScanLuts(const std::string& root) {
     }
     std::sort(v.begin(), v.end(), [](const LutFile& a, const LutFile& b) { return a.group != b.group ? a.group < b.group : a.name < b.name; });
     return v;
+}
+
+static LutDir ScanLutTree(const std::string& root) {
+    LutDir t;
+    std::error_code ec;
+    const fsys::path base = U8Path(root);
+    for (auto it = fsys::recursive_directory_iterator(base, ec); !ec && it != fsys::recursive_directory_iterator(); it.increment(ec)) {
+        const fsys::path& p = it->path();
+        std::string ext = PathU8(p.extension());
+        for (auto& ch : ext) ch = (char)tolower((unsigned char)ch);
+        if (!it->is_regular_file(ec) || ext != ".cube") continue;
+        LutDir* d = &t;
+        for (const fsys::path& part : fsys::relative(p.parent_path(), base, ec))
+            if (PathU8(part) != ".") d = &d->dirs[PathU8(part)];
+        d->files.push_back({"", PathU8(p.stem()), PathU8(p)});
+    }
+    std::function<void(LutDir&)> sortAll = [&](LutDir& d) {
+        std::sort(d.files.begin(), d.files.end(), [](const LutFile& a, const LutFile& b) { return a.name < b.name; });
+        for (auto& [n, sub] : d.dirs) sortAll(sub);
+    };
+    sortAll(t);
+    return t;
 }
 
 static void Save() {
@@ -2156,80 +2185,87 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
             }
         ImGui::EndCombo();
     }
-    Tip("Curva que lleva la señal que entra por aquí. Con una curva log el False Color mide en Stops respecto al gris "
-        "medio; con Rec 709, en IRE (las escalas de Stops no se pueden usar con Rec 709). Si la cámara saca Rec 709 por "
-        "SDI aunque grabe en log, elige Rec 709. Solo afecta al False Color, no a la imagen.");
+    Tip("Curva que lleva la señal que entra por aquí; solo la usa el False Color. Con curva log se mide en Stops respecto "
+        "al gris medio (o en IRE); con Rec 709, en IRE. Si la cámara saca Rec 709 por SDI aunque grabe en log, elige Rec 709.");
     const std::vector<FcCamera>& cams = FcCameras(ic.curve);
     if (cams.empty()) return;  // Rec 709: el 100 % es el blanco, no hay nada que elegir ni medir
     const int cam = std::clamp(ic.camera, 0, (int)cams.size() - 1);
-    const bool pickCamera = cams.size() > 1 || cams[0].name[0];
-    if (pickCamera) Field("Cámara");
-    if (pickCamera) ImGui::SetNextItemWidth(-1);
-    if (pickCamera && ImGui::BeginCombo("##camara", cams[cam].name)) {
-        for (int k = 0; k < (int)cams.size(); ++k)
-            if (ImGui::Selectable(cams[k].name, k == cam) && k != cam) {
-                ic.camera = k;
-                ic.mode = false;
-                ic.measures.clear();
-                g.fcMeasureMsg.erase(s);
-                const std::vector<int>& e = cams[k].eis;
-                if (!e.empty() && std::find(e.begin(), e.end(), ic.ei) == e.end())
-                    ic.ei = !cams[k].nativeOff.empty() ? cams[k].nativeOff[0] : e[0];
-                MarkDirty();
-            }
-        ImGui::EndCombo();
-    }
-    if (pickCamera)
-        Tip("Cámaras de esta curva. Las que tienen el quemado publicado por el fabricante lo traen ya; en el resto hay que "
-            "medirlo. Las ISO nativas de cada cámara salen marcadas en la lista de EI.");
     const FcCamera& camera = cams[cam];
-    if (camera.note) Hint(camera.note);
-    // Modo de la cámara (solo si lo tiene)
+    if (cams.size() > 1 || cams[0].name[0]) {
+        Field("Cámara");
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::BeginCombo("##camara", camera.name)) {
+            for (int k = 0; k < (int)cams.size(); ++k)
+                if (ImGui::Selectable(cams[k].name, k == cam) && k != cam) {
+                    ic.camera = k;
+                    ic.mode = false;
+                    ic.measures.clear();
+                    g.fcMeasureMsg.erase(s);
+                    const std::vector<int>& e = cams[k].eis;
+                    if (!e.empty() && std::find(e.begin(), e.end(), ic.ei) == e.end())
+                        ic.ei = !cams[k].nativeOff.empty() ? cams[k].nativeOff[0] : e[0];
+                    MarkDirty();
+                }
+            ImGui::EndCombo();
+        }
+        if (camera.note) Tip(camera.note);
+    }
+    // modo de la cámara (DR Expansion / Boost, Enhanced Sensitivity) y EI
+    const bool modeRange = camera.mode && camera.modeMinEi;  // el modo tiene sus propios EI (ES de la ALEXA 35)
     if (camera.mode) {
-        if (ImGui::Checkbox(camera.mode, &ic.mode)) { g.fcMeasureMsg.erase(s); MarkDirty(); }
-        if (ic.curve == kCurveLogC4)
-            Tip("Enhanced Sensitivity es una reducción de ruido de la cámara entre EI 2560 y 6400. La curva LogC4 es la "
-                "misma y el quemado no cambia; solo baja el ruido, así que el ruido de fondo publicado deja de valer: "
-                "mídelo con ES activado si lo quieres ver.");
-        else
-            Tip("Márcalo si la cámara tiene activado este modo: cambia las ISO nativas y dónde se quema. El gris medio no "
-                "se mueve. Rotato guarda una medida para cada EI con y sin el modo, y usa la que corresponde.");
-        if (ic.mode && !FcModeActive(ic)) Wrapped(kAmber, "Este modo solo existe en EI %d a %d: con este EI no se aplica.", camera.modeMinEi, camera.modeMaxEi);
+        if (ImGui::Checkbox(camera.mode, &ic.mode)) {
+            if (ic.mode && modeRange) ic.ei = std::clamp(ic.ei, camera.modeMinEi, camera.modeMaxEi);
+            g.fcMeasureMsg.erase(s);
+            MarkDirty();
+        }
+        Tip(modeRange ? "Enhanced Sensitivity (EI 2560 a 6400) reduce el ruido dentro de la cámara. La curva y el quemado no "
+                        "cambian; el ruido sí, así que sus medidas se guardan aparte de las del mismo EI sin ES."
+                      : "Márcalo si la cámara lo tiene activado: cambia las ISO nativas y dónde se quema. Sus medidas se "
+                        "guardan aparte.");
     }
     const bool pickEi = !camera.eis.empty();  // GoPro: la ISO es solo ganancia, no se elige
-    if (pickEi) Field("EI de la cámara");
-    if (pickEi) ImGui::SetNextItemWidth(-1);
-    auto eiLabel = [&](int e) { return std::to_string(e) + (FcIsNativeEI(ic, e) ? "  (nativa)" : ""); };
-    if (pickEi && ImGui::BeginCombo("##ei", eiLabel(ic.ei).c_str())) {
-        for (int e : camera.eis)
-            if (ImGui::Selectable(eiLabel(e).c_str(), e == ic.ei) && e != ic.ei) {
-                ic.ei = e;
-                g.fcMeasureMsg.erase(s);
-                MarkDirty();
+    if (pickEi) {
+        const bool esList = modeRange && ic.mode;
+        Field("EI de la cámara");
+        ImGui::SetNextItemWidth(-1);
+        auto eiLabel = [&](int e) {
+            return std::to_string(e) + (esList ? " ES" : "") + (FcIsNativeEI(ic, e) ? "  (nativa)" : "");
+        };
+        if (ImGui::BeginCombo("##ei", eiLabel(ic.ei).c_str())) {
+            for (int e : camera.eis) {
+                if (esList && (e < camera.modeMinEi || e > camera.modeMaxEi)) continue;
+                if (ImGui::Selectable(eiLabel(e).c_str(), e == ic.ei) && e != ic.ei) {
+                    ic.ei = e;
+                    g.fcMeasureMsg.erase(s);
+                    MarkDirty();
+                }
             }
-        ImGui::EndCombo();
+            ImGui::EndCombo();
+        }
+        Tip("El mismo EI que tiene la cámara. Cada medida se guarda con su EI (y su modo).");
     }
-    if (pickEi)
-        Tip("Pon el mismo EI que tiene la cámara. El quemado depende del EI y Rotato guarda cada medida con el EI (y el modo) "
-        "que había al medir: al cambiar de EI usa la medida de ese EI, o el valor publicado, o nada si no hay.");
+    // quemado y ruido: una línea, el origen en la ayuda
     const FcLimits L = FcInputLimits(ic);
-    auto where = [&](double v) {
-        return StopText(std::round(FcStopsAt(ic.curve, ic.ei, ic.fullLevels, v) * 10) / 10.0) + " Stops · señal " + Num(v * 100, 1) + " %";
+    auto stopsAt = [&](double v) { return StopText(std::round(FcStopsAt(ic.curve, ic.ei, ic.fullLevels, v) * 10) / 10.0); };
+    auto source = [&](int from, int fromEi) {
+        if (from == 1) return std::string("publicado por el fabricante");
+        if (fromEi) return "medido a EI " + std::to_string(fromEi) + ", no a este EI";
+        return std::string("medido");
     };
-    const std::string at = pickEi ? " a EI " + std::to_string(ic.ei) + (L.modeOn ? std::string(" con ") + camera.mode : std::string())
-                                  : std::string();
-    const char* from[] = {"teórico", "publicado por el fabricante", "medido"};
-    if (L.clipFrom == 0)
-        Wrapped(kAmber, "Quemado%s: sin medir. El aviso de quemado no saltará hasta que lo midas.", at.c_str());
-    else if (L.clipFromEi)
-        Wrapped(kAmber, "Quemado%s: %s (medido a EI %d, no a este EI: mídelo aquí si puedes)", at.c_str(), where(L.clipV).c_str(),
-                L.clipFromEi);
-    else
-        Hint(("Quemado" + at + ": " + where(L.clipV) + " (" + from[L.clipFrom] + ")").c_str());
-    if (L.floorV >= 0 && L.floorFromEi)
-        Wrapped(kAmber, "Ruido de fondo%s: %s (medido a EI %d, no a este EI)", at.c_str(), where(L.floorV).c_str(), L.floorFromEi);
-    else if (L.floorV >= 0) Hint(("Ruido de fondo" + at + ": " + where(L.floorV) + " (" + from[L.floorFrom] + ")").c_str());
-    else Hint(("Ruido de fondo" + at + ": sin medir.").c_str());
+    const std::string clipT = L.clipFrom ? stopsAt(L.clipV) : "sin medir";
+    const std::string floorT = L.floorV >= 0 ? stopsAt(L.floorV) : "sin medir";
+    const bool warn = L.clipFrom == 0 || L.clipFromEi;
+    Wrapped(warn ? kAmber : ImGui::GetStyle().Colors[ImGuiCol_TextDisabled], "Quemado %s  ·  Ruido %s", clipT.c_str(), floorT.c_str());
+    if (ImGui::IsItemHovered()) {
+        std::string t = "Stops sobre el gris medio.\nQuemado: " +
+                        (L.clipFrom ? "señal " + Num(L.clipV * 100, 1) + " %, " + source(L.clipFrom, L.clipFromEi)
+                                    : std::string("sin medir: el aviso de quemado no salta hasta que lo midas")) +
+                        "\nRuido de fondo: " +
+                        (L.floorV >= 0 ? "señal " + Num(L.floorV * 100, 1) + " %, " + source(L.floorFrom, L.floorFromEi)
+                                       : std::string("sin medir"));
+        if (camera.note) t += std::string("\n\n") + camera.note;
+        ImGui::SetTooltip("%s", t.c_str());
+    }
     const bool live = c >= 0 && c < (int)g.conns.size() && g.conns[c].cap && g.conns[c].cap->GetStatus().signal;
     double ch[3] = {-1, -1, -1};
     int fw = 0, fh = 0;
@@ -2243,58 +2279,46 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
         if (r >= 0) LogMeasure(ic, s, floor ? "ruido" : "quemado", r, floor ? nullptr : ch, fw, fh, g.conns[c].cap->GetStatus());
         return r;
     };
-    if (pickEi) {
-        const std::string w = "Antes de medir, pon aquí el EI" + std::string(camera.mode ? " y el modo" : "") +
-                              " que tiene la cámara: la medida se guarda para EI " + std::to_string(ic.ei) +
-                              (camera.mode ? (L.modeOn ? std::string(" con ") : std::string(" sin ")) + camera.mode : std::string()) + ".";
-        Hint(w.c_str());
-    }
+    const std::string forEi = pickEi ? " a EI " + std::to_string(ic.ei) + (L.modeOn ? " (" + std::string(camera.mode) + ")" : "") : "";
     ImGui::BeginDisabled(!live);
     if (ImGui::SmallButton("Medir quemado")) {
         const double r = measure(false);
-        if (r < 0) g.fcMeasureMsg[s] = "No hay nada quemado en cuadro: pon una luz que se queme del todo.";
+        if (r < 0) g.fcMeasureMsg[s] = "No hay nada quemado en cuadro.";
         else {
             FcMeasure& m = FcCurrentMeasureRef(ic);
             m.clipV = (float)r;
             for (int k = 0; k < 3; ++k) m.clipCh[k] = (float)ch[k];
-            std::string t = "Quemado medido" + at + ": " + where(r) + ".";
-            if (std::fabs(ch[0] - ch[2]) > 0.002 || std::fabs(ch[1] - ch[2]) > 0.002 || std::fabs(ch[0] - ch[1]) > 0.002)
-                t += " Por canal: R " + Num(ch[0] * 100, 1) + " %, G " + Num(ch[1] * 100, 1) + " %, B " + Num(ch[2] * 100, 1) + " %.";
-            g.fcMeasureMsg[s] = t;
+            g.fcMeasureMsg[s] = "Quemado" + forEi + ": " + stopsAt(r) + ".";
             MarkDirty();
         }
     }
-    Tip("Quita la óptica o pon en cuadro algo que se queme del todo, con mucha luz, y pulsa. Rotato busca en cada canal R, G "
-        "y B el nivel donde se apilan los píxeles: ese es el quemado de esta cámara con este EI (el balance de blancos "
-        "puede dejar cada canal en uno distinto). Sustituye al valor publicado para este EI. Cada medida se apunta "
-        "también en \"Mediciones False Color.csv\", en la carpeta de ajustes de Rotato.");
+    Tip(("Antes, pon aquí el EI" + std::string(camera.mode ? " y el modo" : "") +
+         " de la cámara. Con algo muy quemado en cuadro (sin óptica y mucha luz, o una fuente directa), pulsa: Rotato toma el "
+         "último fotograma y busca, en cada canal, el nivel donde se amontonan los píxeles. Se guarda" + forEi +
+         " y se apunta en \"Mediciones False Color.csv\" en la carpeta de ajustes.").c_str());
     ImGui::SameLine();
     if (ImGui::SmallButton("Medir ruido")) {
         const double r = measure(true);
         if (r < 0) g.fcMeasureMsg[s] = "No se pudo medir.";
         else {
             FcCurrentMeasureRef(ic).floorV = (float)r;
-            g.fcMeasureMsg[s] = "Ruido medido" + at + ": " + where(r) + ".";
+            g.fcMeasureMsg[s] = "Ruido" + forEi + ": " + stopsAt(r) + ".";
             MarkDirty();
         }
     }
-    Tip("Con la tapa puesta en el objetivo, pulsa. Rotato toma el nivel por debajo del cual queda el 99,5 % del ruido: "
-        "por debajo de ahí no hay información útil.");
+    Tip(("Con la tapa puesta, pulsa: Rotato toma el nivel por debajo del cual queda el 99,5 % del ruido. Se guarda" + forEi + ".")
+            .c_str());
     ImGui::EndDisabled();
     const FcMeasure* cur = FcCurrentMeasure(ic);
     if (cur && (cur->clipV >= 0 || cur->floorV >= 0)) {
         ImGui::SameLine();
-        if (ImGui::SmallButton("Olvidar medida")) {
+        if (ImGui::SmallButton("Olvidar")) {
             ic.measures.erase(FcMeasureKey(ic.ei, FcModeActive(ic)));
             g.fcMeasureMsg.erase(s);
             MarkDirty();
         }
-        Tip("Borra la medida de este EI (y modo) y vuelve al valor publicado, o a sin medir.");
+        Tip(("Borra las medidas" + forEi + ".").c_str());
     }
-    int others = 0;
-    for (auto& [k, m] : ic.measures)
-        if (k != FcMeasureKey(ic.ei, FcModeActive(ic)) && (m.clipV >= 0 || m.floorV >= 0)) ++others;
-    if (others) Hint(("Hay medidas guardadas para " + std::to_string(others) + " EI más.").c_str());
     auto mm = g.fcMeasureMsg.find(s);
     if (mm != g.fcMeasureMsg.end()) Hint(mm->second.c_str());
 }
@@ -2462,7 +2486,6 @@ static void FalseColorEditor() {
         "lo que se exporta dependen de ella. Una escala de Stops vale para cualquier cámara con curva log. Abierta desde "
         "una capa, es la entrada de esa capa.");
     ImGui::EndGroup();
-    if (link) Hint(("Editando la escala de la capa " + std::to_string(link->id) + ".").c_str());
 
     s = FcEditable(g.fcEditScale);
     if (!s) { ImGui::End(); return; }
@@ -2565,9 +2588,6 @@ static void FalseColorEditor() {
         s = FcEditable(g.fcEditScale);
         if (!s) { ImGui::End(); return; }
     }
-    Hint(s->stops ? "Mide en Stops respecto al gris medio."
-                  : refLog ? "Mide en IRE: % de la señal log tal como llega. El quemado está donde se quema el sensor, no en el 100 %."
-                           : "Mide en IRE: % de la señal Rec 709. El 100 % es el blanco; hasta 109 % es superblanco.");
 
     // ---- la barra
     ImGui::Dummy(ImVec2(0, 6 * g.dpi));
@@ -2779,9 +2799,9 @@ static void FalseColorEditor() {
                    "entrada), y cualquier píxel con un canal R, G o B quemado, en este color aunque su luminancia sea más baja."
                  : "En Rec 709 el quemado es el 100 %: desde ahí (menos el margen) en este color, y también cualquier píxel "
                    "con un canal R, G o B en el 100 % o más.");
-    ImGui::BeginDisabled(!s->clipOn);
     if (ImGui::ColorEdit3("##clipcol", s->clipRgb, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel)) MarkDirty();
     ImGui::SameLine();
+    ImGui::BeginDisabled(!s->clipOn);
     marginCombo("##clipm", s->clipMargin, true);
     Tip("Cuánto antes del quemado empieza el aviso por luminancia. El aviso de canal quemado va siempre justo en el quemado.");
     ImGui::EndDisabled();
@@ -2792,9 +2812,9 @@ static void FalseColorEditor() {
         if (ImGui::Checkbox("Sin información", &s->floorOn)) MarkDirty();
         Tip("Un tramo pegado al ruido de fondo de la entrada: por debajo no hay detalle útil. Solo aparece si el ruido está "
             "publicado (ALEXA 35 hasta EI 3200) o medido en la entrada con la tapa puesta.");
-        ImGui::BeginDisabled(!s->floorOn);
         if (ImGui::ColorEdit3("##floorcol", s->floorRgb, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel)) MarkDirty();
         ImGui::SameLine();
+        ImGui::BeginDisabled(!s->floorOn);
         marginCombo("##floorm", s->floorMargin, false);
         ImGui::EndDisabled();
         ImGui::EndGroup();
@@ -2875,7 +2895,9 @@ static void FalseColorEditor() {
 
 static void LutSection(LayerConfig& l) {
     Field("LUT");
-    ImGui::SetNextItemWidth(-1);
+    const float rb = (gIcons ? ImGui::GetFrameHeight() : ImGui::CalcTextSize("Refrescar").x + ImGui::GetStyle().FramePadding.x * 2) +
+                     ImGui::GetStyle().ItemSpacing.x;
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - rb);
     {
         const float cw = ImGui::GetContentRegionAvail().x;
         ImGui::SetNextWindowSizeConstraints(ImVec2(cw, 0), ImVec2(cw, FLT_MAX));
@@ -2898,34 +2920,21 @@ static void LutSection(LayerConfig& l) {
         }
         if (!toRemove.empty()) RemoveLut(toRemove);
         ImGui::Separator();
-        auto lutMenu = [&](const char* title, const std::vector<LutFile>& files, const char* empty) {
-            if (!ImGui::BeginMenu(title)) return;
-            if (files.empty()) ImGui::TextDisabled("%s", empty);
-            for (size_t i = 0; i < files.size();) {
-                const std::string grp = files[i].group;
-                size_t j = i;
-                while (j < files.size() && files[j].group == grp) ++j;
-                const bool open = grp.empty() || ImGui::BeginMenu(grp.c_str());
-                if (open) {
-                    for (size_t k = i; k < j; ++k)
-                        if (ImGui::MenuItem(files[k].name.c_str())) { l.lut = AddLut(files[k].path); MarkDirty(); }
-                    if (!grp.empty()) ImGui::EndMenu();
+        if (!gLutTreeScanned) { gLutTree = ScanLutTree(UserLutFolder()); gLutTreeScanned = true; }
+        // carpetas como submenús con su nombre, y los .cube sueltos de la carpeta de LUTs debajo
+        std::function<void(const LutDir&)> tree = [&](const LutDir& d) {
+            for (const auto& [name, sub] : d.dirs)
+                if (ImGui::BeginMenu(name.c_str())) {
+                    tree(sub);
+                    ImGui::EndMenu();
                 }
-                i = j;
-            }
-            ImGui::EndMenu();
+            for (const LutFile& f : d.files)
+                if (ImGui::MenuItem(f.name.c_str())) { l.lut = AddLut(f.path); MarkDirty(); }
         };
-        static std::vector<LutFile> mine;
-        static double scanned = -10;
-        if (Now() - scanned > 2.0) {  // se vuelve a mirar al abrir la lista
-            mine = ScanLuts(UserLutFolder());
-            scanned = Now();
-        }
-        lutMenu("Carpeta de LUTs", mine, "Vacía: copia tus .cube en la carpeta LUTs de los ajustes de Rotato.");
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s\nLas LUTs de fabricante que trae Rotato se copian aquí al arrancar. Añade tus .cube en "
-                              "esta carpeta (en subcarpetas si quieres agruparlas).",
-                              UserLutFolder().c_str());
+        if (gLutTree.dirs.empty() && gLutTree.files.empty())
+            ImGui::TextDisabled("Carpeta de LUTs vacía");
+        tree(gLutTree);
+        ImGui::Separator();
         if (ImGui::Selectable("Cargar .cube...")) {
             std::string p = ChooseCubeFile();
             if (!p.empty()) { l.lut = AddLut(p); MarkDirty(); }
@@ -2936,6 +2945,12 @@ static void LutSection(LayerConfig& l) {
         "con interpolación tetraédrica y sin retraso. Varias capas de la misma entrada pueden llevar LUTs distintos. "
         "Los .cube suelen esperar la señal en rango completo (0-1): así trabaja Rotato una vez leída la entrada con su "
         "ajuste de niveles.");
+    ImGui::SameLine();
+    if (IconButton("refrescarLuts", ICON_RESET, "Refrescar",
+                   "Vuelve a leer la carpeta de LUTs: para que salgan los .cube y carpetas que acabas de copiar.")) {
+        gLutTree = ScanLutTree(UserLutFolder());
+        gLutTreeScanned = true;
+    }
     if (!l.lut.empty()) {
         const LutEntry* e = FindLut(l.lut);
         std::string info, err;
@@ -4181,6 +4196,13 @@ static void RunRenderChecks(SelfTest& st) {
         const std::string dst = PathU8(tmp);
         const int first = SyncBundledLuts(plat::BundledPath("LUTs"), dst);
         const int copiedN = (int)ScanLuts(dst).size();
+        {   // el menú enseña las carpetas tal como están en el disco: 709 y dentro cada fabricante
+            const LutDir t = ScanLutTree(plat::BundledPath("LUTs"));
+            auto it709 = t.dirs.find("709");
+            const bool okTree = it709 != t.dirs.end() && it709->second.dirs.count("GoPro") && it709->second.dirs.count("Arri LogC3") &&
+                                t.files.empty();
+            st.Check(okTree, "LUTs: el menú sigue las carpetas del disco (709 > GoPro, Arri LogC3...)");
+        }
         bool userKept = false, restored = false, second = false;
         if (!luts.empty()) {
             const fsys::path one = U8Path(dst) / fsys::relative(U8Path(luts[0].path), U8Path(plat::BundledPath("LUTs")), ec);

@@ -143,9 +143,17 @@ const std::vector<FcCamera>& FcCameras(int c) {
         table[kCurveVLog].clear();
         table[kCurveDLog].clear();
         table[kCurveFLog2].clear();
+        // Sony: todas usan la misma curva S-Log3; cambian el sensor (quemado, sin publicar) y las ISO nativas.
         table[kCurveSLog3].push_back({"Sony VENICE", gen, {500, 2500}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
         table[kCurveSLog3].push_back({"Sony VENICE 2 8K", gen, {800, 3200}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
         table[kCurveSLog3].push_back({"Sony VENICE 2 6K", gen, {500, 2500}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
+        table[kCurveSLog3].push_back({"Sony BURANO", gen, {800, 3200}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
+        table[kCurveSLog3].push_back({"Sony FX9", gen, {800, 4000}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
+        table[kCurveSLog3].push_back({"Sony FX6", gen, {800, 12800}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
+        table[kCurveSLog3].push_back({"Sony FX5", gen, {800, 4000, 12800}, {}, nullptr, 0, 0,
+                                      "Sin datos publicados de quemado: mídelo. Con Dual Gain, la base es 800 y el EI llega a 3200."});
+        table[kCurveSLog3].push_back({"Sony FX3", gen, {800, 12800}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
+        table[kCurveSLog3].push_back({"Sony FX30", gen, {800, 2500}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
         table[kCurveVLog].push_back({"Panasonic", gen, {}, {}, "DR Expansion / Boost", 0, 0,
                                      "Sin datos publicados de quemado: mídelo (con y sin Dynamic Range Boost si la cámara lo tiene)."});
         {
@@ -164,7 +172,7 @@ const std::vector<FcCamera>& FcCameras(int c) {
             table[k].push_back({"Otra cámara", gen, {}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo en la entrada."});
         // GoPro: la ISO es ganancia, la curva es la misma: no se elige EI.
         table[kCurveGPLog] = {{"", {}, {}, {}, nullptr, 0, 0,
-                               "Curva de GoPro (base 400), con el gris donde lo pone la LUT \"GP-Log_to_Rec.709\" (+2 EV, señal "
+                               "Curva de GoPro (base 400), con el gris donde lo pone la LUT \"GoPro GP-Log to Rec709 2EV\" (+2 EV, señal "
                                "49 %, expuesto 2 Stops por debajo para ganar altas luces). La señal al 100 % está a +4,5 Stops del gris. El quemado no está publicado: mídelo."}};
         table[kCurveProtune] = {{"", {}, {}, {}, nullptr, 0, 0,
                                  "Curva de GoPro (base 113), con el gris donde lo pone la LUT \"GoPro Protune Flat to Rec709 2EV\" (señal "
@@ -256,7 +264,7 @@ double FcDecode(int curve, int ei, double y) {
                                      : std::pow(10.0, (y - 0.790453) / 0.344676) / 0.555556 - 0.009468 / 0.555556;
     // GoPro HERO (github.com/xtremestuff/protune-transforms, curvas reconstruidas): L = (B^v - 1) / (B - 1), base 400
     // en GP-Log y 113 en Protune Flat.
-    // GP-Log: el gris del 18 % donde lo pone la LUT de GoPro "GP-Log_to_Rec.709" (la entrada que sale en el gris de
+    // GP-Log: el gris del 18 % donde lo pone la LUT de GoPro "GoPro GP-Log to Rec709 2EV" (la entrada que sale en el gris de
     // Rec 709, 0,409): señal 0,49043, L = 0,04483. El mismo cálculo con su LUT de GP-Log2 da 0,5415 (GoPro publica 0,5417).
     case kCurveGPLog:
         return (std::pow(400.0, y) - 1.0) / 399.0 * (0.18 / ((std::pow(400.0, 0.49043) - 1.0) / 399.0));
