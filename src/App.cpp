@@ -2211,9 +2211,14 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
     const char* from[] = {"teórico", "publicado por el fabricante", "medido"};
     if (L.clipFrom == 0)
         Wrapped(kAmber, "Quemado%s: sin medir. El aviso de quemado no saltará hasta que lo midas.", at.c_str());
+    else if (L.clipFromEi)
+        Wrapped(kAmber, "Quemado%s: %s (medido a EI %d, no a este EI: mídelo aquí si puedes)", at.c_str(), where(L.clipV).c_str(),
+                L.clipFromEi);
     else
         Hint(("Quemado" + at + ": " + where(L.clipV) + " (" + from[L.clipFrom] + ")").c_str());
-    if (L.floorV >= 0) Hint(("Ruido de fondo" + at + ": " + where(L.floorV) + " (" + from[L.floorFrom] + ")").c_str());
+    if (L.floorV >= 0 && L.floorFromEi)
+        Wrapped(kAmber, "Ruido de fondo%s: %s (medido a EI %d, no a este EI)", at.c_str(), where(L.floorV).c_str(), L.floorFromEi);
+    else if (L.floorV >= 0) Hint(("Ruido de fondo" + at + ": " + where(L.floorV) + " (" + from[L.floorFrom] + ")").c_str());
     else Hint(("Ruido de fondo" + at + ": sin medir.").c_str());
     const bool live = c >= 0 && c < (int)g.conns.size() && g.conns[c].cap && g.conns[c].cap->GetStatus().signal;
     double ch[3] = {-1, -1, -1};
@@ -3907,6 +3912,13 @@ static void RunRenderChecks(SelfTest& st) {
             snprintf(what, sizeof(what), "False Color: GoPro GP-Log2, gris medio en código %.1f (GoPro: 554), señal 100 %% a %+.2f Stops",
                      gp * 1023, top);
             st.Check(std::fabs(gp * 1023 - 554) < 1.0 && std::fabs(top - std::log2(1 / 0.0517)) < 0.01, what);
+            // GP-Log (HERO): base 400, misma posición de gris; el 100 % también a +4,27
+            const double gq = FcEncode(kCurveGPLog, 800, 0.18), topq = FcStopsAt(kCurveGPLog, 800, true, 1.0);
+            snprintf(what, sizeof(what), "False Color: GoPro GP-Log (HERO), gris medio en señal %.1f %%, señal 100 %% a %+.2f Stops",
+                     gq * 100, topq);
+            st.Check(std::fabs(gq - std::log(0.0517 * 399 + 1) / std::log(400.0)) < 1e-4 &&
+                         std::fabs(topq - std::log2(1 / 0.0517)) < 0.01,
+                     what);
         }
         const double g4 = FcEncode(kCurveLogC4, 800, 0.18), s3 = FcEncode(kCurveSLog3, 800, 0.18) * 1023;
         snprintf(what, sizeof(what), "falso color: gris medio LogC4 %.4f (ARRI: 0,2784) y S-Log3 código %.1f (Sony: 420)", g4, s3);
@@ -3947,14 +3959,31 @@ static void RunRenderChecks(SelfTest& st) {
             FcCurrentMeasureRef(e8).clipV = 0.9f;
             const bool m800 = FcInputLimits(e8).clipFrom == 2 && std::fabs(FcInputLimits(e8).clipV - 0.9) < 1e-6;
             e8.ei = 1600;
-            const bool other = FcInputLimits(e8).clipFrom == 0;
+            const bool other = FcInputLimits(e8).clipFrom == 2 && FcInputLimits(e8).clipFromEi == 800;  // usa la de EI 800, avisando
             e8.mode = true;
             e8.ei = 800;
             const bool modeKeepsPublished = FcInputLimits(e8).clipFrom == 1;
             e8.mode = false;
             const bool back = FcInputLimits(e8).clipFrom == 2;
             st.Check(offUnmeasured && onPublished && m800 && other && modeKeepsPublished && back,
-                     "False Color: X9-8K nativas 320/1600 y 800/4000 con DR Expansion; la medida vale solo para su EI y modo");
+                     "False Color: X9-8K nativas 320/1600 y 800/4000 con DR Expansion; la medida es de su EI y modo (en otro EI sin datos se usa avisando)");
+        }
+        {   // Sin datos en un EI: se usa la medida de la ISO nativa antes que la de un EI más cercano
+            InputConfig v2;
+            v2.curve = kCurveSLog3;
+            v2.camera = 1;  // VENICE 2 8K, nativas 800/3200
+            v2.measures[FcMeasureKey(800, false)].clipV = 0.90f;
+            v2.measures[FcMeasureKey(1250, false)].clipV = 0.85f;
+            v2.ei = 1600;
+            const FcLimits b = FcInputLimits(v2);
+            v2.ei = 800;
+            const FcLimits own = FcInputLimits(v2);
+            InputConfig c3;  // LogC3 nunca usa medidas de otro EI (la curva cambia con el EI)
+            c3.curve = kCurveLogC3;
+            c3.ei = 1600;
+            c3.measures[FcMeasureKey(800, false)].floorV = 0.1f;
+            st.Check(b.clipFromEi == 800 && std::fabs(b.clipV - 0.9) < 1e-6 && own.clipFromEi == 0 && FcInputLimits(c3).floorV < 0,
+                     "False Color: EI sin medir usa la medida de la ISO nativa (avisando); LogC3 no");
         }
         // ALEXA 35 Enhanced Sensitivity: misma curva y mismo quemado; el ruido publicado deja de valer
         {

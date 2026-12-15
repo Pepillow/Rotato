@@ -25,6 +25,7 @@ enum FcCurve {
     kCurveFLog,
     kCurveFLog2,
     kCurveGPLog2,
+    kCurveGPLog,
     kCurveCount
 };
 
@@ -72,6 +73,9 @@ struct FcLimits {
     double floorV = -1; // -1 = desconocido
     int floorFrom = 0;
     bool modeOn = false;
+    // Sin dato publicado ni medida en este EI: se usa la medida de otro EI de la misma cámara y modo (la nativa
+    // si está medida, si no la más cercana). 0 = no hace falta.
+    int clipFromEi = 0, floorFromEi = 0;
 };
 FcLimits FcInputLimits(const InputConfig& in);
 
