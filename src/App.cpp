@@ -5701,6 +5701,7 @@ static const Scene kScenes[] = {
     {1280, 900, 0, 1, true, -1, true, true, -5, "i_escalado_capa.ppm"},
     {1280, 720, 0, 0, false, -1, true, true, -6, "j_escala_125.ppm"},
     {1600, 960, 1, 0, false, 0, true, true, -7, "k_falso_color.ppm"},
+    {1600, 960, 1, 1, false, -1, true, true, -8, "l_scopes.ppm"},
     {1280, 720, 0, -1, false, -1, true, true, -2, "g_renombrar.ppm"},
 };
 static const int kSceneCount = (int)(sizeof(kScenes) / sizeof(kScenes[0]));
@@ -5891,6 +5892,25 @@ int RotatoMain(int argc, char** argv) {
             g.scaleEditOpen = sc.edit == -5;              // ajustes de escalado de la capa
             g.scrollRightEnd = sc.edit == -5;
             g.fcEditOpen = false;
+            if (sc.edit == -8) {  // scopes: la capa a toda la salida con un Waveform y un Vectorscopio
+                LayoutConfig& L = g.ui.layouts[sc.layout];
+                LayerConfig& l = L.layers[sc.sel];
+                l.cell[0] = l.cell[1] = 0; l.cell[2] = l.cell[3] = 1;
+                const int pid = l.id;
+                for (int t : {kScopeWaveform, kScopeVector}) {
+                    LayerConfig s2;
+                    s2.kind = 2;
+                    s2.parent = pid;
+                    s2.scope.type = t;
+                    if (t == kScopeWaveform) { s2.rel[0] = 0.02f; s2.rel[1] = 0.5f; s2.rel[2] = 0.5f; s2.rel[3] = 0.47f; }
+                    else { s2.rel[0] = 0.62f; s2.rel[1] = 0.42f; s2.rel[2] = 0.33f; s2.rel[3] = 0.55f; }
+                    s2.id = NextLayerId(L);
+                    L.layers.push_back(s2);
+                    if (t == kScopeWaveform) g.scopeOpen.insert(s2.id);
+                }
+                SyncSubLayers(L);
+                g.scrollRightEnd = true;
+            }
             if (sc.edit == -7) {  // falso color: entrada 1 en LogC4, capa en falso color y el editor abierto
                 g.ui.inputs[0].curve = kCurveLogC4;
                 g.ui.inputs[0].ei = 800;
