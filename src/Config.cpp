@@ -55,6 +55,8 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
             l.fc = tok.substr(3);
         } else if (tok == "legend") {
             l.kind = 1;
+        } else if (tok == "scope") {
+            l.kind = 2;
         } else if (tok.rfind("legendof=", 0) == 0) {  // versiones anteriores
             l.parent = atoi(tok.c_str() + 9);
         } else if (tok.rfind("parent=", 0) == 0) {
@@ -423,6 +425,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (!l.fc.empty()) fprintf(f, " fc=%s", l.fc.c_str());
         if (l.fcAfterLut) fprintf(f, " fcafterlut");
         if (l.kind == 1) fprintf(f, " legend");
+        if (l.kind == 2) fprintf(f, " scope");
         if (l.parent) {
             fprintf(f, " parent=%d", l.parent);
             if (l.rel[2] > 0) fprintf(f, " rel=%.5f,%.5f,%.5f,%.5f", l.rel[0], l.rel[1], l.rel[2], l.rel[3]);
