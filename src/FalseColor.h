@@ -43,6 +43,7 @@ struct FcCamera {
     const char* mode = nullptr;      // nombre del modo, o nullptr si la cámara no lo tiene
     int modeMinEi = 0, modeMaxEi = 0; // EI en los que existe el modo (0 = todos)
     const char* note = nullptr;      // qué se sabe de esta cámara (para la interfaz)
+    const char* modeTag = nullptr;   // sufijo de los EI con el modo ("ES")
 };
 const std::vector<FcCamera>& FcCameras(int curve);
 const FcCamera& FcCameraOf(const InputConfig& in);

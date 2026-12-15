@@ -110,6 +110,8 @@ struct LayerConfig {
     // 0 = imagen de la entrada; 1 = leyenda del falso color (barra con los colores y los diafragmas de la
     // escala 'fc', con la curva y el quemado de la entrada 'input').
     int kind = 0;
+    int legendOf = 0;              // leyenda creada desde la capa con este id: la sigue (entrada y escala) y se va con ella
+    bool hidden = false;           // capa deshabilitada (no se dibuja, pero no se borra)
 };
 
 // LUT de la biblioteca: los .cube cargados alguna vez, para elegirlos rápido en cualquier capa.

@@ -137,7 +137,7 @@ const std::vector<FcCamera>& FcCameras(int c) {
             for (auto& p : kLogC4) e.push_back(p.ei);
             e.push_back(4000); e.push_back(5000); e.push_back(6400);
             table[kCurveLogC4] = {{"ARRI ALEXA 35", e, {800}, {800}, "Enhanced Sensitivity (ES)", 2560, 6400,
-                                   "Quemado y ruido publicados por ARRI para cada EI (el ruido, hasta EI 3200 y sin ES)."}};
+                                   "Quemado y ruido publicados por ARRI para cada EI (el ruido, hasta EI 3200 y sin ES).", "ES"}};
         }
         table[kCurveSLog3].clear();
         table[kCurveVLog].clear();
@@ -150,8 +150,9 @@ const std::vector<FcCamera>& FcCameras(int c) {
         table[kCurveSLog3].push_back({"Sony BURANO", gen, {800, 3200}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
         table[kCurveSLog3].push_back({"Sony FX9", gen, {800, 4000}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
         table[kCurveSLog3].push_back({"Sony FX6", gen, {800, 12800}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
-        table[kCurveSLog3].push_back({"Sony FX5", gen, {800, 4000, 12800}, {}, nullptr, 0, 0,
-                                      "Sin datos publicados de quemado: mídelo. Con Dual Gain, la base es 800 y el EI llega a 3200."});
+        table[kCurveSLog3].push_back({"Sony FX5", gen, {800, 4000, 12800}, {800}, "Dual Gain", 1, 3200,
+                                      "Sin datos publicados de quemado: mídelo, con y sin Dual Gain. Con Dual Gain la base es 800 "
+                                      "y el EI llega como mucho a 3200."});
         table[kCurveSLog3].push_back({"Sony FX3", gen, {800, 12800}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
         table[kCurveSLog3].push_back({"Sony FX30", gen, {800, 2500}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo."});
         table[kCurveVLog].push_back({"Panasonic", gen, {}, {}, "DR Expansion / Boost", 0, 0,

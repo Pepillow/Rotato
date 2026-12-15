@@ -266,7 +266,11 @@ static std::vector<LayerDraw> BuildDraws(const std::vector<LayerConfig>& layers,
                                          const AppConfig& presets, const std::vector<std::pair<int, ICapture*>>& caps, int ow,
                                          int oh) {
     std::vector<LayerDraw> draws;
+    std::set<int> hiddenIds;
+    for (const LayerConfig& l : layers)
+        if (l.hidden) hiddenIds.insert(l.id);
     for (const LayerConfig& l : layers) {
+        if (l.hidden || (l.legendOf && hiddenIds.count(l.legendOf))) continue;  // deshabilitada (o la capa de su leyenda)
         auto it = slots.find(l.input);
         int c = -1;
         InputConfig legendIn;  // la leyenda va entera, sin el recorte de la entrada
@@ -810,6 +814,8 @@ static bool gIcons = false;            // fuente de iconos de Windows (Segoe MDL
 #define ICON_ROT_L "\xee\x9e\xa7"    // E7A7
 #define ICON_ROT_R "\xee\x9e\xa6"    // E7A6
 #define ICON_FULL "\xee\x9d\x80"     // E740
+#define ICON_VIEW "\xee\xa2\x90"     // E890
+#define ICON_HIDE "\xee\xb4\x9a"     // ED1A
 static const ImU32 kLayerCol[] = {IM_COL32(86, 170, 255, 255), IM_COL32(255, 166, 77, 255),
                                   IM_COL32(110, 214, 140, 255), IM_COL32(236, 112, 196, 255),
                                   IM_COL32(240, 214, 90, 255),  IM_COL32(160, 140, 255, 255),
@@ -2211,17 +2217,19 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
         if (camera.note) Tip(camera.note);
     }
     // modo de la cámara (DR Expansion / Boost, Enhanced Sensitivity) y EI
-    const bool modeRange = camera.mode && camera.modeMinEi;  // el modo tiene sus propios EI (ES de la ALEXA 35)
+    const bool modeRange = camera.mode && camera.modeMinEi;  // el modo tiene sus propios EI (ES, Dual Gain)
     if (camera.mode) {
         if (ImGui::Checkbox(camera.mode, &ic.mode)) {
             if (ic.mode && modeRange) ic.ei = std::clamp(ic.ei, camera.modeMinEi, camera.modeMaxEi);
             g.fcMeasureMsg.erase(s);
             MarkDirty();
         }
-        Tip(modeRange ? "Enhanced Sensitivity (EI 2560 a 6400) reduce el ruido dentro de la cámara. La curva y el quemado no "
-                        "cambian; el ruido sí, así que sus medidas se guardan aparte de las del mismo EI sin ES."
-                      : "Márcalo si la cámara lo tiene activado: cambia las ISO nativas y dónde se quema. Sus medidas se "
-                        "guardan aparte.");
+        Tip(camera.modeTag ? "Enhanced Sensitivity (EI 2560 a 6400) reduce el ruido dentro de la cámara. La curva y el quemado no "
+                             "cambian; el ruido sí, así que sus medidas se guardan aparte de las del mismo EI sin ES."
+            : modeRange ? "Márcalo si la cámara lo tiene activado. Solo deja los EI que admite el modo, y sus medidas se guardan "
+                          "aparte de las del mismo EI sin él."
+                        : "Márcalo si la cámara lo tiene activado: cambia las ISO nativas y dónde se quema. Sus medidas se "
+                          "guardan aparte.");
     }
     const bool pickEi = !camera.eis.empty();  // GoPro: la ISO es solo ganancia, no se elige
     if (pickEi) {
@@ -2229,7 +2237,8 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
         Field("EI de la cámara");
         ImGui::SetNextItemWidth(-1);
         auto eiLabel = [&](int e) {
-            return std::to_string(e) + (esList ? " ES" : "") + (FcIsNativeEI(ic, e) ? "  (nativa)" : "");
+            return std::to_string(e) + (esList && camera.modeTag ? std::string(" ") + camera.modeTag : std::string()) +
+                   (FcIsNativeEI(ic, e) ? "  (nativa)" : "");
         };
         if (ImGui::BeginCombo("##ei", eiLabel(ic.ei).c_str())) {
             for (int e : camera.eis) {
@@ -2358,6 +2367,29 @@ static void FcScaleCombo(const char* id, LayerConfig& l, const InputConfig& in, 
                  : "La entrada es Rec 709: solo escalas IRE. Las de Stops necesitan la curva log de la cámara: elígela en la entrada.");
 }
 
+// Leyendas creadas desde una capa: siguen su entrada y su escala, y se van con ella (o al quitarle el False Color).
+static void FcSyncLegends(LayoutConfig& L) {
+    for (int k = (int)L.layers.size() - 1; k >= 0; --k) {
+        LayerConfig& lg = L.layers[k];
+        if (lg.kind != 1 || !lg.legendOf) continue;
+        const LayerConfig* owner = nullptr;
+        for (const LayerConfig& o : L.layers)
+            if (o.id == lg.legendOf && o.kind == 0) owner = &o;
+        if (!owner || owner->fc.empty()) {
+            L.layers.erase(L.layers.begin() + k);
+            if (g.selLayer == k) g.selLayer = -1;
+            else if (g.selLayer > k) --g.selLayer;
+            MarkDirty();
+            continue;
+        }
+        if (lg.input != owner->input || lg.fc != owner->fc) {
+            lg.input = owner->input;
+            lg.fc = owner->fc;
+            MarkDirty();
+        }
+    }
+}
+
 // Vista de la capa: imagen normal o False Color, con su escala.
 static void FalseColorSection(LayerConfig& l) {
     const InputConfig in = FcRefInput(l.input);
@@ -2378,6 +2410,36 @@ static void FalseColorSection(LayerConfig& l) {
     if (ImGui::Button("Editar")) FcOpenEditor(l.fc, l.input, l.id);
     Tip("Abre la ventana False Color: colores por tramo, unir y dividir, aviso de quemado, importar .tfc4 de OmniScope y "
         "exportar .tfc4 o .cube. La escala que elijas allí pasa a esta capa.");
+    {   // leyenda: una capa más (se mueve y escala como las demás) que sigue a esta
+        LayoutConfig* Lc = CurrentLayout();
+        int leg = -1;
+        if (Lc)
+            for (int k = 0; k < (int)Lc->layers.size(); ++k)
+                if (Lc->layers[k].kind == 1 && Lc->layers[k].legendOf == l.id) leg = k;
+        bool on = leg >= 0;
+        if (Lc && ImGui::Checkbox("Leyenda", &on)) {
+            if (on) {
+                LayerConfig lg;
+                lg.kind = 1;
+                lg.legendOf = l.id;
+                lg.input = l.input;
+                lg.fc = l.fc;
+                lg.cell[0] = l.cell[0];  // una franja abajo de la capa
+                lg.cell[2] = l.cell[2];
+                lg.cell[3] = l.cell[3] * 0.08f;
+                lg.cell[1] = l.cell[1] + l.cell[3] - lg.cell[3];
+                lg.id = NextLayerId(*Lc);
+                Lc->layers.push_back(lg);  // 'l' ya no vale a partir de aquí
+            } else {
+                Lc->layers.erase(Lc->layers.begin() + leg);
+                if (g.selLayer > leg) --g.selLayer;
+            }
+            MarkDirty();
+            return;
+        }
+        Tip("Añade la barra del False Color (colores y Stops o IRE) como una capa delante: se mueve y se escala como "
+            "cualquier capa y sigue a esta (entrada y escala). Se quita al desmarcarlo o al quitar el False Color.");
+    }
     if (const FcScale* cur = FcFindScale(g.ui, l.fc)) {
         ImGui::Dummy(ImVec2(0, 2));
         ImGui::PushID("leyenda");
@@ -3064,6 +3126,7 @@ static void RightPanel(std::vector<void*>& refs) {
     if (!CanReset(*L)) Hint("Layout propio sin guardar: pulsa Guardar para tener un punto de restablecer.");
 
     // ---- capas (la primera de la lista es la de delante)
+    FcSyncLegends(*L);
     ImGui::Spacing();
     Section("Capas");
     int n = (int)L->layers.size();
@@ -3073,8 +3136,29 @@ static void RightPanel(std::vector<void*>& refs) {
         const int i = n - 1 - d;
         const LayerConfig& l = L->layers[i];
         ImGui::PushID(l.id);
+        {   // ojo: deshabilitar la capa sin borrarla
+            LayerConfig& lw = L->layers[i];
+            bool vis = !lw.hidden;
+            const char* tipV = "Mostrar u ocultar la capa sin borrarla.";
+            if (gIcons) {
+                const float h = ImGui::GetTextLineHeight() + 2;
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
+                if (lw.hidden) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
+                if (ImGui::Button(vis ? ICON_VIEW "##ojo" : ICON_HIDE "##ojo", ImVec2(h * 1.3f, h))) vis = !vis;
+                if (lw.hidden) ImGui::PopStyleColor();  // se puso arriba si estaba oculta
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+            } else {
+                ImGui::Checkbox("##ojo", &vis);
+            }
+            Tip(tipV);
+            if (vis == lw.hidden) { lw.hidden = !vis; MarkDirty(); }
+            ImGui::SameLine();
+        }
         ColorDot(LayerColor(l));
         std::string lab = LayerLabel(l);
+        if (l.hidden) lab += "   · oculta";
         if (l.rotation) lab += "   " + std::to_string(l.rotation) + "°";
         if (!l.lut.empty()) lab += "   · LUT";
         if (l.scaleCustom) lab += "   · escalado propio";
@@ -3105,20 +3189,6 @@ static void RightPanel(std::vector<void*>& refs) {
         g.selLayer = (int)L->layers.size() - 1;
         MarkDirty();
     }
-    ImGui::SameLine();
-    if (ImGui::Button("+ Leyenda")) {
-        LayerConfig l;
-        l.kind = 1;
-        l.input = g.ui.inputs.empty() ? 0 : g.ui.inputs.begin()->first;
-        l.fc = FcDefaultFor(FcRefInput(l.input));
-        l.cell[0] = 0.05f; l.cell[1] = 0.9f; l.cell[2] = 0.9f; l.cell[3] = 0.08f;
-        l.id = NextLayerId(*L);
-        L->layers.push_back(l);
-        g.selLayer = (int)L->layers.size() - 1;
-        MarkDirty();
-    }
-    Tip("Añade la barra del False Color (colores y Stops o IRE) como una capa más: se mueve y se escala como "
-        "cualquier capa, en la salida SDI o en la ventana externa.");
     ImGui::SameLine();
     ImGui::BeginDisabled(g.selLayer < 0);
     if (IconButton("duplicarCapa", ICON_COPY, "Duplicar",
@@ -3601,7 +3671,7 @@ static void BuildFonts(float dpi) {
         io.Fonts->AddFontFromFileTTF(f.regular.c_str(), 16.0f * kUiScale * dpi, &fc, ranges);
         // Iconos del sistema, fundidos con la fuente normal (en Windows, Segoe Fluent Icons o MDL2)
         if (!f.icons.empty()) {
-            static const ImWchar iconRanges[] = {0xE700, 0xE900, 0};
+            static const ImWchar iconRanges[] = {0xE700, 0xE900, 0xED1A, 0xED1A, 0};
             ImFontConfig ic;
             ic.MergeMode = true;
             ic.RasterizerDensity = fc.RasterizerDensity;
@@ -4167,6 +4237,26 @@ static void RunRenderChecks(SelfTest& st) {
             std::vector<std::pair<int, ICapture*>> none;
             std::lock_guard<std::mutex> lk(g.gpu);
             const std::vector<LayerDraw> d = BuildDraws(LL.layers, g.ui.inputs, g.ui, none, 2560, 720);
+            {   // capa oculta: no se dibuja, ni su leyenda; y una leyenda se va cuando su capa deja el False Color
+                LayoutConfig H = LL;
+                for (LayerConfig& x : H.layers) x.hidden = true;
+                const bool none0 = BuildDraws(H.layers, g.ui.inputs, g.ui, none, 2560, 720).empty();
+                LayoutConfig S;
+                LayerConfig own, lg;
+                own.id = 1;
+                own.fc = "rotato";
+                lg.id = 2;
+                lg.kind = 1;
+                lg.legendOf = 1;
+                S.layers = {own, lg};
+                const int keepSel = g.selLayer;
+                FcSyncLegends(S);
+                const bool kept = S.layers.size() == 2 && S.layers[1].fc == "rotato";
+                S.layers[0].fc.clear();
+                FcSyncLegends(S);
+                g.selLayer = keepSel;
+                st.Check(none0 && kept && S.layers.size() == 1, "Capas: ocultar no dibuja la capa; la leyenda sigue a su capa y se va con su False Color");
+            }
             viewOk = !d.empty() && g.comp->RenderView(d, 2560, 720) && g.comp->ViewNativeTexture() != nullptr;
         }
         st.Check(viewOk, "ventana externa: el layout se compone aparte a 2560x720 (monitor panorámico)");

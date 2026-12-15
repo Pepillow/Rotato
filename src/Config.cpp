@@ -55,6 +55,10 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
             l.fc = tok.substr(3);
         } else if (tok == "legend") {
             l.kind = 1;
+        } else if (tok.rfind("legendof=", 0) == 0) {
+            l.legendOf = atoi(tok.c_str() + 9);
+        } else if (tok == "hidden") {
+            l.hidden = true;
         } else if (tok.rfind("scale=", 0) == 0) {
             l.scale = tok.substr(6);
         } else if (tok.rfind("scalecustom=", 0) == 0) {
@@ -378,6 +382,8 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (!l.lut.empty()) fprintf(f, " lut=%s", l.lut.c_str());
         if (!l.fc.empty()) fprintf(f, " fc=%s", l.fc.c_str());
         if (l.kind == 1) fprintf(f, " legend");
+        if (l.legendOf) fprintf(f, " legendof=%d", l.legendOf);
+        if (l.hidden) fprintf(f, " hidden");
         if (l.scaleCustom)
             fprintf(f, " scalecustom=%s,%.2f,%.3f", l.custom.scaler == 1 ? "pixel" : l.custom.scaler == 2 ? "lanczos4" : "lanczos",
                     l.custom.antiRing, l.custom.sharpen);
@@ -442,6 +448,7 @@ bool SameLayers(const std::vector<LayerConfig>& a, const std::vector<LayerConfig
         const LayerConfig &p = a[i], &q = b[i];
         if (p.input != q.input || p.rotation != q.rotation || p.fit != q.fit || p.cropMode != q.cropMode || p.cropOn != q.cropOn) return false;
         if (p.scale != q.scale || p.scaleCustom != q.scaleCustom || p.lut != q.lut || p.fc != q.fc || p.kind != q.kind) return false;
+        if (p.legendOf != q.legendOf || p.hidden != q.hidden) return false;
         if (p.scaleCustom && (p.custom.scaler != q.custom.scaler || !eq(p.custom.antiRing, q.custom.antiRing, 1e-3f) ||
                               !eq(p.custom.sharpen, q.custom.sharpen, 1e-3f)))
             return false;
