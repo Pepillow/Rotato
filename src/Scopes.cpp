@@ -135,7 +135,7 @@ struct Canvas {
     }
 };
 
-int FontScale(int W, int H) { return std::max(1, (int)std::lround(std::min(W * 0.6f, (float)H) / 230.0f)); }
+int FontScaleOf(int W, int H) { return std::max(1, (int)std::lround(std::min(W * 0.6f, (float)H) / 230.0f)); }
 
 // Lugar espectral CIE 1931 (2°), de 380 a 700 nm
 const float kLocus[][2] = {
@@ -152,6 +152,8 @@ const float kPrim[3][6] = {{0.640f, 0.330f, 0.300f, 0.600f, 0.150f, 0.060f},
                            {0.708f, 0.292f, 0.170f, 0.797f, 0.131f, 0.046f}};
 const float kD65[2] = {0.3127f, 0.3290f};
 }  // namespace
+
+int ScopeFontScale(int W, int H) { return FontScaleOf(W, H); }
 
 const char* ScopeTypeName(int type) {
     static const char* n[] = {"Waveform", "Vectorscopio", "Sat/Lum", "Channel Plot", "Sand Clock", "CIE"};
@@ -200,11 +202,11 @@ float ScopeAspect(int type) {
 }
 
 void ScopePlotRect(const ScopeConfig& s, int W, int H, float out[4]) {
-    const int fs = FontScale(W, H);
+    const int fs = FontScaleOf(W, H);
     const float m = (float)(2 * fs);
     float x0 = m, y0 = m, x1 = W - m, y1 = H - m;
     if (s.type == kScopeWaveform || s.type == kScopeSatLum || s.type == kScopeCie) {
-        x0 = (float)(fs * 6 * (s.type == kScopeCie ? 3 : 4) + fs * 4);  // números a la izquierda (hasta 4 cifras)
+        x0 = (float)(fs * 6 * (s.type == kScopeCie ? 3 : 5) + fs * 4);  // números a la izquierda (hasta 5 cifras)
         y0 = (float)(fs * 5);
         y1 = H - (float)(fs * 5);
         if (s.type != kScopeWaveform) y1 = H - (float)(fs * 12);  // y debajo
@@ -331,7 +333,7 @@ std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s0, const InputConfig*
     W = cv.W; H = cv.H;
     float pr[4];
     ScopePlotRect(s, W, H, pr);
-    const int fs = FontScale(W, H);
+    const int fs = FontScaleOf(W, H);
     const float px0 = pr[0], py0 = pr[1], pw = pr[2], ph = pr[3];
     auto X = [&](float u) { return px0 + u * pw; };
     auto Y = [&](float v) { return py0 + v * ph; };
@@ -355,6 +357,29 @@ std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s0, const InputConfig*
         for (int code = 0; code <= 1000; code += 100) ticks.push_back({code / 1023.0f, std::to_string(code), code == 0});
         ticks.push_back({64 / 1023.0f, "", true});   // límites de vídeo
         ticks.push_back({940 / 1023.0f, "", true});
+    } else if (s.scale == 3) {  // 8 bits: 0-255 (16 y 235, los límites de vídeo)
+        for (int c8 = 0; c8 <= 255; c8 += 32) ticks.push_back({c8 * 4 / 1023.0f, std::to_string(c8), c8 == 0});
+        ticks.push_back({255 * 4 / 1023.0f, "255", false});
+        ticks.push_back({16 * 4 / 1023.0f, "", true});
+        ticks.push_back({235 * 4 / 1023.0f, "", true});
+    } else if (s.scale == 4) {  // PQ (SMPTE ST 2084): nits
+        const double m1 = 2610.0 / 16384, m2 = 2523.0 / 4096 * 128, c1 = 3424.0 / 4096, c2 = 2413.0 / 4096 * 32, c3 = 2392.0 / 4096 * 32;
+        for (double nits : {0.0, 1.0, 10.0, 100.0, 203.0, 500.0, 1000.0, 2000.0, 4000.0, 10000.0}) {
+            const double y = std::pow(nits / 10000.0, m1);
+            const double e = std::pow((c1 + c2 * y) / (1 + c3 * y), m2);
+            char b[16];
+            snprintf(b, sizeof(b), "%g", nits);
+            ticks.push_back({Cy((float)e), b, nits == 0 || nits == 203});
+        }
+    } else if (s.scale == 5) {  // HLG (BT.2100): nits en un monitor de 1000 nits (gamma del sistema 1,2)
+        const double a = 0.17883277, bb = 0.28466892, c = 0.55991073;
+        for (double nits : {0.0, 1.0, 10.0, 50.0, 100.0, 203.0, 500.0, 1000.0}) {
+            const double ys = std::pow(nits / 1000.0, 1 / 1.2);
+            const double e = ys <= 1.0 / 12 ? std::sqrt(3 * ys) : a * std::log(12 * ys - bb) + c;
+            char b[16];
+            snprintf(b, sizeof(b), "%g", nits);
+            ticks.push_back({Cy((float)e), b, nits == 0 || nits == 203});
+        }
     } else {
         for (int ire = 0; ire <= 100; ire += 10) ticks.push_back({Cy(ire / 100.0f), std::to_string(ire), ire == 0 || ire == 100});
     }

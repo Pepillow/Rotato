@@ -439,6 +439,7 @@ struct ScopeCB {
     float4 m0, m1, m2;
     float4 ex;     // brillo, opacidad de la retícula, giro del scope en la salida
     float4 loc;    // tamaño del scope sin girar (ancho, alto) y de su rectángulo en la salida
+    float4 pk;     // marcas de pico (1 = sí), escala de sus números, tamaño de letra
 };
 
 inline float ScCy(float v) { return (64.0 + 876.0 * v) / 1023.0; }
@@ -535,8 +536,66 @@ vertex ScPt VSScopePts(uint id [[vertex_id]], texture2d<float, access::read> src
 
 fragment float4 PSScopePts(ScPt in [[stage_in]]) { return float4(in.col, 1); }
 
+inline float3 ScChannelHeights(float3 c, constant ScopeCB& k) {
+    float y = dot(c, float3(0.2126, 0.7152, 0.0722));
+    int mode = k.cfg.y;
+    if (mode == 0) return float3(ScCy(y));
+    if (mode == 2) return float3(ScCy(y), ScCc((c.b - y) / 1.8556), ScCc((c.r - y) / 1.5748));
+    return float3(ScCy(c.r), ScCy(c.g), ScCy(c.b));
+}
+
+vertex ScPt VSScopePeaks(uint id [[vertex_id]], texture2d<float, access::read> src [[texture(0)]],
+                         constant ScopeCB& k [[buffer(0)]]) {
+    ScPt o;
+    uint pix = id / 2;
+    int which = (int)(id - pix * 2);
+    int gw = (int)k.src.z, gh = (int)k.src.w;
+    int i = (int)(pix % (uint)gw), j = (int)(pix / (uint)gw);
+    float2 uv = float2((i + 0.5) / gw, (j + 0.5) / gh);
+    float2 st;
+    int rot = k.cfg.w;
+    if (rot == 90)       st = float2(uv.y, 1.0 - uv.x);
+    else if (rot == 180) st = 1.0 - uv;
+    else if (rot == 270) st = float2(1.0 - uv.y, uv.x);
+    else                 st = uv;
+    int2 sp = clamp(int2((k.crop.xy + st * k.crop.zw) * k.src.xy), int2(0, 0), int2(k.src.xy) - 1);
+    float3 h = saturate(ScChannelHeights(src.read(uint2(sp)).rgb, k));
+    o.pos = float4(which == 0 ? -0.5 : 0.5, 0, 0, 1);
+    o.size = 1.0;
+    o.col = which == 0 ? h : 1.0 - h;
+    return o;
+}
+
+constant uint kScDigits[70] = {
+    0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E,  0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E,
+    0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F,  0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E,
+    0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02,  0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E,
+    0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E,  0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08,
+    0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E,  0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C};
+
+inline bool ScNumber(float2 p, float2 tr, int v, float sc) {
+    int n = v >= 1000 ? 4 : v >= 100 ? 3 : v >= 10 ? 2 : 1;
+    float2 q = (p - float2(tr.x - (n * 6 - 1) * sc, tr.y)) / sc;
+    if (q.x < 0 || q.y < 0 || q.y >= 7) return false;
+    int cx = (int)q.x, kk = cx / 6, col = cx - kk * 6;
+    if (kk >= n || col >= 5) return false;
+    int d = v;
+    for (int z = 0; z < n - 1 - kk; ++z) d /= 10;
+    d = d % 10;
+    return (kScDigits[d * 7 + (int)q.y] & (0x10u >> col)) != 0;
+}
+
+inline int ScPeakValue(float h, constant ScopeCB& k) {
+    float code = h * 1023.0;
+    int sc = (int)k.pk.y;
+    if (sc == 0) return (int)round(max(0.0, (code - 64.0) / 8.76));
+    if (sc == 3) return (int)round(code / 4.0);
+    return (int)round(code);
+}
+
 fragment float4 PSScopeShow(VOut in [[stage_in]], texture2d<float, access::read> acc [[texture(0)]],
-                            texture2d<float, access::read> over [[texture(1)]], constant ScopeCB& k [[buffer(0)]]) {
+                            texture2d<float, access::read> over [[texture(1)]], texture2d<float, access::read> peak [[texture(2)]],
+                            constant ScopeCB& k [[buffer(0)]]) {
     float2 d = (in.pos.xy - k.opt.yz) / k.loc.zw;
     int rot = (int)k.ex.z;
     float2 st;
@@ -561,6 +620,24 @@ fragment float4 PSScopeShow(VOut in [[stage_in]], texture2d<float, access::read>
     }
     float3 ov = k.opt.w > 0.5 ? over.read(uint2(clamp(int2(lp), int2(0, 0), int2(over.get_width(), over.get_height()) - 1))).rgb * k.ex.y
                               : float3(0, 0, 0);
+    if (k.pk.x > 0.5) {  // marcas de máximo y mínimo de cada canal, con su valor
+        float4 pmax = peak.read(uint2(0, 0)), pmin = 1.0 - peak.read(uint2(1, 0));
+        int mode = k.cfg.y, n = mode == 0 ? 1 : 3;
+        float fs = k.pk.z;
+        for (int q = 0; q < n; ++q) {
+            float a0 = mode >= 2 ? q / 3.0 : 0.0, a1 = mode >= 2 ? (q + 1) / 3.0 : 1.0;
+            float x0 = k.plot.x + a0 * k.plot.z, x1 = k.plot.x + a1 * k.plot.z;
+            float3 mc = mode == 1 ? (q == 0 ? float3(1, 0.35, 0.3) : q == 1 ? float3(0.35, 1, 0.4) : float3(0.4, 0.55, 1)) : float3(1, 0.3, 0.3);
+            float hmax = pmax[q], hmin = pmin[q];
+            float ymax = k.plot.y + (1.0 - hmax) * k.plot.w, ymin = k.plot.y + (1.0 - hmin) * k.plot.w;
+            bool inX = lp.x >= x0 && lp.x < x1;
+            bool on = inX && (abs(lp.y - ymax) < 0.75 || abs(lp.y - ymin) < 0.75);
+            float2 trMax = float2(x1 - 3 * fs - (mode == 1 ? (2 - q) * 30 * fs : 0), ymax - 9 * fs);
+            float2 trMin = float2(x1 - 3 * fs - (mode == 1 ? (2 - q) * 30 * fs : 0), ymin + 2 * fs);
+            on = on || ScNumber(lp, trMax, ScPeakValue(hmax, k), fs) || ScNumber(lp, trMin, ScPeakValue(hmin, k), fs);
+            if (on) ov = max(ov, mc);
+        }
+    }
     float3 c = saturate(tr + ov);
     float a = max(k.acc.w, max(max(c.r, c.g), c.b));
     return float4(c, a);

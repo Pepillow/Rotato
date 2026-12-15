@@ -107,6 +107,7 @@ struct ScopeConfig {
     bool boxes75 = true;      // vectorscopio: cajas al 75 % (si no, al 100 %)
     float gridAlpha = 1.0f;   // opacidad de la retícula, 0..1
     bool rotate = true;       // gira con su capa (monitor girado)
+    bool peaks = true;        // Waveform: marcas de máximo y mínimo de cada canal, con su valor
 };
 bool SameScope(const ScopeConfig& a, const ScopeConfig& b);
 

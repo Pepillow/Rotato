@@ -36,8 +36,9 @@ struct ScopeCB {
     float m0[4], m1[4], m2[4];
     float ex[4];   // brillo, opacidad de la retícula, giro
     float loc[4];  // tamaño sin girar y del rectángulo en la salida
+    float pk[4];   // marcas de pico, escala de sus números, tamaño de letra
 };
-static_assert(sizeof(ScopeCB) == 176, "ScopeCB");
+static_assert(sizeof(ScopeCB) == 192, "ScopeCB");
 static_assert(sizeof(FcParams) == 16 * (4 + 2 * kFcMaxBands), "FcCB en Metal");
 static_assert(sizeof(DecodeCB) == 32 && sizeof(LayerCB) == 64 && sizeof(EncodeCB) == 16 && sizeof(LutCB) == 32 &&
               sizeof(ScaleCB) == 96, "mismo tamaño que en Metal");
@@ -99,7 +100,8 @@ private:
     void DrawScope(id<MTLCommandBuffer> cb, const LayerDraw& l, id<MTLTexture> src, int srcW, int srcH, id<MTLTexture> target,
                    int W, int H, int k, bool& cleared);
     std::vector<id<MTLTexture>> accums_;
-    id<MTLRenderPipelineState> psScopePts_, psScopeShow_;
+    id<MTLRenderPipelineState> psScopePts_, psScopeShow_, psScopePeaks_;
+    std::vector<id<MTLTexture>> peaks_;  // picos del Waveform: 2 x 1 por scope (máximos y 1 - mínimos)
     id<MTLTexture> blank_;  // retícula vacía
     id<MTLTexture> viewComp_, viewOut_;  // vista aparte (ventana externa)
     int viewW_ = 0, viewH_ = 0;
@@ -186,7 +188,20 @@ bool CompositorMetal::Init(std::string& err) {
         d2.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
         NSError* pe2 = nil;
         psScopeShow_ = [dev_ newRenderPipelineStateWithDescriptor:d2 error:&pe2];
-        if (!psScopePts_ || !psScopeShow_) {
+        MTLRenderPipelineDescriptor* d3 = [MTLRenderPipelineDescriptor new];
+        d3.vertexFunction = [lib_ newFunctionWithName:@"VSScopePeaks"];
+        d3.fragmentFunction = [lib_ newFunctionWithName:@"PSScopePts"];
+        d3.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
+        d3.colorAttachments[0].pixelFormat = F16;
+        d3.colorAttachments[0].blendingEnabled = YES;
+        d3.colorAttachments[0].rgbBlendOperation = MTLBlendOperationMax;
+        d3.colorAttachments[0].alphaBlendOperation = MTLBlendOperationMax;
+        d3.colorAttachments[0].sourceRGBBlendFactor = d3.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+        d3.colorAttachments[0].sourceAlphaBlendFactor = d3.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        NSError* pe3 = nil;
+        psScopePeaks_ = [dev_ newRenderPipelineStateWithDescriptor:d3 error:&pe3];
+        if (!pe2 && pe3) pe2 = pe3;
+        if (!psScopePts_ || !psScopeShow_ || !psScopePeaks_) {
             NSError* x = pe ? pe : pe2;
             err = std::string("error creando los scopes: ") + (x ? x.localizedDescription.UTF8String : "?");
             return false;
@@ -410,6 +425,7 @@ void CompositorMetal::DrawScope(id<MTLCommandBuffer> cb, const LayerDraw& l, id<
     for (int q = 0; q < 3; ++q) { c.m0[q] = sd.xyz[q]; c.m1[q] = sd.xyz[3 + q]; c.m2[q] = sd.xyz[6 + q]; }
     c.ex[0] = sd.bright; c.ex[1] = sd.gridAlpha; c.ex[2] = (float)sd.rot;
     c.loc[0] = (float)sd.localW; c.loc[1] = (float)sd.localH; c.loc[2] = l.dest[2]; c.loc[3] = l.dest[3];
+    c.pk[0] = sd.peaks && sd.type == 0 ? 1.0f : 0.0f; c.pk[1] = (float)sd.scale; c.pk[2] = (float)sd.fontScale;
 
     // 1) acumulación
     MTLRenderPassDescriptor* p = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -424,6 +440,27 @@ void CompositorMetal::DrawScope(id<MTLCommandBuffer> cb, const LayerDraw& l, id<
     [e setVertexBytes:&c length:sizeof(c) atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:(NSUInteger)sd.gridW * sd.gridH * std::max(1, sd.chans)];
     [e endEncoding];
+    // picos del Waveform: máximo (x = 0) y 1 - mínimo (x = 1) de cada canal
+    id<MTLTexture> peak = nil;
+    if (sd.peaks && sd.type == 0) {
+        if ((int)peaks_.size() <= k) peaks_.resize(k + 1);
+        if (!peaks_[k]) peaks_[k] = MakeTex(2, 1, MTLPixelFormatRGBA16Float, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        if (peaks_[k]) {
+            MTLRenderPassDescriptor* pp = [MTLRenderPassDescriptor renderPassDescriptor];
+            pp.colorAttachments[0].texture = peaks_[k];
+            pp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+            pp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> ep = [cb renderCommandEncoderWithDescriptor:pp];
+            [ep setRenderPipelineState:psScopePeaks_];
+            [ep setViewport:(MTLViewport){0, 0, 2, 1, 0, 1}];
+            [ep setVertexTexture:src atIndex:0];
+            [ep setVertexBytes:&c length:sizeof(c) atIndex:0];
+            [ep drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:(NSUInteger)sd.gridW * sd.gridH * 2];
+            [ep endEncoding];
+            peak = peaks_[k];
+        }
+    }
 
     // 2) la traza con su retícula, en el rectángulo de la subcapa
     const MTLScissorRect r = Clip(l.dest, W, H);
@@ -432,6 +469,7 @@ void CompositorMetal::DrawScope(id<MTLCommandBuffer> cb, const LayerDraw& l, id<
     cleared = true;
     [e2 setFragmentTexture:a atIndex:0];
     [e2 setFragmentTexture:over ? over : blank_ atIndex:1];
+    [e2 setFragmentTexture:peak ? peak : blank_ atIndex:2];
     [e2 setFragmentBytes:&c length:sizeof(c) atIndex:0];
     [e2 setScissorRect:r];
     Draw(e2, psScopeShow_, W, H);

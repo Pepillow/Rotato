@@ -22,7 +22,8 @@ static std::string Lower(std::string s) {
 bool SameScope(const ScopeConfig& a, const ScopeConfig& b) {
     return a.type == b.type && a.mode == b.mode && a.scale == b.scale && a.grid == b.grid && a.afterLut == b.afterLut &&
            std::fabs(a.intensity - b.intensity) < 1e-3f && std::fabs(a.bg - b.bg) < 1e-3f && a.zoom == b.zoom &&
-           a.skin == b.skin && a.boxes75 == b.boxes75 && std::fabs(a.gridAlpha - b.gridAlpha) < 1e-3f && a.rotate == b.rotate;
+           a.skin == b.skin && a.boxes75 == b.boxes75 && std::fabs(a.gridAlpha - b.gridAlpha) < 1e-3f && a.rotate == b.rotate &&
+           a.peaks == b.peaks;
 }
 
 // scope=tipo,modo,escala,opciones,intensidad,fondo,zoom,retícula  (opciones: 1 retícula, 2 después del LUT, 4 piel,
@@ -30,7 +31,8 @@ bool SameScope(const ScopeConfig& a, const ScopeConfig& b) {
 static std::string ScopeText(const ScopeConfig& s) {
     char b[112];
     snprintf(b, sizeof(b), "%d,%d,%d,%d,%.3f,%.3f,%d,%.3f", s.type, s.mode, s.scale,
-             (s.grid ? 1 : 0) | (s.afterLut ? 2 : 0) | (s.skin ? 4 : 0) | (s.boxes75 ? 8 : 0) | (s.rotate ? 0 : 16), s.intensity, s.bg,
+             (s.grid ? 1 : 0) | (s.afterLut ? 2 : 0) | (s.skin ? 4 : 0) | (s.boxes75 ? 8 : 0) | (s.rotate ? 0 : 16) | (s.peaks ? 0 : 32),
+             s.intensity, s.bg,
              s.zoom, s.gridAlpha);
     return b;
 }
@@ -41,7 +43,8 @@ static bool ParseScope(std::string v, ScopeConfig& s) {
     int fl = 0;
     if (!(cs >> s.type >> s.mode >> s.scale >> fl >> s.intensity >> s.bg >> s.zoom)) return false;
     if (s.type < 0 || s.type >= kScopeTypes) return false;
-    s.grid = fl & 1; s.afterLut = fl & 2; s.skin = fl & 4; s.boxes75 = fl & 8; s.rotate = !(fl & 16);
+    s.scale = std::clamp(s.scale, 0, 5);
+    s.grid = fl & 1; s.afterLut = fl & 2; s.skin = fl & 4; s.boxes75 = fl & 8; s.rotate = !(fl & 16); s.peaks = !(fl & 32);
     float ga;
     if (cs >> ga) s.gridAlpha = std::clamp(ga, 0.0f, 1.0f);  // versiones anteriores: sin este campo
     s.intensity = std::clamp(s.intensity, 0.0f, 1.0f);

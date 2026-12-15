@@ -32,3 +32,5 @@ std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s, const InputConfig* 
 // toda la traza por igual (sin despertar antes los puntos sueltos).
 float ScopeGain(const ScopeConfig& s, int accW, int accH, int points);
 float ScopeBrightness(const ScopeConfig& s);
+// Tamaño de la letra de los números de la retícula y de las marcas para un scope de W x H
+int ScopeFontScale(int W, int H);

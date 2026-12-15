@@ -353,6 +353,9 @@ static LayerDraw ScopeLayerDraw(const ScopeConfig& sc, int slot, int srcW, int s
     s.gridAlpha = sc.gridAlpha;
     s.bg = sc.bg;
     s.overlay = ScopeOverlaySlot(sc, curveIn, s.localW, s.localH);
+    s.peaks = sc.peaks && sc.type == kScopeWaveform;
+    s.scale = sc.scale;
+    s.fontScale = ScopeFontScale(s.localW, s.localH);
     ScopeRgbToXyz(sc.mode, s.xyz);
     return d;
 }
@@ -3763,10 +3766,19 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
         const bool stopsOk = FcCurveIsLog(in.curve) && !sc.afterLut;
         if (!stopsOk && sc.scale == 2) sc.scale = 0;
         Field("Escala");
-        const char* names[3] = {"IRE", "10 bits", "Stops"};
-        combo("##escala", sc.scale, stopsOk ? 3 : 2, [&](int k) { return names[std::clamp(k, 0, 2)]; });
-        Tip(stopsOk ? "IRE (0-100), códigos de 10 bits (0-1023) o Stops respecto al gris medio con la curva de la entrada."
-                    : "IRE (0-100) o códigos de 10 bits (0-1023). Stops: solo con una curva log y midiendo la señal de la cámara.");
+        // en el desplegable, en este orden (el número es el que se guarda)
+        const int order[6] = {0, 3, 1, 2, 4, 5};
+        const char* names[6] = {"IRE", "10 bits", "Stops", "8 bits", "PQ (ST 2084), nits", "HLG, nits (monitor de 1000)"};
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::BeginCombo("##escala", names[std::clamp(sc.scale, 0, 5)])) {
+            for (int k : order) {
+                if (k == 2 && !stopsOk) continue;
+                if (ImGui::Selectable(names[k], sc.scale == k)) sc.scale = k;
+            }
+            ImGui::EndCombo();
+        }
+        Tip("IRE (0-100), códigos de 8 bits (0-255) o 10 bits (0-1023), Stops respecto al gris medio con la curva log de la "
+            "entrada (midiendo la señal de la cámara), o nits para señales HDR en PQ o HLG.");
     }
     if (sc.type == kScopeVector) {
         bool z2 = sc.zoom == 2;
@@ -3778,6 +3790,10 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
         ImGui::SameLine();
         ImGui::Checkbox("Cajas 75 %", &sc.boxes75);
         Tip("Cajas de los colores de las barras al 75 % (desmarcado: al 100 %).");
+    }
+    if (sc.type == kScopeWaveform) {
+        ImGui::Checkbox("Máximo y mínimo", &sc.peaks);
+        Tip("Marca el valor más alto y el más bajo de cada canal, con su número (en IRE, 8 bits o 10 bits según la escala).");
     }
     ImGui::Checkbox("Retícula", &sc.grid);
     Tip("Líneas y números de la escala.");

@@ -29,6 +29,9 @@ struct ScopeDraw {
     int sampleRot = 0;      // giro con el que se mide la imagen (el de su capa si el scope no gira con ella)
     int rot = 0;            // giro del scope en la salida (0/90/180/270, horario)
     int localW = 0, localH = 0;  // tamaño del scope sin girar ('plot' y la retícula van en estas coordenadas)
+    bool peaks = false;     // Waveform: marcas de máximo y mínimo de cada canal con su número
+    int scale = 0;          // escala de los números de las marcas (ScopeConfig::scale)
+    int fontScale = 1;      // tamaño de la letra de las marcas
 };
 
 struct LayerDraw {

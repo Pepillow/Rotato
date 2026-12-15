@@ -131,6 +131,10 @@ private:
     ID3D11Buffer* cbScope_ = nullptr;
     ID3D11BlendState* blendAdd_ = nullptr;
     ID3D11BlendState* blendPremul_ = nullptr;
+    // Picos del Waveform: textura de 2 x 1 por scope (máximos y 1 - mínimos), con mezcla MAX
+    std::vector<Accum> peaks_;
+    ID3D11VertexShader* vsPeaks_ = nullptr;
+    ID3D11BlendState* blendMax_ = nullptr;
     void DrawScope(const LayerDraw& l, ID3D11ShaderResourceView* src, int srcW, int srcH, ID3D11RenderTargetView* rtv, int W, int H,
                    int k);
     // Vista aparte (ventana externa): composición y su imagen RGBA 8 bits al tamaño de la ventana.

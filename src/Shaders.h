@@ -466,6 +466,7 @@ float4 PSPreview(float4 pos : SV_Position) : SV_Target {
 // 2) PSScopeShow: la suma a brillo (1 - exp(-cuenta * ganancia)) con la retícula encima y el fondo, premultiplicado.
 Texture2D<float4> gScTex : register(t0);   // 1) la imagen que se mide; 2) la acumulación
 Texture2D<float4> gScOver : register(t1);  // 2) la retícula (del tamaño de la subcapa)
+Texture2D<float4> gScPeak : register(t2);  // 2) máximos (x = 0) y 1 - mínimos (x = 1) de cada canal
 cbuffer ScopeCB : register(b0) {
     float4 gScPlot;   // rectángulo del gráfico en píxeles de salida
     float4 gScCrop;   // recorte de la capa, normalizado
@@ -476,6 +477,7 @@ cbuffer ScopeCB : register(b0) {
     float4 gScM0, gScM1, gScM2;  // CIE: RGB lineal -> XYZ
     float4 gScEx;     // brillo, opacidad de la retícula, giro del scope en la salida
     float4 gScLoc;    // tamaño del scope sin girar (ancho, alto) y de su rectángulo en la salida
+    float4 gScPk;     // marcas de pico (1 = sí), escala de sus números, tamaño de letra
 };
 
 static const float kScPi = 3.14159265;
@@ -572,6 +574,66 @@ ScPt VSScopePts(uint id : SV_VertexID) {
 
 float4 PSScopePts(ScPt i) : SV_Target { return float4(i.col, 1); }
 
+// Picos del Waveform: cada píxel muestreado va dos veces a una textura de 2 x 1 con mezcla MAX: en x = 0 la altura de
+// cada canal (0..1 en códigos) y en x = 1, 1 - altura. Quedan el máximo y el mínimo de cada canal.
+float3 ScChannelHeights(float3 c) {
+    float y = dot(c, float3(0.2126, 0.7152, 0.0722));
+    int mode = gScCfg.y;
+    if (mode == 0) return ScCy(y).xxx;
+    if (mode == 2) return float3(ScCy(y), ScCc((c.b - y) / 1.8556), ScCc((c.r - y) / 1.5748));
+    return float3(ScCy(c.r), ScCy(c.g), ScCy(c.b));
+}
+
+ScPt VSScopePeaks(uint id : SV_VertexID) {
+    ScPt o;
+    uint pix = id / 2;
+    int which = (int)(id - pix * 2);
+    int gw = (int)gScSrc.z, gh = (int)gScSrc.w;
+    int i = (int)(pix % (uint)gw), j = (int)(pix / (uint)gw);
+    float2 uv = float2((i + 0.5) / gw, (j + 0.5) / gh);
+    float2 st;
+    int rot = gScCfg.w;
+    if (rot == 90)       st = float2(uv.y, 1.0 - uv.x);
+    else if (rot == 180) st = 1.0 - uv;
+    else if (rot == 270) st = float2(1.0 - uv.y, uv.x);
+    else                 st = uv;
+    int2 sp = clamp(int2((gScCrop.xy + st * gScCrop.zw) * gScSrc.xy), int2(0, 0), int2(gScSrc.xy) - 1);
+    float3 h = saturate(ScChannelHeights(gScTex.Load(int3(sp, 0)).rgb));
+    o.pos = float4(which == 0 ? -0.5 : 0.5, 0, 0, 1);
+    o.col = which == 0 ? h : 1.0 - h;
+    return o;
+}
+
+// Números de 5 x 7 (bit 4 = columna izquierda), para los valores de las marcas
+static const uint kScDigits[70] = {
+    0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E,  0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E,
+    0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F,  0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E,
+    0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02,  0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E,
+    0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E,  0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08,
+    0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E,  0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C};
+
+// ¿El punto p cae en un píxel del número 'v' (entero >= 0) escrito con su esquina superior derecha en 'tr'?
+bool ScNumber(float2 p, float2 tr, int v, float sc) {
+    int n = v >= 1000 ? 4 : v >= 100 ? 3 : v >= 10 ? 2 : 1;
+    float2 q = (p - float2(tr.x - (n * 6 - 1) * sc, tr.y)) / sc;
+    if (q.x < 0 || q.y < 0 || q.y >= 7) return false;
+    int cx = (int)q.x, k = cx / 6, col = cx - k * 6;
+    if (k >= n || col >= 5) return false;
+    int d = v;
+    for (int z = 0; z < n - 1 - k; ++z) d /= 10;
+    d = d % 10;
+    return (kScDigits[d * 7 + (int)q.y] & (0x10u >> col)) != 0;
+}
+
+// Valor de una altura (0..1 en códigos) en la escala de los números: IRE, 8 bits o 10 bits
+int ScPeakValue(float h) {
+    float code = h * 1023.0;
+    int sc = (int)gScPk.y;
+    if (sc == 0) return (int)round(max(0.0, (code - 64.0) / 8.76));
+    if (sc == 3) return (int)round(code / 4.0);
+    return (int)round(code);
+}
+
 float4 PSScopeShow(float4 pos : SV_Position) : SV_Target {
     // de la salida al scope sin girar (como PSLayer); el gráfico y la retícula van en esas coordenadas
     float2 d = (pos.xy - gScOpt.yz) / gScLoc.zw;
@@ -598,6 +660,24 @@ float4 PSScopeShow(float4 pos : SV_Position) : SV_Target {
         tr = (1.0 - exp(-sum / (n.x * n.y) * gScAcc.z)) * gScEx.x;
     }
     float3 ov = gScOpt.w > 0.5 ? gScOver.Load(int3(int2(lp), 0)).rgb * gScEx.y : float3(0, 0, 0);
+    if (gScPk.x > 0.5) {  // marcas de máximo y mínimo de cada canal, con su valor
+        float4 pmax = gScPeak.Load(int3(0, 0, 0)), pmin = 1.0 - gScPeak.Load(int3(1, 0, 0));
+        int mode = gScCfg.y, n = mode == 0 ? 1 : 3;
+        float fs = gScPk.z;
+        for (int k = 0; k < n; ++k) {
+            float a0 = mode >= 2 ? k / 3.0 : 0.0, a1 = mode >= 2 ? (k + 1) / 3.0 : 1.0;
+            float x0 = gScPlot.x + a0 * gScPlot.z, x1 = gScPlot.x + a1 * gScPlot.z;
+            float3 mc = mode == 1 ? (k == 0 ? float3(1, 0.35, 0.3) : k == 1 ? float3(0.35, 1, 0.4) : float3(0.4, 0.55, 1)) : float3(1, 0.3, 0.3);
+            float hmax = pmax[k], hmin = pmin[k];
+            float ymax = gScPlot.y + (1.0 - hmax) * gScPlot.w, ymin = gScPlot.y + (1.0 - hmin) * gScPlot.w;
+            bool inX = lp.x >= x0 && lp.x < x1;
+            bool on = inX && (abs(lp.y - ymax) < 0.75 || abs(lp.y - ymin) < 0.75);
+            float2 trMax = float2(x1 - 3 * fs - (mode == 1 ? (2 - k) * 30 * fs : 0), ymax - 9 * fs);
+            float2 trMin = float2(x1 - 3 * fs - (mode == 1 ? (2 - k) * 30 * fs : 0), ymin + 2 * fs);
+            on = on || ScNumber(lp, trMax, ScPeakValue(hmax), fs) || ScNumber(lp, trMin, ScPeakValue(hmin), fs);
+            if (on) ov = max(ov, mc);
+        }
+    }
     float3 c = saturate(tr + ov);
     float a = max(gScAcc.w, max(max(c.r, c.g), c.b));
     return float4(c, a);

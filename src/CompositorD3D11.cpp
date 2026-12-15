@@ -21,6 +21,7 @@ struct ScopeCB {
     float m0[4], m1[4], m2[4];
     float ex[4];   // brillo, opacidad de la retícula, giro
     float loc[4];  // tamaño sin girar y del rectángulo en la salida
+    float pk[4];   // marcas de pico, escala de sus números, tamaño de letra
 };
 struct ScaleCB {
     float dest[4]; float crop[4]; float size[2]; float k[2];
@@ -49,6 +50,8 @@ CompositorD3D11::~CompositorD3D11() {
     for (auto& t : inputs_) t.Release();
     for (auto& [k, gr] : graded_) gr.Release();
     for (auto& a : accums_) a.Release();
+    for (auto& a : peaks_) a.Release();
+    SafeRelease(vsPeaks_); SafeRelease(blendMax_);
     SafeRelease(vsScope_); SafeRelease(psScopePts_); SafeRelease(psScopeShow_); SafeRelease(cbScope_);
     SafeRelease(blendAdd_); SafeRelease(blendPremul_);
     for (auto& [k, l] : luts_) { SafeRelease(l.tex); SafeRelease(l.srv); }
@@ -146,11 +149,14 @@ bool CompositorD3D11::Init(std::string& err) {
         cbScale_ = MakeCB(dev_, sizeof(ScaleCB));
         // scopes
         ID3DBlob *bsv = nullptr, *bsp = nullptr, *bss = nullptr;
+        ID3DBlob* bpk = nullptr;
         if (!Compile("VSScopePts", "vs_5_0", &bsv, err) || !Compile("PSScopePts", "ps_5_0", &bsp, err) ||
-            !Compile("PSScopeShow", "ps_5_0", &bss, err)) {
-            SafeRelease(bsv); SafeRelease(bsp); SafeRelease(bss);
+            !Compile("PSScopeShow", "ps_5_0", &bss, err) || !Compile("VSScopePeaks", "vs_5_0", &bpk, err)) {
+            SafeRelease(bsv); SafeRelease(bsp); SafeRelease(bss); SafeRelease(bpk);
             return false;
         }
+        dev_->CreateVertexShader(bpk->GetBufferPointer(), bpk->GetBufferSize(), nullptr, &vsPeaks_);
+        SafeRelease(bpk);
         dev_->CreateVertexShader(bsv->GetBufferPointer(), bsv->GetBufferSize(), nullptr, &vsScope_);
         dev_->CreatePixelShader(bsp->GetBufferPointer(), bsp->GetBufferSize(), nullptr, &psScopePts_);
         dev_->CreatePixelShader(bss->GetBufferPointer(), bss->GetBufferSize(), nullptr, &psScopeShow_);
@@ -170,7 +176,15 @@ bool CompositorD3D11::Init(std::string& err) {
         bdsc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
         bdsc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
         dev_->CreateBlendState(&bdsc, &blendPremul_);
-        if (!vsScope_ || !psScopePts_ || !psScopeShow_ || !cbScope_ || !blendAdd_ || !blendPremul_) {
+        D3D11_BLEND_DESC bmx = {};
+        bmx.RenderTarget[0].BlendEnable = TRUE;
+        bmx.RenderTarget[0].SrcBlend = bmx.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+        bmx.RenderTarget[0].BlendOp = D3D11_BLEND_OP_MAX;
+        bmx.RenderTarget[0].SrcBlendAlpha = bmx.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        bmx.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_MAX;
+        bmx.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        dev_->CreateBlendState(&bmx, &blendMax_);
+        if (!vsScope_ || !psScopePts_ || !psScopeShow_ || !cbScope_ || !blendAdd_ || !blendPremul_ || !vsPeaks_ || !blendMax_) {
             err = "fallo creando los scopes en la GPU";
             return false;
         }
@@ -482,6 +496,7 @@ void CompositorD3D11::DrawScope(const LayerDraw& l, ID3D11ShaderResourceView* sr
     for (int q = 0; q < 3; ++q) { cb.m0[q] = sd.xyz[q]; cb.m1[q] = sd.xyz[3 + q]; cb.m2[q] = sd.xyz[6 + q]; }
     cb.ex[0] = sd.bright; cb.ex[1] = sd.gridAlpha; cb.ex[2] = (float)sd.rot;
     cb.loc[0] = (float)sd.localW; cb.loc[1] = (float)sd.localH; cb.loc[2] = l.dest[2]; cb.loc[3] = l.dest[3];
+    cb.pk[0] = sd.peaks && sd.type == 0 ? 1.0f : 0.0f; cb.pk[1] = (float)sd.scale; cb.pk[2] = (float)sd.fontScale;
     UpdateCB(cbScope_, cb);
     ID3D11ShaderResourceView* nulls[2] = {nullptr, nullptr};
 
@@ -498,6 +513,30 @@ void CompositorD3D11::DrawScope(const LayerDraw& l, ID3D11ShaderResourceView* sr
     ctx_->VSSetShaderResources(0, 1, &src);
     ctx_->PSSetShader(psScopePts_, nullptr, 0);
     ctx_->Draw((UINT)((size_t)sd.gridW * sd.gridH * std::max(1, sd.chans)), 0);
+    // picos del Waveform: máximo (x = 0) y 1 - mínimo (x = 1) de cada canal
+    ID3D11ShaderResourceView* peakSrv = nullptr;
+    if (sd.peaks && sd.type == 0) {
+        if ((int)peaks_.size() <= k) peaks_.resize(k + 1);
+        Accum& pk = peaks_[k];
+        if (!pk.tex) {
+            pk.tex = MakeTex(dev_, 2, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
+                             D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
+            if (pk.tex) {
+                dev_->CreateRenderTargetView(pk.tex, nullptr, &pk.rtv);
+                dev_->CreateShaderResourceView(pk.tex, nullptr, &pk.srv);
+                pk.w = 2; pk.h = 1;
+            }
+        }
+        if (pk.tex) {
+            ctx_->OMSetRenderTargets(1, &pk.rtv, nullptr);
+            ctx_->ClearRenderTargetView(pk.rtv, zero);
+            SetViewport(ctx_, 2, 1);
+            ctx_->OMSetBlendState(blendMax_, nullptr, 0xffffffff);
+            ctx_->VSSetShader(vsPeaks_, nullptr, 0);
+            ctx_->Draw((UINT)((size_t)sd.gridW * sd.gridH * 2), 0);
+            peakSrv = pk.srv;
+        }
+    }
     ctx_->VSSetShaderResources(0, 1, nulls);
 
     // 2) la traza con su retícula, en el rectángulo de la subcapa
@@ -511,10 +550,11 @@ void CompositorD3D11::DrawScope(const LayerDraw& l, ID3D11ShaderResourceView* sr
     ctx_->RSSetScissorRects(1, &r);
     ctx_->PSSetShader(psScopeShow_, nullptr, 0);
     ctx_->PSSetConstantBuffers(0, 1, &cbScope_);
-    ID3D11ShaderResourceView* srvs[2] = {a.srv, over};
-    ctx_->PSSetShaderResources(0, 2, srvs);
+    ID3D11ShaderResourceView* srvs[3] = {a.srv, over, peakSrv};
+    ctx_->PSSetShaderResources(0, 3, srvs);
     ctx_->Draw(3, 0);
-    ctx_->PSSetShaderResources(0, 2, nulls);
+    ID3D11ShaderResourceView* nulls3[3] = {nullptr, nullptr, nullptr};
+    ctx_->PSSetShaderResources(0, 3, nulls3);
     ctx_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
 }
 
