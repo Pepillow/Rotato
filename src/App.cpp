@@ -3781,7 +3781,7 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
     Tip("Líneas y números de la escala.");
     if (sc.grid) {
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x));
+        ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x));
         ImGui::SliderFloat("##opacidadReticula", &sc.gridAlpha, 0.05f, 1, "Opacidad %.2f");
         Tip("Opacidad de las líneas y los números de la retícula.");
     }
