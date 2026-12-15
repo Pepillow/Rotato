@@ -126,10 +126,8 @@ struct App {
     std::map<std::string, LegendRuntime> legendRt;
     // Retículas de los scopes: imagen subida como una entrada más, por su firma (tipo, modo, escala, tamaño...)
     std::map<std::string, LegendRuntime> scopeRt;
-    std::set<int> scopeOpen;     // scopes con las opciones desplegadas (por id de capa)
     float ctxPos[2] = {0.5f, 0.5f};  // dónde se abrió el menú del lienzo (0..1 de la salida)
-    int anchorId = -1;           // subcapa que hay que anclar o soltar (se aplica fuera del panel que la dibuja)
-    bool anchorOn = true;
+    std::set<int> cropOpen;      // capas con el apartado Recortar desplegado
     // Ventana externa
     bool extShown[plat::kExtWindows] = {};
     std::string extTitle[plat::kExtWindows];
@@ -391,9 +389,9 @@ static std::vector<LayerDraw> BuildDraws(const std::vector<LayerConfig>& layers,
             const float dest[4] = {std::round(l.cell[0] * ow), std::round(l.cell[1] * oh), std::round(l.cell[2] * ow),
                                    std::round(l.cell[3] * oh)};
             if (dest[2] < 8 || dest[3] < 8) continue;
-            const int lrot = l.parent ? pl.rotation : l.rotation;  // el giro de su capa (o el suyo, si va suelta)
-            draws.push_back(ScopeLayerDraw(l.scope, dev, sw, sh, pl.crop, l.scope.rotate ? 0 : lrot, l.scope.rotate ? lrot : 0, dest,
-                                           stopsOk ? &it2->second : nullptr, lut, o.scopeHiRes));
+            // el scope gira con su capa (monitor vertical): mide la imagen sin girar y se dibuja girado
+            draws.push_back(ScopeLayerDraw(l.scope, dev, sw, sh, pl.crop, 0, l.rotation, dest, stopsOk ? &it2->second : nullptr, lut,
+                                           o.scopeHiRes));
             continue;
         }
         auto it = slots.find(l.input);
@@ -1142,6 +1140,50 @@ static bool ToggleButton(const char* label, bool on, ImVec2 size = ImVec2(0, 0))
     return r;
 }
 
+// Slider compacto: una línea fina con un punto y, a la derecha, el valor en una casilla (se arrastra o, con doble
+// clic, se escribe). 'fmt' es el formato de la casilla; sin casilla si es nullptr. Devuelve true si cambia.
+static bool SliderRow(const char* id, float* v, float vmin, float vmax, const char* fmt = "%.2f", float width = -1) {
+    ImGui::PushID(id);
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float w = width > 0 ? width : ImGui::GetContentRegionAvail().x;
+    const float bw = fmt ? std::max(ImGui::CalcTextSize("00000").x, ImGui::CalcTextSize(fmt).x * 0.6f) + st.FramePadding.x * 2 : 0;
+    const float tw = std::max(30.0f, w - (fmt ? bw + st.ItemSpacing.x : 0));
+    const float h = ImGui::GetFrameHeight();
+    bool changed = false;
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##pista", ImVec2(tw, h));
+    const bool active = ImGui::IsItemActive(), hov = ImGui::IsItemHovered();
+    const float r = h * 0.2f, x0 = p0.x + r, x1 = p0.x + tw - r;
+    if (active && vmax > vmin) {
+        const float t = std::clamp((ImGui::GetIO().MousePos.x - x0) / std::max(1.0f, x1 - x0), 0.0f, 1.0f);
+        const float nv = vmin + t * (vmax - vmin);
+        if (nv != *v) { *v = nv; changed = true; }
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float cy = p0.y + h / 2, t = vmax > vmin ? std::clamp((*v - vmin) / (vmax - vmin), 0.0f, 1.0f) : 0;
+    const float kx = x0 + t * (x1 - x0);
+    dl->AddLine(ImVec2(x0, cy), ImVec2(x1, cy), IM_COL32(70, 72, 78, 255), 2.0f);
+    dl->AddLine(ImVec2(x0, cy), ImVec2(kx, cy), IM_COL32(120, 124, 132, 255), 2.0f);
+    dl->AddCircleFilled(ImVec2(kx, cy), r * (active || hov ? 1.15f : 1.0f),
+                        active ? ImGui::GetColorU32(ImGuiCol_SliderGrabActive) : IM_COL32(165, 168, 175, 255));
+    if (fmt) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(bw);
+        if (ImGui::DragFloat("##valor", v, (vmax - vmin) / 300.0f, vmin, vmax, fmt)) changed = true;
+    }
+    ImGui::PopID();
+    return changed;
+}
+
+static bool SliderRowInt(const char* id, int* v, int vmin, int vmax, float width = -1) {
+    float f = (float)*v;
+    const bool ch = SliderRow(id, &f, (float)vmin, (float)vmax, "%.0f", width);
+    const int nv = std::clamp((int)std::lround(f), vmin, vmax);
+    const bool changed = ch && nv != *v;
+    *v = nv;
+    return changed;
+}
+
 static void ColorDot(ImU32 col) {
     float sz = ImGui::GetTextLineHeight() * 0.55f;
     ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1306,9 +1348,10 @@ static void FilePlaybackControls(int c) {
     ImGui::SameLine();
     const std::string tt = TimeText(pl->Position()) + " / " + TimeText(pl->Duration());
     const float tw = ImGui::CalcTextSize(tt.c_str()).x;
-    ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x - tw - ImGui::GetStyle().ItemSpacing.x));
     float pos = (float)pl->Position();
-    if (ImGui::SliderFloat("##tiempo", &pos, 0, (float)std::max(0.01, pl->Duration()), "")) pl->Seek(pos);
+    if (SliderRow("##tiempo", &pos, 0, (float)std::max(0.01, pl->Duration()), nullptr,
+                  std::max(40.0f, ImGui::GetContentRegionAvail().x - tw - ImGui::GetStyle().ItemSpacing.x)))
+        pl->Seek(pos);
     Tip("Arrastra para ir a otro momento del archivo.");
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
@@ -1557,7 +1600,7 @@ static void OutputSection() {
         Tip("10 bits en entrada y salida: sin bandas en degradados. Mismo retardo; solo un 33 % más de datos por fotograma.");
         Field("Preroll (latencia)");
         int pr = g.ui.output.preroll;
-        if (ImGui::SliderInt("##preroll", &pr, 1, 4)) {
+        if (SliderRowInt("##preroll", &pr, 1, 4)) {
             g.ui.output.preroll = pr;
             MarkDirty();
             g.pending.push_back([] { StartOutput(); });
@@ -1664,11 +1707,9 @@ static std::string LayerLabel(const LayerConfig& l) {
 static void CopyLayer(const LayoutConfig& L, int idx);
 static void SyncLayout(LayoutConfig& L);
 static void DeleteLayer(LayoutConfig& L, int idx);
-static void DetachSubLayer(LayoutConfig& L, int idx);
-static void DeleteConfirmPopup(LayoutConfig& L);
-static void AddScopeMenuItems(LayoutConfig& L, int idx);
-static void AddScopeLayer(LayoutConfig& L, int input, int type, float cx, float cy);
-static void ConvertToScope(LayoutConfig& L, int idx, int input, int type);
+static void SetLayerType(LayoutConfig& L, int idx, int type);
+static int NewLayer(LayoutConfig& L, int input, int type, float cx = 0.5f, float cy = 0.5f);
+static void CropSection(LayerConfig& l, std::vector<void*>& refs);
 static void PasteClip(LayoutConfig& L);
 static void DuplicateLayer(LayoutConfig& L, int idx);
 
@@ -1855,7 +1896,7 @@ static void EditorPanel(std::vector<void*>& refs) {
             if (ImGui::MenuItem("Copiar", KEY_MOD "+C", false, has)) CopyLayer(*L, g.selLayer);
             if (g.hasClip && ImGui::MenuItem("Pegar", KEY_MOD "+V")) PasteClip(*L);
             if (ImGui::MenuItem("Duplicar", KEY_MOD "+D", false, has)) DuplicateLayer(*L, g.selLayer);
-            if (has) {  // cambiar la entrada: la de la capa (en una subcapa, la de su capa)
+            if (has) {  // cambiar la entrada: la de la capa (en la leyenda, la de su capa)
                 LayerConfig& cl = L->layers[g.selLayer];
                 const int oi = cl.parent ? LayerIndexById(L->layers, cl.parent) : g.selLayer;
                 const std::string mt = cl.parent ? "Entrada de la Capa " + std::to_string(cl.parent) : std::string("Entrada");
@@ -1870,29 +1911,31 @@ static void EditorPanel(std::vector<void*>& refs) {
                     ImGui::EndMenu();
                 }
             }
-            if (has && L->layers[g.selLayer].kind == 0 && ImGui::BeginMenu("Añadir scope")) {
-                AddScopeMenuItems(*L, g.selLayer);
+            if (has && !L->layers[g.selLayer].parent && ImGui::BeginMenu("Tipo")) {  // imagen o un scope de su entrada
+                const LayerConfig& cl = L->layers[g.selLayer];
+                if (ImGui::MenuItem("Imagen", nullptr, cl.kind == 0)) SetLayerType(*L, g.selLayer, -1);
+                ImGui::Separator();
+                for (int t = 0; t < kScopeTypes; ++t)
+                    if (ImGui::MenuItem(ScopeTypeName(t), nullptr, cl.kind == 2 && cl.scope.type == t)) SetLayerType(*L, g.selLayer, t);
                 ImGui::EndMenu();
             }
-            // Sobre una capa: la convierte en un scope de una entrada (sin imagen). Fuera de las capas: una capa de scope nueva.
-            const bool convert = has && !L->layers[g.selLayer].parent;
-            if (!g.ui.inputs.empty() && ImGui::BeginMenu(convert ? "Cambiar a scope de" : "Nuevo scope de")) {
+            if (!g.ui.inputs.empty() && ImGui::BeginMenu("Nueva capa")) {  // con el reparto automático, se reparten el lienzo
                 for (auto& [sIn, ic] : g.ui.inputs)
                     if (ImGui::BeginMenu(SlotName(sIn).c_str())) {
+                        if (ImGui::MenuItem("Imagen")) NewLayer(*L, sIn, -1, g.ctxPos[0], g.ctxPos[1]);
+                        ImGui::Separator();
                         for (int t = 0; t < kScopeTypes; ++t)
-                            if (ImGui::MenuItem(ScopeTypeName(t))) {
-                                if (convert) ConvertToScope(*L, g.selLayer, sIn, t);
-                                else AddScopeLayer(*L, sIn, t, g.ctxPos[0], g.ctxPos[1]);
-                            }
+                            if (ImGui::MenuItem(ScopeTypeName(t))) NewLayer(*L, sIn, t, g.ctxPos[0], g.ctxPos[1]);
                         ImGui::EndMenu();
                     }
                 ImGui::EndMenu();
             }
-            if (has && L->layers[g.selLayer].kind == 2 && !L->layers[g.selLayer].parent && ImGui::MenuItem("Cambiar a imagen")) {
-                L->layers[g.selLayer].kind = 0;
+            if (!L->layers.empty() && ImGui::MenuItem("Repartir capas", nullptr, L->autoLayout)) {
+                L->autoLayout = true;
+                TileLayers(*L);
                 MarkDirty();
             }
-            if (has && L->layers[g.selLayer].parent && ImGui::MenuItem("Separar de la capa")) DetachSubLayer(*L, g.selLayer);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reparte las capas por el lienzo y las mantiene repartidas al añadir o quitar.");
             if (has && ImGui::MenuItem(L->layers[g.selLayer].hidden ? "Mostrar" : "Ocultar")) {
                 L->layers[g.selLayer].hidden = !L->layers[g.selLayer].hidden;
                 MarkDirty();
@@ -1922,10 +1965,16 @@ static void EditorPanel(std::vector<void*>& refs) {
             if (dragMode == 16) {
                 float w = startCell[2], h = startCell[3];
                 float nx = std::clamp(x0 + dx, 0.0f, 1.0f - w), ny = std::clamp(y0 + dy, 0.0f, 1.0f - h);
-                float sx = Snap(nx), sx1 = Snap(nx + w);
-                nx = (sx != nx) ? sx : (sx1 != nx + w ? sx1 - w : nx);
-                float sy = Snap(ny), sy1 = Snap(ny + h);
-                ny = (sy != ny) ? sy : (sy1 != ny + h ? sy1 - h : ny);
+                // imán: el borde (izquierdo o derecho, de arriba o de abajo) que esté más cerca de su línea
+                auto snapEdges = [](float p, float size) {
+                    const float a = Snap(p), b = Snap(p + size);
+                    const bool ha = a != p, hb = b != p + size;
+                    if (ha && (!hb || std::fabs(a - p) <= std::fabs(b - (p + size)))) return a;
+                    if (hb) return b - size;
+                    return p;
+                };
+                nx = snapEdges(nx, w);
+                ny = snapEdges(ny, h);
                 x0 = nx; y0 = ny; x1 = nx + w; y1 = ny + h;
             } else {
                 if (dragMode & 1) x0 = Snap(std::clamp(x0 + dx, 0.0f, 1.0f));
@@ -1934,6 +1983,7 @@ static void EditorPanel(std::vector<void*>& refs) {
                 if (dragMode & 8) y1 = Snap(std::clamp(y1 + dy, 0.0f, 1.0f));
             }
             LayerConfig& dl0 = L->layers[g.selLayer];
+            if (!dl0.parent) L->autoLayout = false;  // colocada a mano: se acaba el reparto automático
             float* c = dl0.cell;
             c[0] = std::min(x0, x1); c[1] = std::min(y0, y1);
             c[2] = std::fabs(x1 - x0); c[3] = std::fabs(y1 - y0);
@@ -1947,7 +1997,6 @@ static void EditorPanel(std::vector<void*>& refs) {
         }
     }
     dl->PopClipRect();
-    if (L) DeleteConfirmPopup(*L);
 
     // Barra bajo el lienzo
     ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + size.y + ImGui::GetStyle().ItemSpacing.y));
@@ -2082,6 +2131,60 @@ static void CropEditor(LayerConfig& l, std::vector<void*>& refs) {
 }
 
 // ============================================================ panel derecho
+// Recortar: casilla para activarlo y, desplegado, sus opciones y la imagen de la entrada con el recuadro.
+static void CropSection(LayerConfig& l, std::vector<void*>& refs) {
+    ImGui::PushID("recortar");
+    const bool open = g.cropOpen.count(l.id) > 0;
+    if (ImGui::ArrowButton("##plegar", open ? ImGuiDir_Down : ImGuiDir_Right)) {
+        if (open) g.cropOpen.erase(l.id);
+        else g.cropOpen.insert(l.id);
+    }
+    Tip(open ? "Recoger" : "Desplegar: el recuadro sobre la imagen de la entrada y sus opciones");
+    ImGui::SameLine();
+    bool ownCrop = l.cropMode != 0 && l.cropOn;
+    if (ImGui::Checkbox("Recortar", &ownCrop)) {
+        if (!ownCrop) l.cropOn = false;  // se recuerda el recorte para volver a activarlo
+        else {
+            if (l.cropMode == 0) { l.cropMode = 1; l.crop[0] = l.crop[1] = 0; l.crop[2] = l.crop[3] = 1; }
+            l.cropOn = true;
+            g.cropOpen.insert(l.id);  // al activarlo, se despliega para dibujar el recuadro
+        }
+        MarkDirty();
+    }
+    Tip("Elige qué zona de la entrada usa esta capa: para separar cámaras de un multiview, quitar los menús de cámara o "
+        "hacer zoom. Al desactivarlo se recuerda el recorte.");
+    if (g.cropOpen.count(l.id)) {
+        ImGui::Indent(ImGui::GetFontSize() * 0.8f);
+        int srcW = 0, srcH = 0;
+        if (SlotHasConnector(l.input)) {
+            std::lock_guard<std::mutex> lk(g.gpu);
+            g.comp->InputSize(g.ui.inputs[l.input].device, srcW, srcH);
+        }
+        ImGui::BeginDisabled(!ownCrop);
+        if (ImGui::Checkbox("Mantener proporción", &l.cropLock)) {
+            if (l.cropLock && l.cropMode == 2 && srcW > 0) {  // ajustar el alto a la proporción de la imagen, centrado
+                float ch = l.crop[2] * srcH / srcW;
+                l.crop[1] = std::clamp(l.crop[1] + (l.crop[3] - ch) / 2, 0.0f, std::max(0.0f, srcH - ch));
+                l.crop[3] = std::min(ch, (float)srcH);
+            }
+            MarkDirty();
+        }
+        Tip("Activado: el recuadro conserva la forma de la imagen y funciona como un zoom sin deformar. "
+            "Arrastra el recuadro o sus bordes sobre la imagen; clic fuera de él para dibujar uno nuevo.");
+        ImGui::SameLine();
+        if (IconButton("cropReset", ICON_RESET, "Completa", "Restablecer el recorte: vuelve a toda la imagen de la entrada")) {
+            if (l.cropMode == 2 && srcW > 0) { l.crop[0] = l.crop[1] = 0; l.crop[2] = (float)srcW; l.crop[3] = (float)srcH; }
+            else { l.cropMode = 1; l.crop[0] = l.crop[1] = 0; l.crop[2] = l.crop[3] = 1; }
+            MarkDirty();
+        }
+        ImGui::EndDisabled();
+        if (ownCrop) CropEditor(l, refs);
+        else Hint("Marca Recortar para elegir la zona de la entrada.");
+        ImGui::Unindent(ImGui::GetFontSize() * 0.8f);
+    }
+    ImGui::PopID();
+}
+
 static void ResetLayout(LayoutConfig& L) {
     if (!L.saved.empty()) {  // versión guardada por el usuario
         L.layers = L.saved;
@@ -2182,10 +2285,10 @@ static void NewLayoutPopup() {
     }
     ImGui::Separator();
     ImGui::TextDisabled("Rejilla");
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 9);
-    ImGui::SliderInt("Columnas", &g.gridCols, 1, 4);
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 9);
-    ImGui::SliderInt("Filas", &g.gridRows, 1, 4);
+    ImGui::TextUnformatted("Columnas");
+    SliderRowInt("##columnas", &g.gridCols, 1, 4, ImGui::GetFontSize() * 11);
+    ImGui::TextUnformatted("Filas");
+    SliderRowInt("##filas", &g.gridRows, 1, 4, ImGui::GetFontSize() * 11);
     if (ImGui::RadioButton("Horizontal", !g.gridVertical)) g.gridVertical = false;
     ImGui::SameLine();
     if (ImGui::RadioButton("Vertical (monitor girado)", g.gridVertical)) g.gridVertical = true;
@@ -2846,129 +2949,69 @@ static std::vector<int> ListOrder(const LayoutConfig& L) {
     return rows;
 }
 
-static void SetAnchored(LayoutConfig& L, int idx, bool on);
 static void SyncLayout(LayoutConfig& L) {
-    if (g.anchorId >= 0) {
-        const int a = LayerIndexById(L.layers, g.anchorId);
-        g.anchorId = -1;
-        if (a >= 0) SetAnchored(L, a, g.anchorOn);
-    }
     const int selId = g.selLayer >= 0 && g.selLayer < (int)L.layers.size() ? L.layers[g.selLayer].id : -1;
     if (!SyncSubLayers(L)) return;
     g.selLayer = selId >= 0 ? LayerIndexById(L.layers, selId) : -1;
     MarkDirty();
 }
 
-// Candado dibujado (cerrado = anclada). Devuelve true al pulsarlo.
-static bool LockButton(const char* id, bool locked) {
-    const float h = ImGui::GetTextLineHeight() + 2;
-    const bool r = ImGui::InvisibleButton(id, ImVec2(h, h));
-    const ImVec2 a = ImGui::GetItemRectMin();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImU32 col = ImGui::GetColorU32(ImGui::IsItemHovered() ? ImGuiCol_Text : (locked ? ImGuiCol_Text : ImGuiCol_TextDisabled));
-    const float bx = a.x + h * 0.2f, by = a.y + h * 0.48f, bw = h * 0.6f, bh = h * 0.42f;
-    dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + bh), col, 2);
-    const float cx = bx + bw * (locked ? 0.5f : 0.85f), r0 = bw * 0.32f;
-    dl->PathArcTo(ImVec2(cx, by - (locked ? 0 : h * 0.06f)), r0, 3.14159f, 2 * 3.14159f, 10);
-    dl->PathStroke(col, 0, std::max(1.5f, h * 0.1f));
-    dl->AddLine(ImVec2(cx - r0, by - (locked ? 0 : h * 0.06f)), ImVec2(cx - r0, by), col, std::max(1.5f, h * 0.1f));
-    if (locked) dl->AddLine(ImVec2(cx + r0, by), ImVec2(cx + r0, by), col, std::max(1.5f, h * 0.1f));
-    return r;
-}
-
-// Ancla o suelta una subcapa. Al soltarla, queda en el orden justo delante de su capa (donde se veía) y desde ahí se
-// puede mover en la lista como una capa más.
-static void SetAnchored(LayoutConfig& L, int idx, bool on) {
-    if (idx < 0 || idx >= (int)L.layers.size() || !L.layers[idx].parent) return;
-    const int selId = g.selLayer >= 0 && g.selLayer < (int)L.layers.size() ? L.layers[g.selLayer].id : -1;
-    LayerConfig s = L.layers[idx];
-    const int oi = LayerIndexById(L.layers, s.parent);
-    if (oi < 0) return;
-    s.anchored = on;
-    if (on) {
-        ComputeRel(s, L.layers[oi]);
-        L.layers[idx] = s;
-    } else {
-        L.layers.erase(L.layers.begin() + idx);
-        int at = LayerIndexById(L.layers, s.parent) + 1;
-        while (at < (int)L.layers.size() && L.layers[at].parent == s.parent && L.layers[at].anchored) ++at;
-        L.layers.insert(L.layers.begin() + at, s);
-    }
-    g.selLayer = selId >= 0 ? LayerIndexById(L.layers, selId) : -1;
-    MarkDirty();
-}
-
-// Separa una subcapa de su capa: pasa a ser una capa más (un scope o una leyenda sin imagen), con la entrada, el
-// recorte, el giro y el LUT de la que era su capa, y en el mismo sitio.
-static void DetachSubLayer(LayoutConfig& L, int idx) {
-    if (idx < 0 || idx >= (int)L.layers.size() || !L.layers[idx].parent) return;
-    const int id = L.layers[idx].id;
-    if (L.layers[idx].anchored) SetAnchored(L, idx, false);  // primero toma su sitio en el orden
-    idx = LayerIndexById(L.layers, id);
-    const int oi = LayerIndexById(L.layers, L.layers[idx].parent);
-    if (oi < 0) return;
-    const LayerConfig o = L.layers[oi];
-    LayerConfig& s = L.layers[idx];
-    s.parent = 0;
-    s.anchored = true;
-    s.input = o.input;
-    s.cropMode = o.cropMode;
-    s.cropOn = o.cropOn;
-    s.cropLock = o.cropLock;
-    memcpy(s.crop, o.crop, sizeof(s.crop));
-    s.rotation = o.rotation;
-    s.lut = o.lut;
-    s.scopeHiRes = o.scopeHiRes;
-    if (s.kind == 1) s.fc = o.fc;
-    MarkDirty();
-}
-
-static int gAskDeleteId = -1;  // capa con subcapas que se va a borrar: se pregunta qué hacer con ellas
-
-// Borra una capa y sus subcapas, o deja las subcapas como capas sueltas.
-static void DoDeleteLayer(LayoutConfig& L, int idx, bool keepKids) {
-    if (idx < 0 || idx >= (int)L.layers.size()) return;
-    const int id = L.layers[idx].id;
-    if (keepKids) {
-        std::vector<int> kids;
-        for (const LayerConfig& x : L.layers)
-            if (x.parent == id) kids.push_back(x.id);
-        for (int k : kids) DetachSubLayer(L, LayerIndexById(L.layers, k));
-    }
-    idx = LayerIndexById(L.layers, id);
-    if (idx >= 0) L.layers.erase(L.layers.begin() + idx);
-    g.selLayer = -1;
-    SyncSubLayers(L);
-    MarkDirty();
-}
-
-// Borra una capa. Si tiene scopes o leyenda, pregunta antes si borrarlos también.
+// Borra una capa (y su leyenda). Con el reparto automático, las que quedan se reparten el lienzo.
 static void DeleteLayer(LayoutConfig& L, int idx) {
     if (idx < 0 || idx >= (int)L.layers.size()) return;
-    bool kids = false;
-    for (const LayerConfig& x : L.layers) kids |= x.parent == L.layers[idx].id;
-    if (kids && !L.layers[idx].parent) {
-        gAskDeleteId = L.layers[idx].id;
-        return;
-    }
-    DoDeleteLayer(L, idx, false);
+    L.layers.erase(L.layers.begin() + idx);
+    g.selLayer = -1;
+    SyncSubLayers(L);
+    if (L.autoLayout) TileLayers(L);
+    MarkDirty();
 }
 
-// La pregunta de DeleteLayer (cada fotograma, en el lienzo)
-static void DeleteConfirmPopup(LayoutConfig& L) {
-    if (gAskDeleteId >= 0 && !ImGui::IsPopupOpen("Borrar capa")) ImGui::OpenPopup("Borrar capa");
-    if (!ImGui::BeginPopupModal("Borrar capa", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
-    const int idx = LayerIndexById(L.layers, gAskDeleteId);
-    if (idx < 0) { gAskDeleteId = -1; ImGui::CloseCurrentPopup(); ImGui::EndPopup(); return; }
-    ImGui::Text("La Capa %d tiene scopes o leyenda.", gAskDeleteId);
-    ImGui::Spacing();
-    if (ImGui::Button("Borrar todo")) { DoDeleteLayer(L, idx, false); gAskDeleteId = -1; ImGui::CloseCurrentPopup(); }
-    ImGui::SameLine();
-    if (ImGui::Button("Borrar la imagen y dejar los scopes")) { DoDeleteLayer(L, idx, true); gAskDeleteId = -1; ImGui::CloseCurrentPopup(); }
-    Tip("Los scopes y la leyenda quedan como capas sueltas, midiendo la misma entrada, con el mismo recorte y LUT.");
-    ImGui::SameLine();
-    if (ImGui::Button("Cancelar")) { gAskDeleteId = -1; ImGui::CloseCurrentPopup(); }
-    ImGui::EndPopup();
+// Imagen (type < 0) o un scope de su entrada. La leyenda, si la tenía, se va con la imagen.
+static void SetLayerType(LayoutConfig& L, int idx, int type) {
+    if (idx < 0 || idx >= (int)L.layers.size() || L.layers[idx].parent) return;
+    LayerConfig& l = L.layers[idx];
+    if (type < 0) {
+        l.kind = 0;
+    } else {
+        if (l.kind != 2 || l.scope.type != type) {
+            auto d = g.ui.scopeDefaults.find(type);
+            l.scope = d != g.ui.scopeDefaults.end() ? d->second : ScopeConfig();
+            l.scope.type = type;
+        }
+        l.kind = 2;
+        l.fc.clear();
+    }
+    SyncLayout(L);
+    MarkDirty();
+}
+
+// Capa nueva (imagen si type < 0, o un scope) con la entrada 'input'. Con el reparto automático (o en un layout sin
+// capas), todas se reparten el lienzo; si no, va delante, centrada en cx, cy. Devuelve su índice.
+static int NewLayer(LayoutConfig& L, int input, int type, float cx, float cy) {
+    int tops = 0, turned = 0;
+    for (const LayerConfig& x : L.layers)
+        if (!x.parent) { ++tops; turned += x.rotation == 90 || x.rotation == 270; }
+    if (tops == 0) L.autoLayout = true;
+    LayerConfig l;
+    l.input = input;
+    if (type >= 0) {
+        l.kind = 2;
+        auto d = g.ui.scopeDefaults.find(type);
+        if (d != g.ui.scopeDefaults.end()) l.scope = d->second;
+        l.scope.type = type;
+    }
+    for (const LayerConfig& x : L.layers)  // monitor vertical: girada como las demás
+        if (!x.parent && tops > 0 && turned == tops) { l.rotation = x.rotation; break; }
+    l.cell[2] = l.cell[3] = 0.5f;
+    l.cell[0] = cx - 0.25f;
+    l.cell[1] = cy - 0.25f;
+    ClampCell(l.cell);
+    l.id = NextLayerId(L);
+    L.layers.push_back(l);
+    if (L.autoLayout) TileLayers(L);
+    g.selLayer = LayerIndexById(L.layers, l.id);
+    MarkDirty();
+    return g.selLayer;
 }
 
 // Vista de la capa: imagen normal o False Color, con su escala.
@@ -3326,9 +3369,8 @@ static void FalseColorEditor() {
             "debajo del quemado de cada cámara. Donde pisa a los tramos del gris medio, manda.");
         if (b.blend) {
             Field("Ancho del degradado");
-            ImGui::SetNextItemWidth(half);
             float pct = b.blendW * 100.0f;
-            if (ImGui::SliderFloat("##blendw", &pct, 5, 100, "%.0f %% del tramo")) { b.blendW = pct / 100.0f; MarkDirty(); }
+            if (SliderRow("##blendw", &pct, 5, 100, "%.0f %%", half)) { b.blendW = pct / 100.0f; MarkDirty(); }
             Tip("Qué parte del tramo, contando desde su final, ocupa el paso al color siguiente. 100 % = todo el tramo "
                 "(en el primer tramo, como mucho 1 Stop o 10 IRE).");
         }
@@ -3444,7 +3486,8 @@ static void FalseColorEditor() {
                 if (std::fabs(m - opts[q]) < 0.01f) k = q;
             if (ImGui::Combo(id, &k, labs, 4)) { m = opts[k]; MarkDirty(); }
         } else {
-            if (ImGui::SliderFloat(id, &m, 0, 10, below ? "%.0f IRE antes" : "%.0f IRE por encima")) MarkDirty();
+            if (SliderRow(id, &m, 0, 10, "%.0f IRE")) MarkDirty();
+            Tip(below ? "Puntos IRE antes del quemado." : "Puntos IRE por encima del ruido.");
         }
     };
     const FcLimits refL = FcInputLimits(in);
@@ -3692,112 +3735,25 @@ static void DuplicateLayer(LayoutConfig& L, int idx) {
 }
 
 // ---- scopes
-// Sitio de un scope nuevo dentro de su capa: abajo a la derecha, con su proporción (cuadrado el vectorscopio...)
-static void ScopeDefaultRel(int type, const LayerConfig& owner, float rel[4]) {
-    int ow = 1920, oh = 1080;
-    {
-        std::lock_guard<std::mutex> lk(g.gpu);
-        if (g.comp->OutputWidth() > 0) { ow = g.comp->OutputWidth(); oh = g.comp->OutputHeight(); }
-    }
-    const float cw = std::max(1.0f, owner.cell[2] * ow), ch = std::max(1.0f, owner.cell[3] * oh);  // capa en píxeles
-    const float a = ScopeAspect(type);
-    float h = 0.45f * ch, w = a > 0 ? h * a * 1.08f : 0.45f * cw;  // un poco de margen para los números
-    if (w > 0.6f * cw) { w = 0.6f * cw; if (a > 0) h = w / (a * 1.08f); }
-    rel[2] = w / cw; rel[3] = h / ch;
-    rel[0] = 1 - rel[2] - 0.02f; rel[1] = 1 - rel[3] - 0.03f;
-}
-
-// Añade a la capa 'idx' un scope del tipo 'type' (con el último ajuste de ese tipo). Devuelve su id.
-static int AddScope(LayoutConfig& L, int idx, int type) {
-    if (idx < 0 || idx >= (int)L.layers.size()) return -1;
-    if (L.layers[idx].parent) idx = LayerIndexById(L.layers, L.layers[idx].parent);  // de una subcapa: a su capa
-    if (idx < 0) return -1;
-    LayerConfig sc;
-    sc.kind = 2;
-    sc.parent = L.layers[idx].id;
-    sc.input = L.layers[idx].input;
-    auto d = g.ui.scopeDefaults.find(type);
-    if (d != g.ui.scopeDefaults.end()) sc.scope = d->second;
-    sc.scope.type = type;
-    ScopeDefaultRel(type, L.layers[idx], sc.rel);
-    sc.id = NextLayerId(L);
-    L.layers.push_back(sc);
-    SyncSubLayers(L);
-    g.scopeOpen.insert(sc.id);
-    MarkDirty();
-    return sc.id;
-}
-
-static void AddScopeMenuItems(LayoutConfig& L, int idx) {
-    for (int t = 0; t < kScopeTypes; ++t)
-        if (ImGui::MenuItem(ScopeTypeName(t))) AddScope(L, idx, t);
-}
-
-// Convierte una capa en un scope de 'input' (sin imagen), en el mismo sitio. Sus subcapas se separan antes (siguen
-// midiendo lo que medían).
-static void ConvertToScope(LayoutConfig& L, int idx, int input, int type) {
-    if (idx < 0 || idx >= (int)L.layers.size() || L.layers[idx].parent) return;
-    const int id = L.layers[idx].id;
-    std::vector<int> kids;
-    for (const LayerConfig& x : L.layers)
-        if (x.parent == id) kids.push_back(x.id);
-    for (int k : kids) DetachSubLayer(L, LayerIndexById(L.layers, k));
-    idx = LayerIndexById(L.layers, id);
-    LayerConfig& l = L.layers[idx];
-    l.kind = 2;
-    l.input = input;
-    l.fc.clear();
-    auto d = g.ui.scopeDefaults.find(type);
-    l.scope = d != g.ui.scopeDefaults.end() ? d->second : ScopeConfig();
-    l.scope.type = type;
-    g.selLayer = idx;
-    MarkDirty();
-}
-
-// Capa de scope suelta (sin imagen) que mide una entrada, centrada en cx, cy (0..1 de la salida).
-static void AddScopeLayer(LayoutConfig& L, int input, int type, float cx, float cy) {
-    LayerConfig sc;
-    sc.kind = 2;
-    sc.input = input;
-    auto d = g.ui.scopeDefaults.find(type);
-    if (d != g.ui.scopeDefaults.end()) sc.scope = d->second;
-    sc.scope.type = type;
-    LayerConfig whole;  // proporción del scope sobre toda la salida
-    ScopeDefaultRel(type, whole, sc.cell);
-    sc.cell[2] = std::max(sc.cell[2] * 0.9f, 0.15f);
-    sc.cell[3] = std::max(sc.cell[3] * 0.9f, 0.15f);
-    sc.cell[0] = cx - sc.cell[2] / 2;
-    sc.cell[1] = cy - sc.cell[3] / 2;
-    ClampCell(sc.cell);
-    sc.id = NextLayerId(L);
-    L.layers.push_back(sc);
-    g.selLayer = (int)L.layers.size() - 1;
-    MarkDirty();
-}
-
 // Opciones de un scope. Lo que se cambia queda como ajuste por defecto de su tipo.
 static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
     ScopeConfig& sc = sl.scope;
     const ScopeConfig before = sc;
-    const int oi = sl.parent ? LayerIndexById(L.layers, sl.parent) : LayerIndexById(L.layers, sl.id);  // suelta: ella misma
-    const LayerConfig* owner = oi >= 0 ? &L.layers[oi] : nullptr;
-    const InputConfig in = owner ? FcRefInput(owner->input) : InputConfig();
-    const bool hasLut = owner && !owner->lut.empty();
-    const float avail = ImGui::GetContentRegionAvail().x, sp = ImGui::GetStyle().ItemSpacing.x;
-    auto segmented = [&](const char* id, int& v, int n, auto name, int perRow) {
-        ImGui::PushID(id);
-        const int cols = std::min(n, perRow);
-        const float w = (avail - sp * (cols - 1)) / cols;
-        for (int k = 0; k < n; ++k) {
-            if (k % cols) ImGui::SameLine();
-            if (ToggleButton(name(k), v == k, ImVec2(w, 0))) v = k;
+    (void)L;
+    const InputConfig in = FcRefInput(sl.input);
+    const bool hasLut = !sl.lut.empty();
+    auto combo = [&](const char* id, int& v, int n, auto name) {
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::BeginCombo(id, name(v))) {
+            for (int k = 0; k < n; ++k)
+                if (ImGui::Selectable(name(k), v == k)) v = k;
+            ImGui::EndCombo();
         }
-        ImGui::PopID();
     };
     const int modes = ScopeModeCount(sc.type);
     if (modes > 1) {
         Field(sc.type == kScopeCie ? "Espacio de color de la señal" : "Modo");
-        segmented("modo", sc.mode, modes, [&](int k) { return ScopeModeName(sc.type, k); }, sc.type == kScopeChannel ? 3 : 4);
+        combo("##modo", sc.mode, modes, [&](int k) { return ScopeModeName(sc.type, k); });
         if (sc.type == kScopeWaveform) Tip("Luma: solo la luminancia. RGB: los tres canales superpuestos. YCbCr y Parade: en tres partes.");
         if (sc.type == kScopeVector) Tip("YUV: el vectorscopio clásico (Cb, Cr). HSL: el tono en el ángulo y la saturación HSL en el radio.");
         if (sc.type == kScopeChannel) Tip("Un canal frente a otro. En una imagen neutra, R/G, G/B y R/B caen en la diagonal.");
@@ -3808,16 +3764,15 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
         if (!stopsOk && sc.scale == 2) sc.scale = 0;
         Field("Escala");
         const char* names[3] = {"IRE", "10 bits", "Stops"};
-        segmented("escala", sc.scale, stopsOk ? 3 : 2, [&](int k) { return names[k]; }, 3);
+        combo("##escala", sc.scale, stopsOk ? 3 : 2, [&](int k) { return names[std::clamp(k, 0, 2)]; });
         Tip(stopsOk ? "IRE (0-100), códigos de 10 bits (0-1023) o Stops respecto al gris medio con la curva de la entrada."
                     : "IRE (0-100) o códigos de 10 bits (0-1023). Stops: solo con una curva log y midiendo la señal de la cámara.");
     }
     if (sc.type == kScopeVector) {
-        Field("Zoom");
-        int z = sc.zoom - 1;
-        const char* zn[2] = {"×1", "×2"};
-        segmented("zoom", z, 2, [&](int k) { return zn[k]; }, 2);
-        sc.zoom = z + 1;
+        bool z2 = sc.zoom == 2;
+        if (ImGui::Checkbox("Zoom ×2", &z2)) sc.zoom = z2 ? 2 : 1;
+        Tip("Amplía la señal al doble; la retícula y las cajas se quedan en su sitio.");
+        ImGui::SameLine();
         ImGui::Checkbox("Indicador de piel", &sc.skin);
         Tip("Línea donde caen los tonos de piel, de cualquier etnia. Si la piel se aparta de ella, hay una dominante.");
         ImGui::SameLine();
@@ -3828,11 +3783,10 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
     Tip("Líneas y números de la escala.");
     if (sc.grid) {
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x));
-        ImGui::SliderFloat("##opacidadReticula", &sc.gridAlpha, 0.05f, 1, "Opacidad %.2f");
+        SliderRow("##opacidadReticula", &sc.gridAlpha, 0.05f, 1, "%.2f");
         Tip("Opacidad de las líneas y los números de la retícula.");
     }
-    if (sc.type != kScopeCie) {  // en su propia línea, con Girar con la capa
+    if (sc.type != kScopeCie) {
         ImGui::BeginDisabled(!hasLut);
         bool after = sc.afterLut && hasLut;
         if (ImGui::Checkbox("Medir después del LUT", &after)) sc.afterLut = after;
@@ -3842,25 +3796,15 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
     } else if (!hasLut && FcCurveIsLog(in.curve)) {
         Hint("El CIE mide la imagen de salida: con una entrada log, pon un LUT en la capa.");
     }
-    if (sc.type != kScopeCie) ImGui::SameLine();
-    ImGui::Checkbox("Girar con la capa", &sc.rotate);
-    Tip("Con la capa girada (monitor vertical), el scope gira con ella y se lee derecho en el monitor girado. "
-        "Desmarcado: el scope queda horizontal y mide la imagen tal como se ve girada.");
-    ImGui::PushItemWidth(-1);
     Field("Intensidad");
-    ImGui::SliderFloat("##intensidad", &sc.intensity, 0, 1, "%.2f");
+    SliderRow("##intensidad", &sc.intensity, 0, 1, "%.2f");
     Tip("Brillo de toda la traza por igual: la zona densa y los puntos sueltos suben a la vez, sin despertar antes el ruido.");
     Field("Fondo");
-    ImGui::SliderFloat("##fondo", &sc.bg, 0, 1, "%.2f");
+    SliderRow("##fondo", &sc.bg, 0, 1, "%.2f");
     Tip("Opacidad del fondo negro detrás del scope (0 = transparente).");
-    ImGui::PopItemWidth();
-    if (sl.parent) {
-        bool anch = sl.anchored;
-        if (ImGui::Checkbox("Anclado a la capa", &anch)) { g.anchorId = sl.id; g.anchorOn = anch; }  // se aplica después
-        Tip("Anclado: se mueve y escala con su capa, delante de ella. Suelto: se queda donde está aunque la capa se mueva, "
-            "y tiene su propio sitio en la lista de capas.");
-    }
-    ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize("Restablecer").x - ImGui::GetStyle().FramePadding.x * 2);
+    ImGui::Spacing();
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize("Restablecer").x -
+                         ImGui::GetStyle().FramePadding.x * 2);
     if (ImGui::Button("Restablecer")) {
         const int t = sc.type;
         sc = ScopeConfig();
@@ -3875,85 +3819,13 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
     }
 }
 
-// Lista de scopes de una capa con "+" para añadir; cada uno se despliega para ver sus opciones.
-static void ScopesSectionBody(LayoutConfig& L, int idx);
-static void ScopesSection(LayoutConfig& L, int idx) {
-    ImGui::PushID("seccionScopes");  // las filas comparten nombre con las de la lista de capas
-    ScopesSectionBody(L, idx);
-    ImGui::PopID();
-}
-static void ScopesSectionBody(LayoutConfig& L, int idx) {
-    const int ownerId = L.layers[idx].id;
-    const float full = ImGui::GetContentRegionAvail().x;
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Scopes");
-    ImGui::SameLine(full - ImGui::GetFrameHeight());
-    if (IconButton("nuevoScope", ICON_ADD, "+", "Añadir un scope a esta capa (también con clic derecho en el lienzo)"))
-        ImGui::OpenPopup("##anadirScope");
-    if (ImGui::BeginPopup("##anadirScope")) {
-        AddScopeMenuItems(L, idx);
-        ImGui::EndPopup();
-    }
-    bool anyScope = false;
-    for (const LayerConfig& x : L.layers) anyScope |= x.kind == 2 && x.parent == ownerId;
-    if (anyScope) {
-        if (ImGui::Checkbox("Alta resolución", &L.layers[idx].scopeHiRes)) MarkDirty();
-        Tip("Todos los scopes de esta capa miden la imagen entera (hasta 4K) y dibujan la traza al tamaño que tienen en "
-            "pantalla: más detalle, más trabajo para la GPU. No cambia la latencia de la salida.");
-    }
-    int remove = -1;
-    for (int k = 0; k < (int)L.layers.size(); ++k) {
-        LayerConfig& sl = L.layers[k];
-        if (sl.kind != 2 || sl.parent != ownerId) continue;
-        ImGui::PushID(sl.id);
-        const bool open = g.scopeOpen.count(sl.id) > 0;
-        if (ImGui::ArrowButton("##plegar", open ? ImGuiDir_Down : ImGuiDir_Right)) {
-            if (open) g.scopeOpen.erase(sl.id);
-            else g.scopeOpen.insert(sl.id);
-        }
-        Tip(open ? "Recoger las opciones" : "Desplegar las opciones");
-        ImGui::SameLine();
-        bool vis = !sl.hidden;
-        if (ImGui::Checkbox("##ver", &vis)) { sl.hidden = !vis; MarkDirty(); }
-        Tip("Mostrar u ocultar el scope sin quitarlo.");
-        ImGui::SameLine();
-        if (LockButton("##candado", sl.anchored)) { g.anchorId = sl.id; g.anchorOn = !sl.anchored; }
-        Tip(sl.anchored ? "Anclado a la capa. Clic para soltarlo." : "Suelto. Clic para anclarlo a la capa.");
-        ImGui::SameLine();
-        const float bw = ImGui::GetFrameHeight();
-        if (ImGui::Selectable(ScopeLabel(sl.scope).c_str(), open, 0, ImVec2(ImGui::GetContentRegionAvail().x - bw - ImGui::GetStyle().ItemSpacing.x, 0))) {
-            if (open) g.scopeOpen.erase(sl.id);
-            else g.scopeOpen.insert(sl.id);
-        }
-        ImGui::SameLine();
-        if (IconButton("quitar", ICON_DELETE, "x", "Quitar el scope")) remove = k;
-        if (open && remove != k) {
-            ImGui::Indent(ImGui::GetFontSize() * 0.8f);
-            ScopeOptions(L, sl);
-            ImGui::Unindent(ImGui::GetFontSize() * 0.8f);
-            ImGui::Spacing();
-        }
-        ImGui::PopID();
-    }
-    if (remove >= 0) {
-        g.scopeOpen.erase(L.layers[remove].id);
-        DeleteLayer(L, remove);
-    }
-}
-
-// Panel de una subcapa (leyenda o scope): anclada o suelta y su sitio.
+// Panel de una subcapa (la leyenda): su sitio dentro de su capa.
 static void SubLayerPanel(LayoutConfig& L, LayerConfig& l) {
     ImGui::Spacing();
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(LayerColor(l)));
     Section(LayerLabel(l).c_str());
     ImGui::PopStyleColor();
     const int oi = LayerIndexById(L.layers, l.parent);
-    if (l.kind != 2) {  // el scope lo lleva en sus opciones
-        bool anch = l.anchored;
-        if (ImGui::Checkbox("Anclado a la capa", &anch)) { g.anchorId = l.id; g.anchorOn = anch; }
-        Tip("Anclado: se mueve y escala con su capa, delante de ella. Suelto: se queda donde está aunque la capa se mueva, "
-            "y tiene su propio sitio en la lista de capas.");
-    }
     ImGui::PushItemWidth(-1);
     Field("Posición y tamaño  (X, Y, ancho, alto en %)");
     float pct[4] = {l.cell[0] * 100, l.cell[1] * 100, l.cell[2] * 100, l.cell[3] * 100};
@@ -3964,12 +3836,7 @@ static void SubLayerPanel(LayoutConfig& L, LayerConfig& l) {
         MarkDirty();
     }
     ImGui::PopItemWidth();
-    if (l.kind == 1)
-        Hint(("Sigue la entrada y la escala de la Capa " + std::to_string(l.parent) + ". Se quita desde su False Color.").c_str());
-    if (l.kind == 2) {
-        ImGui::Spacing();
-        ScopeOptions(L, l);
-    }
+    Hint(("Va dentro de la Capa " + std::to_string(l.parent) + " y sigue su entrada y su escala. Se quita desde su False Color.").c_str());
 }
 
 static void RightPanel(std::vector<void*>& refs) {
@@ -4027,13 +3894,11 @@ static void RightPanel(std::vector<void*>& refs) {
     ImGui::Spacing();
     Section("Capas");
     int n = (int)L->layers.size();
-    // En la lista, cada capa y cada subcapa suelta tiene su sitio (en el orden del vector: la última es la de delante);
-    // las subcapas ancladas van debajo de su capa, con sangría.
+    // En la lista, cada capa (en el orden del vector: la última es la de delante) y, debajo, su leyenda con sangría.
     std::vector<int> top;
     for (int i = 0; i < n; ++i)
-        if (!L->layers[i].parent || !L->layers[i].anchored) top.push_back(i);
+        if (!L->layers[i].parent) top.push_back(i);
     const int nt = (int)top.size();
-    int lockToggle = -1;
     auto layerRow = [&](int i, bool indent) {
         const LayerConfig& l = L->layers[i];
         const bool sub = l.parent != 0;
@@ -4042,8 +3907,7 @@ static void RightPanel(std::vector<void*>& refs) {
         {   // ojo: deshabilitar la capa sin borrarla
             LayerConfig& lw = L->layers[i];
             bool vis = !lw.hidden;
-            const char* tipV = sub ? "Mostrar u ocultar la subcapa sin borrarla."
-                                   : "Mostrar u ocultar la imagen de la capa sin borrarla. Sus scopes y su leyenda tienen su propio ojo.";
+            const char* tipV = sub ? "Mostrar u ocultar la leyenda sin quitarla." : "Mostrar u ocultar la capa sin borrarla.";
             if (gIcons) {
                 const float h = ImGui::GetTextLineHeight() + 2;
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
@@ -4060,15 +3924,8 @@ static void RightPanel(std::vector<void*>& refs) {
             if (vis == lw.hidden) { lw.hidden = !vis; MarkDirty(); }
             ImGui::SameLine();
         }
-        if (sub) {
-            if (LockButton("##candado", l.anchored)) lockToggle = i;
-            Tip(l.anchored ? "Anclada a su capa: se mueve y escala con ella, delante de ella. Clic para soltarla."
-                           : "Suelta: se queda donde está y tiene su propio sitio en la lista. Clic para anclarla a su capa.");
-            ImGui::SameLine();
-        } else {
-            ColorDot(LayerColor(l));
-        }
-        std::string lab = sub ? (l.anchored ? SubLayerName(l) : LayerLabel(l)) : LayerLabel(l);
+        if (!sub) ColorDot(LayerColor(l));
+        std::string lab = sub ? SubLayerName(l) : LayerLabel(l);
         if (l.hidden) lab += "   · oculta";
         if (!sub && l.rotation) lab += "   " + std::to_string(l.rotation) + "°";
         if (!sub && !l.lut.empty()) lab += "   · LUT";
@@ -4084,7 +3941,6 @@ static void RightPanel(std::vector<void*>& refs) {
     for (int d = 0; d < nt; ++d) {
         const int i = top[nt - 1 - d];
         const int pid = L->layers[i].id;
-        const bool isTop = !L->layers[i].parent;
         const int r = layerRow(i, false);
         if (r == 1) {
             const float dy = ImGui::GetMouseDragDelta(0).y;
@@ -4100,20 +3956,20 @@ static void RightPanel(std::vector<void*>& refs) {
         } else if (r == 2) {
             ImGui::SetTooltip("Arrastra arriba o abajo para cambiar el orden (la primera queda delante).");
         }
-        if (isTop)
-            for (int k = n - 1; k >= 0; --k)
-                if (L->layers[k].parent == pid && L->layers[k].anchored) layerRow(k, true);
+        for (int k = n - 1; k >= 0; --k)
+            if (L->layers[k].parent == pid) layerRow(k, true);
     }
-    if (lockToggle >= 0) SetAnchored(*L, lockToggle, !L->layers[lockToggle].anchored);
     if (n == 0) Hint("Sin capas. Añade una o crea un layout desde una plantilla o rejilla (+ en la barra de arriba).");
-    if (IconButton("nuevaCapa", ICON_ADD, "+ Capa", "Añadir una capa delante de las demás")) {
-        LayerConfig l;
-        l.input = g.ui.inputs.empty() ? 0 : g.ui.inputs.begin()->first;
-        l.cell[0] = l.cell[1] = 0.25f; l.cell[2] = l.cell[3] = 0.5f;
-        l.id = NextLayerId(*L);
-        L->layers.push_back(l);
-        g.selLayer = (int)L->layers.size() - 1;
-        MarkDirty();
+    if (IconButton("nuevaCapa", ICON_ADD, "+ Capa",
+                   "Añadir una capa con la primera entrada que no esté en el layout. Con el reparto automático, las capas se "
+                   "reparten el lienzo; clic derecho en el lienzo para elegir entrada y tipo.")) {
+        int in = g.ui.inputs.empty() ? 0 : g.ui.inputs.begin()->first;
+        for (auto& [sIn, ic] : g.ui.inputs) {
+            bool used = false;
+            for (const LayerConfig& x : L->layers) used = used || x.input == sIn;
+            if (!used) { in = sIn; break; }
+        }
+        NewLayer(*L, in, -1);
     }
     ImGui::SameLine();
     ImGui::BeginDisabled(g.selLayer < 0);
@@ -4156,94 +4012,73 @@ static void RightPanel(std::vector<void*>& refs) {
         if (ImGui::DragFloat4("##posicion", pct, 0.1f, 0, 100, "%.1f")) {
             for (int k = 0; k < 4; ++k) l.cell[k] = pct[k] / 100;
             ClampCell(l.cell);
+            L->autoLayout = false;  // colocada a mano
+            SyncSubLayers(*L);
             MarkDirty();
         }
-        ImGui::PopItemWidth();
 
-        if (l.kind == 2) {  // capa de scope suelta: mide su entrada (con su LUT si se pide), sin imagen
+        Field("Tipo");
+        if (ImGui::BeginCombo("##tipoCapa", l.kind == 2 ? ScopeTypeName(l.scope.type) : l.kind == 1 ? "Leyenda" : "Imagen")) {
+            if (ImGui::Selectable("Imagen", l.kind == 0)) SetLayerType(*L, g.selLayer, -1);
+            ImGui::Separator();
+            for (int t = 0; t < kScopeTypes; ++t)
+                if (ImGui::Selectable(ScopeTypeName(t), l.kind == 2 && l.scope.type == t)) SetLayerType(*L, g.selLayer, t);
+            ImGui::EndCombo();
+        }
+        Tip("Imagen: la entrada tal cual (con su LUT o False Color). Un scope: la capa mide su entrada (con su recorte y, si "
+            "se pide, su LUT) en vez de mostrarla.");
+        ImGui::PopItemWidth();
+        if (g.selLayer >= (int)L->layers.size()) return;
+        LayerConfig& lc = L->layers[g.selLayer];
+
+        if (lc.kind == 1) {  // leyenda suelta (versiones anteriores): solo la escala (la entrada da la curva y el quemado)
+            const InputConfig lin = FcRefInput(lc.input);
+            if (lc.fc.empty() || lc.fc != FcResolve(g.ui, lc.fc, lin)) { lc.fc = FcResolve(g.ui, lc.fc, lin); MarkDirty(); }
+            Field("Escala");
+            FcScaleCombo("##leyendaEscala", lc, lin, -1);
+            Tip("La barra muestra esta escala con la curva, el EI y el quemado de la entrada elegida arriba.");
+            if (ImGui::Button("Editar escala")) FcOpenEditor(lc.fc, lc.input, lc.id);
+            return;
+        }
+        if (lc.kind == 0) {
             ImGui::Spacing();
-            if (ImGui::Checkbox("Alta resolución", &l.scopeHiRes)) MarkDirty();
+            if (ImGui::Button("Dividir multiview...")) ImGui::OpenPopup("dividir");
+            Tip("Separa en capas las cámaras de una señal multiview, cada una con su recorte.");
+            if (ImGui::BeginPopup("dividir")) {
+                ImGui::TextDisabled("La entrada trae...");
+                const char* opts[] = {"2 cámaras lado a lado", "2 lado a lado con bandas negras (16:9)", "2 cámaras arriba y abajo",
+                                      "4 cámaras (quad)"};
+                for (int k = 0; k < 4; ++k)
+                    if (ImGui::Selectable(opts[k])) {
+                        SplitLayer(*L, g.selLayer, k);
+                        MarkDirty();
+                    }
+                ImGui::EndPopup();
+            }
+        }
+        ImGui::Spacing();
+        CropSection(L->layers[g.selLayer], refs);
+        if (g.selLayer >= (int)L->layers.size()) return;
+        LayerConfig& l2 = L->layers[g.selLayer];
+        if (l2.kind == 2) {  // scope: mide su entrada (con su LUT si se pide), sin imagen
+            ImGui::Spacing();
+            if (ImGui::Checkbox("Alta resolución", &l2.scopeHiRes)) MarkDirty();
             Tip("Mide la imagen entera (hasta 4K) y dibuja la traza al tamaño que tiene en pantalla: más detalle, más "
-                "trabajo para la GPU.");
+                "trabajo para la GPU. No cambia la latencia de la salida.");
             ImGui::Spacing();
-            ScopeOptions(*L, l);
+            ScopeOptions(*L, l2);
             ImGui::Spacing();
             if (g.selLayer < (int)L->layers.size()) LutSection(L->layers[g.selLayer]);
-            Hint("El LUT solo se usa al medir después del LUT y en el CIE.");
+            Hint("En un scope, el LUT solo se usa al medir después del LUT y en el CIE.");
             return;
         }
-        if (l.kind == 1) {  // leyenda: solo la escala (la entrada da la curva y el quemado)
-            const InputConfig lin = FcRefInput(l.input);
-            if (l.fc.empty() || l.fc != FcResolve(g.ui, l.fc, lin)) { l.fc = FcResolve(g.ui, l.fc, lin); MarkDirty(); }
-            Field("Escala");
-            FcScaleCombo("##leyendaEscala", l, lin, -1);
-            Tip("La barra muestra esta escala con la curva, el EI y el quemado de la entrada elegida arriba.");
-            if (ImGui::Button("Editar escala")) FcOpenEditor(l.fc, l.input, l.id);
-            return;
-        }
-
-        Field("Zona de la entrada");
-        if (ImGui::Button("Dividir multiview...")) ImGui::OpenPopup("dividir");
-        Tip("Separa en capas las cámaras de una señal multiview, "
-            "cada una con su recorte.");
-        if (ImGui::BeginPopup("dividir")) {
-            ImGui::TextDisabled("La entrada trae...");
-            const char* opts[] = {"2 cámaras lado a lado", "2 lado a lado con bandas negras (16:9)", "2 cámaras arriba y abajo",
-                                  "4 cámaras (quad)"};
-            for (int k = 0; k < 4; ++k)
-                if (ImGui::Selectable(opts[k])) {
-                    SplitLayer(*L, g.selLayer, k);
-                    MarkDirty();
-                }
-            ImGui::EndPopup();
-        }
-        // Recortar · Mantener proporción · restablecer, en una línea
-        bool ownCrop = l.cropMode != 0 && l.cropOn;
-        if (ImGui::Checkbox("Recortar", &ownCrop)) {
-            if (!ownCrop) l.cropOn = false;  // se recuerda el recorte para volver a activarlo
-            else if (l.cropMode == 0) { l.cropMode = 1; l.crop[0] = l.crop[1] = 0; l.crop[2] = l.crop[3] = 1; l.cropOn = true; }
-            else l.cropOn = true;
-            MarkDirty();
-        }
-        Tip("Elige qué zona de la entrada muestra esta capa: para separar cámaras de un multiview, quitar los menús "
-            "de cámara o hacer zoom. Al desactivarlo se recuerda el recorte.");
-        int srcW = 0, srcH = 0;
-        if (SlotHasConnector(l.input)) {
-            std::lock_guard<std::mutex> lk(g.gpu);
-            g.comp->InputSize(g.ui.inputs[l.input].device, srcW, srcH);
-        }
-        ImGui::SameLine();
-        ImGui::BeginDisabled(!ownCrop);
-        if (ImGui::Checkbox("Mantener proporción", &l.cropLock)) {
-            if (l.cropLock && l.cropMode == 2 && srcW > 0) {  // ajustar el alto a la proporción de la imagen, centrado
-                float ch = l.crop[2] * srcH / srcW;
-                l.crop[1] = std::clamp(l.crop[1] + (l.crop[3] - ch) / 2, 0.0f, std::max(0.0f, srcH - ch));
-                l.crop[3] = std::min(ch, (float)srcH);
-            }
-            MarkDirty();
-        }
-        Tip("Activado: el recuadro conserva la forma de la imagen y funciona como un zoom sin deformar. "
-            "Arrastra el recuadro o sus bordes sobre la imagen; clic fuera de él para dibujar uno nuevo.");
-        ImGui::SameLine();
-        if (IconButton("cropReset", ICON_RESET, "Completa", "Restablecer el recorte: vuelve a toda la imagen de la entrada")) {
-            if (l.cropMode == 2 && srcW > 0) { l.crop[0] = l.crop[1] = 0; l.crop[2] = (float)srcW; l.crop[3] = (float)srcH; }
-            else { l.cropMode = 1; l.crop[0] = l.crop[1] = 0; l.crop[2] = l.crop[3] = 1; }
-            MarkDirty();
-        }
-        ImGui::EndDisabled();
-        if (g.selLayer < (int)L->layers.size() && L->layers[g.selLayer].cropMode != 0 && L->layers[g.selLayer].cropOn) CropEditor(L->layers[g.selLayer], refs);
-        if (g.selLayer < (int)L->layers.size()) {
-            ImGui::Spacing();
-            FalseColorSection(L->layers[g.selLayer]);
-            ImGui::Spacing();
-            if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) ScopesSection(*L, g.selLayer);
-            ImGui::Spacing();
-            if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) LutSection(L->layers[g.selLayer]);
-            ImGui::Spacing();
-            ScaleSection(L->layers[g.selLayer]);
-        }
+        ImGui::Spacing();
+        FalseColorSection(L->layers[g.selLayer]);
+        ImGui::Spacing();
+        if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) LutSection(L->layers[g.selLayer]);
+        ImGui::Spacing();
+        if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) ScaleSection(L->layers[g.selLayer]);
     }
-
 }
 
 // ============================================================ escalado por capa
@@ -4373,11 +4208,11 @@ static void ScaleSection(LayerConfig& l) {
                       : "Filtro sinc multi-tap: al reducir conserva el detalle sin aliasing; al ampliar, transiciones limpias.");
     ImGui::BeginDisabled(v.scaler == 1);
     Field("Nitidez");
-    if (ImGui::SliderFloat("##nitidez", &v.sharpen, 0, 1.5f, "%.2f")) changed = true;
+    if (SliderRow("##nitidez", &v.sharpen, 0, 1.5f, "%.2f")) changed = true;
     Tip("Compensa el detalle fino que pierde el propio escalado. Medido: 0,20 al ampliar y 0,10 al reducir dejan la "
         "imagen como el original. Por encima, sale con más definición que el original, y puede engañar al juzgar el foco.");
     Field("Anti-ringing");
-    if (ImGui::SliderFloat("##antiring", &v.antiRing, 0, 1, "%.2f")) changed = true;
+    if (SliderRow("##antiring", &v.antiRing, 0, 1, "%.2f")) changed = true;
     Tip("Solo actúa al ampliar: evita el halo junto a los bordes de mucho contraste. Con 0,8 el halo se queda en un 2 %.");
     ImGui::EndDisabled();
     if (v.scaler != 1 && known) {
@@ -5201,67 +5036,78 @@ static void RunRenderChecks(SelfTest& st) {
                 SyncSubLayers(S);
                 st.Check(none0 && kept && S.layers.size() == 1, "Capas: ocultar no dibuja la capa; la leyenda sigue a su capa y se va con su False Color");
             }
-            {   // subcapas: ancladas a su capa (se mueven y escalan con ella), delante de ella al dibujar, sueltas se quedan
+            {   // la leyenda va anclada a su capa (se mueve y escala con ella) y se dibuja delante de ella
                 LayoutConfig S;
-                LayerConfig own, other, lg, sc;
+                LayerConfig own, other, lg;
                 own.id = 1; own.fc = "rotato";
                 own.cell[0] = 0.5f; own.cell[1] = 0; own.cell[2] = 0.5f; own.cell[3] = 0.5f;
                 other.id = 2;
                 lg.id = 3; lg.kind = 1; lg.parent = 1;
                 lg.rel[0] = 0; lg.rel[1] = 0.9f; lg.rel[2] = 1; lg.rel[3] = 0.1f;
-                sc.id = 4; sc.kind = 2; sc.parent = 1; sc.anchored = false;
-                sc.cell[0] = 0.1f; sc.cell[1] = 0.1f; sc.cell[2] = 0.2f; sc.cell[3] = 0.2f;
-                S.layers = {lg, own, sc, other};  // orden del vector: la subcapa delante de su capa da igual
+                S.layers = {lg, own, other};
                 SyncSubLayers(S);
                 const LayerConfig& L3 = S.layers[LayerIndexById(S.layers, 3)];
-                bool ok = std::fabs(L3.cell[0] - 0.5f) < 1e-5f && std::fabs(L3.cell[1] - 0.45f) < 1e-5f &&
-                          std::fabs(L3.cell[2] - 0.5f) < 1e-5f && std::fabs(L3.cell[3] - 0.05f) < 1e-5f;
-                S.layers[LayerIndexById(S.layers, 1)].cell[0] = 0;  // se mueve la capa a la izquierda y se agranda
+                bool ok = std::fabs(L3.cell[0] - 0.5f) < 1e-5f && std::fabs(L3.cell[1] - 0.45f) < 1e-5f && std::fabs(L3.cell[3] - 0.05f) < 1e-5f;
+                S.layers[LayerIndexById(S.layers, 1)].cell[0] = 0;
                 S.layers[LayerIndexById(S.layers, 1)].cell[2] = 1;
                 SyncSubLayers(S);
-                const LayerConfig& L3b = S.layers[LayerIndexById(S.layers, 3)];
-                const LayerConfig& L4 = S.layers[LayerIndexById(S.layers, 4)];
-                ok = ok && std::fabs(L3b.cell[0]) < 1e-5f && std::fabs(L3b.cell[2] - 1) < 1e-5f && std::fabs(L4.cell[0] - 0.1f) < 1e-5f;
-                const std::vector<int> o = DrawOrder(S.layers);  // own, sus subcapas (lg, sc), other
+                ok = ok && std::fabs(S.layers[LayerIndexById(S.layers, 3)].cell[2] - 1) < 1e-5f;
                 std::vector<int> ids;
-                for (int k : o) ids.push_back(S.layers[k].id);
-                ok = ok && ids == std::vector<int>({1, 3, 4, 2});
-                S.layers.erase(S.layers.begin() + LayerIndexById(S.layers, 1));  // borrar la capa se lleva sus subcapas
+                for (int k : DrawOrder(S.layers)) ids.push_back(S.layers[k].id);
+                ok = ok && ids == std::vector<int>({1, 3, 2});
+                S.layers.erase(S.layers.begin() + LayerIndexById(S.layers, 1));
                 SyncSubLayers(S);
                 ok = ok && S.layers.size() == 1 && S.layers[0].id == 2;
-                st.Check(ok, "Subcapas: ancladas siguen a su capa, sueltas se quedan, se dibujan delante de ella y se van con ella");
+                st.Check(ok, "Leyenda: anclada a su capa, se dibuja delante de ella y se va con ella");
             }
-            {   // soltar una subcapa le da su sitio en el orden (la capa de delante la tapa); separarla la deja como capa de
-                // scope con la entrada, el recorte y el LUT de su capa; borrar la capa dejando los scopes los conserva
-                const int keepSel = g.selLayer;
+            {   // versión anterior: un scope que era subcapa pasa a capa propia, justo delante de la suya, midiendo lo mismo
                 LayoutConfig S;
                 LayerConfig own, other, sc;
-                own.id = 1; own.input = 2; own.lut = "l1"; own.cropMode = 1; own.crop[2] = 0.5f;
+                own.id = 1; own.input = 2; own.lut = "l1"; own.cropMode = 1; own.crop[2] = 0.5f; own.rotation = 90;
                 other.id = 2;
                 sc.id = 3; sc.kind = 2; sc.parent = 1;
-                sc.rel[0] = 0.5f; sc.rel[1] = 0.5f; sc.rel[2] = 0.5f; sc.rel[3] = 0.5f;
+                sc.cell[0] = 0.1f; sc.cell[1] = 0.2f; sc.cell[2] = 0.3f; sc.cell[3] = 0.3f;
                 S.layers = {own, other, sc};
                 SyncSubLayers(S);
                 std::vector<int> ids;
                 for (int k : DrawOrder(S.layers)) ids.push_back(S.layers[k].id);
-                bool ok = ids == std::vector<int>({1, 3, 2});  // anclada: justo delante de su capa
-                SetAnchored(S, LayerIndexById(S.layers, 3), false);
-                ids.clear();
-                for (int k : DrawOrder(S.layers)) ids.push_back(S.layers[k].id);
-                ok = ok && ids == std::vector<int>({1, 3, 2});  // suelta: en su sitio, delante de su capa y detrás de la Capa 2
-                std::swap(S.layers[0], S.layers[1]);  // la Capa 1 sube dos puestos en la lista: delante de todo, tapa a su scope
-                std::swap(S.layers[1], S.layers[2]);
-                ids.clear();
-                for (int k : DrawOrder(S.layers)) ids.push_back(S.layers[k].id);
-                ok = ok && ids == std::vector<int>({3, 2, 1});
-                LayoutConfig D = S;
-                DetachSubLayer(S, LayerIndexById(S.layers, 3));
-                const LayerConfig& d3 = S.layers[LayerIndexById(S.layers, 3)];
-                ok = ok && d3.parent == 0 && d3.input == 2 && d3.lut == "l1" && d3.cropMode == 1 && std::fabs(d3.crop[2] - 0.5f) < 1e-6f;
-                DoDeleteLayer(D, LayerIndexById(D.layers, 1), true);
-                ok = ok && D.layers.size() == 2 && LayerIndexById(D.layers, 3) >= 0 && D.layers[LayerIndexById(D.layers, 3)].parent == 0;
-                g.selLayer = keepSel;
-                st.Check(ok, "Subcapas sueltas: su propio sitio en el orden; separar y borrar la capa dejando los scopes");
+                const LayerConfig& s3 = S.layers[LayerIndexById(S.layers, 3)];
+                const bool ok = ids == std::vector<int>({1, 3, 2}) && s3.parent == 0 && s3.input == 2 && s3.lut == "l1" &&
+                                s3.cropMode == 1 && s3.rotation == 90 && std::fabs(s3.cell[0] - 0.1f) < 1e-6f;
+                st.Check(ok, "Capas: un scope que era subcapa pasa a capa propia delante de la suya, con su entrada, recorte, giro y LUT");
+            }
+            {   // reparto automático: 1 entera, 2 lado a lado, 3 en columnas, 4 en 2x2; en vertical, apiladas
+                LayoutConfig S;
+                auto add = [&](int rot) {
+                    LayerConfig l;
+                    l.id = NextLayerId(S);
+                    l.rotation = rot;
+                    S.layers.push_back(l);
+                    TileLayers(S);
+                };
+                add(0);
+                bool ok = std::fabs(S.layers[0].cell[2] - 1) < 1e-6f && std::fabs(S.layers[0].cell[3] - 1) < 1e-6f;
+                add(0);
+                ok = ok && std::fabs(S.layers[1].cell[0] - 0.5f) < 1e-6f && std::fabs(S.layers[1].cell[3] - 1) < 1e-6f;
+                add(0);
+                ok = ok && std::fabs(S.layers[2].cell[0] - 2.0f / 3) < 1e-5f && std::fabs(S.layers[2].cell[2] - 1.0f / 3) < 1e-5f;
+                add(0);
+                ok = ok && std::fabs(S.layers[3].cell[0] - 0.5f) < 1e-6f && std::fabs(S.layers[3].cell[1] - 0.5f) < 1e-6f;
+                LayoutConfig V;
+                for (int k = 0; k < 2; ++k) {
+                    LayerConfig l;
+                    l.id = k + 1;
+                    l.rotation = 90;
+                    V.layers.push_back(l);
+                }
+                TileLayers(V);  // monitor girado: arriba y abajo en la pantalla = dos mitades en la señal
+                ok = ok && std::fabs(V.layers[0].cell[2] - 0.5f) < 1e-6f && std::fabs(V.layers[0].cell[3] - 1) < 1e-6f &&
+                     std::fabs(V.layers[0].cell[0] - 0.5f) < 1e-6f && std::fabs(V.layers[1].cell[0]) < 1e-6f;
+                LayoutConfig N;  // números: el libre más bajo
+                for (int k = 0; k < 4; ++k) { LayerConfig l; l.id = NextLayerId(N); N.layers.push_back(l); }
+                N.layers.erase(N.layers.begin() + 1);
+                ok = ok && NextLayerId(N) == 2;
+                st.Check(ok, "Capas: reparto automático (1, 2, 3, 4 y en vertical) y número libre más bajo");
             }
             viewOk = !d.empty() && g.comp->RenderView(d, 2560, 720) && g.comp->ViewNativeTexture() != nullptr;
         }
@@ -6250,15 +6096,7 @@ int RotatoMain(int argc, char** argv) {
                     const int s = AddFileInput(f);
                     LayoutConfig* L = CurrentLayout();
                     if (s < 0 || !onCanvas || !L) continue;
-                    LayerConfig l;
-                    l.input = s;
-                    l.cell[2] = l.cell[3] = 0.5f;
-                    l.cell[0] = (dx - g.canvas[0]) / g.canvas[2] - 0.25f + 0.03f * n;
-                    l.cell[1] = (dy - g.canvas[1]) / g.canvas[3] - 0.25f + 0.03f * n;
-                    ClampCell(l.cell);
-                    l.id = NextLayerId(*L);
-                    L->layers.push_back(l);
-                    g.selLayer = (int)L->layers.size() - 1;
+                    NewLayer(*L, s, -1, (dx - g.canvas[0]) / g.canvas[2] + 0.03f * n, (dy - g.canvas[1]) / g.canvas[3] + 0.03f * n);
                     ++n;
                 }
                 MarkDirty();
@@ -6288,17 +6126,19 @@ int RotatoMain(int argc, char** argv) {
                 LayerConfig& l = L.layers[sc.sel];
                 l.cell[0] = l.cell[1] = 0; l.cell[2] = l.cell[3] = 1;
                 const int pid = l.id;
-                for (int t : {kScopeWaveform, kScopeVector}) {
+                (void)pid;
+                const int inSel = l.input;  // 'l' deja de valer al añadir capas
+                for (int t : {kScopeWaveform, kScopeVector}) {  // capas de scope de la misma entrada, encima de la imagen
                     LayerConfig s2;
                     s2.kind = 2;
-                    s2.parent = pid;
+                    s2.input = inSel;
                     s2.scope.type = t;
-                    if (t == kScopeWaveform) { s2.rel[0] = 0.02f; s2.rel[1] = 0.5f; s2.rel[2] = 0.5f; s2.rel[3] = 0.47f; }
-                    else { s2.rel[0] = 0.62f; s2.rel[1] = 0.42f; s2.rel[2] = 0.33f; s2.rel[3] = 0.55f; }
+                    if (t == kScopeWaveform) { s2.cell[0] = 0.02f; s2.cell[1] = 0.5f; s2.cell[2] = 0.5f; s2.cell[3] = 0.47f; }
+                    else { s2.cell[0] = 0.62f; s2.cell[1] = 0.42f; s2.cell[2] = 0.33f; s2.cell[3] = 0.55f; }
                     s2.id = NextLayerId(L);
                     L.layers.push_back(s2);
-                    if (t == kScopeWaveform) g.scopeOpen.insert(s2.id);
                 }
+                g.selLayer = (int)L.layers.size() - 2;  // el Waveform, con sus opciones a la vista
                 SyncSubLayers(L);
                 g.scrollRightEnd = true;
             }

@@ -162,6 +162,9 @@ struct LayoutConfig {
     int preset = -1;               // plantilla de origen (para "Restablecer"), -1 = propio
     std::vector<LayerConfig> saved;// versión guardada: punto de "Restablecer" (vacío = no guardado)
     int uid = 0;                   // identificador interno (no se guarda), para la interfaz
+    // Reparto automático: las capas se reparten el lienzo (izquierda a derecha, arriba abajo) al añadir una. Se
+    // desactiva al mover o redimensionar una capa a mano; "Repartir capas" lo vuelve a activar.
+    bool autoLayout = false;
 };
 
 static const int kMaxInputs = 8;   // entradas globales: Entrada 1..8
@@ -235,10 +238,14 @@ struct LayerPlacement {
     int rotation;
 };
 
-// Subcapas: quita las que se han quedado sin su capa (o la leyenda de una capa sin False Color), les pasa la
-// entrada (y la escala, a la leyenda) de su capa y coloca las ancladas dentro de la celda de su capa.
+// Subcapas (solo la leyenda del False Color): quita las que se han quedado sin su capa (o sin False Color), les pasa
+// la entrada y la escala de su capa y las coloca dentro de su celda. Los scopes que eran subcapas (versiones
+// anteriores) pasan a ser capas, justo delante de la suya, con su entrada, recorte, giro y LUT.
 // Devuelve true si ha cambiado algo.
 bool SyncSubLayers(LayoutConfig& L);
+// Reparte las capas por el lienzo en una rejilla (1, 2 lado a lado, 3 en columnas, 2x2, 3x2, 3x3...), en el orden
+// del vector, de izquierda a derecha y de arriba abajo. Con las capas giradas (monitor vertical), en vertical.
+void TileLayers(LayoutConfig& L);
 // Índice de la capa con este id (-1 si no está).
 int LayerIndexById(const std::vector<LayerConfig>& layers, int id);
 // Orden de dibujo, del fondo al frente: cada capa seguida de sus subcapas ancladas (delante de ella); las subcapas

@@ -239,6 +239,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             LayoutConfig& L = section == "layout" ? c.layouts.back() : c.templates.back();
             if (key == "name") L.name = val;
             else if (key == "preset") L.preset = atoi(val.c_str());
+            else if (key == "auto") L.autoLayout = atoi(val.c_str()) != 0;
             else if (key == "layer" || key == "saved") {
                 LayerConfig l;
                 if (!ParseLayer(val, l, e)) { err = "línea " + std::to_string(lineNo) + ": " + e; return false; }
@@ -481,6 +482,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     };
     auto writeLayout = [&](const char* section, const LayoutConfig& L) {
         fprintf(f, "[%s]\nname = %s\npreset = %d\n", section, L.name.c_str(), L.preset);
+        if (L.autoLayout) fprintf(f, "auto = 1\n");
         for (auto& l : L.layers) writeLayer("layer", l);
         for (auto& l : L.saved) writeLayer("saved", l);
         fprintf(f, "\n");
@@ -570,6 +572,34 @@ void ComputeRel(LayerConfig& sub, const LayerConfig& o) {
 
 bool SyncSubLayers(LayoutConfig& L) {
     bool changed = false;
+    // scopes que eran subcapas: capas propias, delante de la suya, midiendo lo mismo
+    for (bool again = true; again;) {
+        again = false;
+        for (int k = 0; k < (int)L.layers.size(); ++k) {
+            if (L.layers[k].kind != 2 || !L.layers[k].parent) continue;
+            LayerConfig s = L.layers[k];
+            const int ownerId = s.parent;
+            const int oi = LayerIndexById(L.layers, ownerId);
+            if (oi >= 0) {
+                const LayerConfig& o = L.layers[oi];
+                s.input = o.input;
+                s.cropMode = o.cropMode;
+                s.cropOn = o.cropOn;
+                s.cropLock = o.cropLock;
+                for (int q = 0; q < 4; ++q) s.crop[q] = o.crop[q];
+                s.rotation = o.rotation;
+                s.lut = o.lut;
+                s.scopeHiRes = o.scopeHiRes;
+            }
+            s.parent = 0;
+            s.anchored = true;
+            L.layers.erase(L.layers.begin() + k);
+            const int own = LayerIndexById(L.layers, ownerId);
+            L.layers.insert(L.layers.begin() + (own >= 0 ? own + 1 : (int)L.layers.size()), s);
+            changed = again = true;
+            break;
+        }
+    }
     for (int k = (int)L.layers.size() - 1; k >= 0; --k) {
         if (!L.layers[k].parent) continue;
         const int oi = LayerIndexById(L.layers, L.layers[k].parent);
@@ -582,6 +612,7 @@ bool SyncSubLayers(LayoutConfig& L) {
     for (LayerConfig& s : L.layers) {
         if (!s.parent) continue;
         const LayerConfig& o = L.layers[LayerIndexById(L.layers, s.parent)];
+        if (!s.anchored) { s.anchored = true; s.rel[2] = -1; changed = true; }  // la leyenda va siempre anclada
         if (s.input != o.input) { s.input = o.input; changed = true; }
         if (s.kind == 1 && s.fc != o.fc) { s.fc = o.fc; changed = true; }
         const bool after = o.fcAfterLut && !o.lut.empty();  // la leyenda, como mide su capa
@@ -595,6 +626,35 @@ bool SyncSubLayers(LayoutConfig& L) {
         }
     }
     return changed;
+}
+
+void TileLayers(LayoutConfig& L) {
+    std::vector<int> top;
+    for (int i = 0; i < (int)L.layers.size(); ++i)
+        if (!L.layers[i].parent) top.push_back(i);
+    const int n = (int)top.size();
+    if (!n) return;
+    bool vertical = true;
+    for (int i : top) vertical = vertical && (L.layers[i].rotation == 90 || L.layers[i].rotation == 270);
+    int c, r;  // columnas y filas en la pantalla
+    if (n == 1) { c = 1; r = 1; }
+    else if (n <= 3) { c = n; r = 1; }
+    else if (n == 4) { c = 2; r = 2; }
+    else if (n <= 6) { c = 3; r = 2; }
+    else if (n <= 9) { c = 3; r = 3; }
+    else if (n <= 12) { c = 4; r = 3; }
+    else { c = (int)std::ceil(std::sqrt((double)n)); r = (n + c - 1) / c; }
+    if (vertical) std::swap(c, r);  // monitor vertical: 2 y 3 apiladas, 2x3...
+    for (int k = 0; k < n; ++k) {
+        LayerConfig& l = L.layers[top[k]];
+        const float u0 = (float)(k % c) / c, v0 = (float)(k / c) / r, w = 1.0f / c, h = 1.0f / r;
+        if (!vertical) {
+            l.cell[0] = u0; l.cell[1] = v0; l.cell[2] = w; l.cell[3] = h;
+        } else {  // (u, v) en la pantalla vertical -> señal: x = 1 - v, y = u (monitor girado a la izquierda)
+            l.cell[0] = 1 - (v0 + h); l.cell[1] = u0; l.cell[2] = h; l.cell[3] = w;
+        }
+    }
+    SyncSubLayers(L);
 }
 
 std::vector<int> DrawOrder(const std::vector<LayerConfig>& layers) {
