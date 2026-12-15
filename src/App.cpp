@@ -219,13 +219,29 @@ static std::string FcResolve(const AppConfig& c, const std::string& id, const In
     return ds && ds->stops == log ? d : log ? "rotato" : "ire";
 }
 
+// Lo que mide el falso color de una capa: la señal de la cámara (su curva, EI y quemado) o, después del LUT,
+// una imagen de vídeo (como Rec 709: solo IRE o 10 bits, quemado al 100 %).
+static InputConfig FcMeasuredInput(const InputConfig& in, bool afterLut) {
+    if (!afterLut) return in;
+    InputConfig v = in;
+    v.curve = 0;
+    v.camera = 0;
+    v.mode = false;
+    v.measures.clear();
+    return v;
+}
+static bool FcAfterLut(const LayerConfig& l) { return l.kind == 1 ? l.fcAfterLut : l.fcAfterLut && !l.lut.empty(); }
+static std::string FcKey(int inputId, const std::string& scaleId, bool afterLut) {
+    return std::to_string(inputId) + "|" + scaleId + (afterLut ? "|lut" : "");
+}
+
 // False Color de una entrada con una escala, listo en la GPU (con 'gpu' tomado).
-static int FalseColorHandle(const AppConfig& c, int inputId, const InputConfig& in, const std::string& scaleId) {
+static int FalseColorHandle(const AppConfig& c, int inputId, const InputConfig& in, const std::string& scaleId, bool afterLut) {
     const FcScale* s = FcFindScale(c, scaleId);
     if (!s) return -1;
     const FcScale* ire = FcFindScale(c, "ire");
     std::string sig = FcSignature(*s, in);
-    App::FcRuntime& rt = g.fcRt[std::to_string(inputId) + "|" + scaleId];
+    App::FcRuntime& rt = g.fcRt[FcKey(inputId, scaleId, afterLut)];
     rt.idle = 0;
     if (rt.handle >= 0 && rt.sig == sig) return rt.handle;
     if (rt.handle >= 0) g.comp->DestroyFalseColor(rt.handle);
@@ -241,13 +257,13 @@ static const int kLegendSlot0 = 48;  // ranuras del compositor para las leyendas
 static const int kLegendW = 1600, kLegendH = 96;
 
 // Leyenda de una escala con una entrada, subida como textura (con 'gpu' tomado). Devuelve la ranura.
-static int LegendSlot(const AppConfig& c, int inputId, const InputConfig& in, const std::string& scaleId) {
+static int LegendSlot(const AppConfig& c, int inputId, const InputConfig& in, const std::string& scaleId, bool afterLut) {
     const FcScale* s = FcFindScale(c, scaleId);
     if (!s) return -1;
     const FcScale* shown = s->stops && !FcCurveIsLog(in.curve) ? FcFindScale(c, "ire") : s;
     if (!shown) return -1;
     const std::string sig = FcSignature(*shown, in);
-    App::LegendRuntime& rt = g.legendRt[std::to_string(inputId) + "|" + scaleId];
+    App::LegendRuntime& rt = g.legendRt[FcKey(inputId, scaleId, afterLut)];
     rt.idle = 0;
     if (rt.slot < 0) {
         std::set<int> used;
@@ -282,8 +298,8 @@ static std::vector<LayerDraw> BuildDraws(const std::vector<LayerConfig>& layers,
         const InputConfig* place = &legendIn;
         if (l.kind == 1) {
             if (l.fc.empty()) continue;
-            const InputConfig lin = it != slots.end() ? it->second : InputConfig();
-            c = LegendSlot(presets, l.input, lin, FcResolve(presets, l.fc, lin));
+            const InputConfig lin = FcMeasuredInput(it != slots.end() ? it->second : InputConfig(), l.fcAfterLut);
+            c = LegendSlot(presets, l.input, lin, FcResolve(presets, l.fc, lin), l.fcAfterLut);
             if (c < 0) continue;
         } else {
             if (it == slots.end() || it->second.device < 0) continue;
@@ -313,7 +329,12 @@ static std::vector<LayerDraw> BuildDraws(const std::vector<LayerConfig>& layers,
                 auto lr = g.lutRt.find(l.lut);
                 if (lr != g.lutRt.end()) d.lut = lr->second.handle;
             }
-            if (!l.fc.empty()) d.fc = FalseColorHandle(presets, l.input, it->second, FcResolve(presets, l.fc, it->second));
+            if (!l.fc.empty()) {  // falso color: mide la señal de la cámara (sin el LUT) o la imagen ya con el LUT
+                const bool after = FcAfterLut(l);
+                const InputConfig min = FcMeasuredInput(it->second, after);
+                d.fc = FalseColorHandle(presets, l.input, min, FcResolve(presets, l.fc, min), after);
+                if (!after) d.lut = -1;
+            }
         }
         draws.push_back(d);
     }
@@ -2048,6 +2069,7 @@ static std::string FcDefaultFor(const InputConfig& in) { return FcResolve(g.ui, 
 
 // Unidades de la escala en texto: "+1 1/3" o "45 %".
 static std::string FcUnitText(const FcScale& s, double x) {
+    if (!s.stops && s.bits10) return Num(64 + x * 8.76, 0) + " (10 bits)";
     return s.stops ? StopText(x) : Num(x, 0) + " %";
 }
 
@@ -2146,16 +2168,18 @@ static int FcBar(const FcScale& s, const InputConfig& in, float h, int sel, bool
         }
     }
     dl->AddRect(p0, ImVec2(p0.x + w, p0.y + h), IM_COL32(255, 255, 255, 60));
-    // marcas: cada Stop (o cada 10 IRE), con número cada 2 si no caben
-    const double step = stops ? 1.0 : 10.0;
-    const float minGap = ImGui::CalcTextSize("+10").x + 6;
+    // marcas: cada Stop (o cada 10 IRE, o cada 100 códigos en 10 bits), con número cada 2 si no caben
+    const bool b10 = !stops && s.bits10;
+    const double step = stops ? 1.0 : b10 ? 100.0 / 8.76 : 10.0, off = b10 ? 64 / 8.76 : 0.0;
+    const float minGap = ImGui::CalcTextSize(b10 ? "1000" : "+10").x + 6;
     const int every = (w / (float)((hi - lo) / step)) < minGap ? 2 : 1;
-    for (double v = std::ceil(lo / step) * step; v <= hi + 1e-9; v += step) {
+    for (double v0 = std::ceil((lo + off) / step) * step; v0 - off <= hi + 1e-9; v0 += step) {
+        const double v = v0 - off;
         const float x = X(v);
         const bool zero = stops && std::fabs(v) < 1e-9;
         dl->AddLine(ImVec2(x, p0.y + h), ImVec2(x, p0.y + h + (zero ? 6.0f : 4.0f)), IM_COL32(200, 200, 200, zero ? 255 : 150));
-        if (((int)std::lround(v / step)) % every == 0) {
-            std::string t = stops ? (zero ? "0" : StopText(v)) : Num(v, 0);
+        if (((int)std::lround(v0 / step)) % every == 0) {
+            std::string t = stops ? (zero ? "0" : StopText(v)) : b10 ? Num(v0 * 8.76, 0) : Num(v, 0);
             const ImVec2 ts = ImGui::CalcTextSize(t.c_str());
             dl->AddText(ImVec2(std::clamp(x - ts.x / 2, p0.x, p0.x + w - ts.x), p0.y + h + 6),
                         zero ? IM_COL32(255, 255, 255, 255) : ImGui::GetColorU32(ImGuiCol_TextDisabled), t.c_str());
@@ -2459,9 +2483,9 @@ static void InputCurveSection(int s, InputConfig& ic, int c) {
     if (mm != g.fcMeasureMsg.end()) Hint(mm->second.c_str());
 }
 
-static std::string FcRuntimeNote(int inputId, const std::string& scale) {
+static std::string FcRuntimeNote(int inputId, const std::string& scale, bool afterLut) {
     std::lock_guard<std::mutex> lk(g.gpu);
-    auto it = g.fcRt.find(std::to_string(inputId) + "|" + scale);
+    auto it = g.fcRt.find(FcKey(inputId, scale, afterLut));
     return it != g.fcRt.end() ? it->second.note : std::string();
 }
 
@@ -2514,16 +2538,29 @@ static void DeleteLayer(LayoutConfig& L, int idx) {
 
 // Vista de la capa: imagen normal o False Color, con su escala.
 static void FalseColorSection(LayerConfig& l) {
-    const InputConfig in = FcRefInput(l.input);
+    const InputConfig in = FcMeasuredInput(FcRefInput(l.input), FcAfterLut(l));
     bool on = !l.fc.empty();
     if (ImGui::Checkbox("False Color", &on)) {
         if (on) l.fc = FcDefaultFor(in);
         else l.fc.clear();
         MarkDirty();
     }
-    Tip("Colorea la imagen según su exposición: en Stops respecto al gris medio o en IRE con una curva log, solo en IRE "
-        "con Rec 709. La curva se elige en la entrada. Se calcula píxel a píxel, sin LUT intermedio.");
+    Tip("Colorea la imagen según su exposición: en Stops respecto al gris medio, en IRE o en 10 bits con una curva log; "
+        "solo en IRE o 10 bits con Rec 709. La curva se elige en la entrada. Se calcula píxel a píxel, sin LUT intermedio.");
     if (l.fc.empty()) return;
+    ImGui::SameLine();
+    ImGui::BeginDisabled(l.lut.empty());
+    bool after = l.fcAfterLut && !l.lut.empty();
+    const bool afterChanged = ImGui::Checkbox("Medir después del LUT", &after);
+    ImGui::EndDisabled();
+    if (afterChanged) {
+        l.fcAfterLut = after;
+        MarkDirty();
+        return;
+    }
+    Tip(l.lut.empty() ? "La capa no tiene LUT: el False Color mide la señal de la cámara."
+                      : "Desmarcado: mide la señal de la cámara (Stops, IRE o 10 bits según su curva). Marcado: mide la imagen "
+                        "ya con el LUT de la capa, como la vería un monitor Rec 709 (solo IRE o 10 bits).");
     if (l.fc != FcResolve(g.ui, l.fc, in)) { l.fc = FcResolve(g.ui, l.fc, in); MarkDirty(); }
     Field("Escala");
     const float bw = ImGui::CalcTextSize("Editar").x + ImGui::GetStyle().FramePadding.x * 2;
@@ -2566,10 +2603,10 @@ static void FalseColorSection(LayerConfig& l) {
         ImGui::PushID("leyenda");
         FcBar(*cur, in, ImGui::GetFrameHeight() * 0.6f, -1, false);
         ImGui::PopID();
-        std::string note = FcRuntimeNote(l.input, l.fc);
+        std::string note = FcRuntimeNote(l.input, l.fc, FcAfterLut(l));
         if (!note.empty()) Wrapped(kAmber, "%s", note.c_str());
     }
-    if (!l.lut.empty()) Hint("Con False Color no se aplica el LUT de la capa (se mide la señal de la cámara).");
+    if (!l.lut.empty() && !FcAfterLut(l)) Hint("El False Color mide la señal de la cámara, sin el LUT de la capa.");
 }
 
 // ---- editor de escalas (ventana aparte)
@@ -4621,6 +4658,52 @@ static void RunRenderChecks(SelfTest& st) {
         {
             std::lock_guard<std::mutex> lk(g.gpu);
             g.comp->DestroyFalseColor(h);
+        }
+        {   // después del LUT: el falso color mide la imagen ya con el LUT (aquí uno que invierte: 1 - v), en IRE
+            Lut3D inv;
+            inv.size = 2;
+            inv.rgb.resize(2 * 2 * 2 * 3);
+            for (int bq = 0; bq < 2; ++bq)
+                for (int gq = 0; gq < 2; ++gq)
+                    for (int rq = 0; rq < 2; ++rq) {
+                        float* o = &inv.rgb[((size_t)(bq * 4 + gq * 2 + rq)) * 3];
+                        o[0] = 1.0f - rq; o[1] = 1.0f - gq; o[2] = 1.0f - bq;
+                    }
+            InputConfig v709;  // lo que mide después del LUT: vídeo, como Rec 709
+            const FcBuilt b7 = FcBuild(FcBuiltinScales()[1], v709, nullptr);
+            int hl = -1, hf = -1;
+            {
+                std::lock_guard<std::mutex> lk(g.gpu);
+                hl = g.comp->CreateLut(inv, err);
+                hf = g.comp->CreateFalseColor(b7, err);
+                LayerDraw d{15, {0, 0, (float)W, (float)H}, {0, 0, 1, 1}, {1, 1}, 0};
+                d.lut = hl;
+                d.fc = hf;
+                RenderOptions o;
+                g.comp->Render({d}, o, buf.data(), RB);
+                g.comp->DestroyFalseColor(hf);
+                g.comp->DestroyLut(hl);
+            }
+            int okN = 0, badN = 0;
+            for (int x = 8; x < W - 8; x += 37) {
+                float e[3], lo3[3], hi3[3];
+                auto at = [&](float k, float* o) {
+                    const float v = 1.0f - half((code(x) - 64.0f) / 876.0f) * k;
+                    const float c[3] = {v, v, v};
+                    FcShade(b7, c, o);
+                };
+                at(1, e); at(0.99f, lo3); at(1.01f, hi3);
+                bool flat = true;
+                for (int k = 0; k < 3; ++k) flat &= std::fabs(lo3[k] - e[k]) < 0.02f && std::fabs(hi3[k] - e[k]) < 0.02f;
+                if (!flat) continue;
+                float c[3];
+                UyvyToRgb(buf.data(), RB, x, 200, c);
+                double dd = 0;
+                for (int k = 0; k < 3; ++k) dd = std::max(dd, (double)std::fabs(c[k] - e[k]));
+                if (dd > 0.04) ++badN; else ++okN;
+            }
+            snprintf(what, sizeof(what), "falso color después del LUT: mide la imagen con el LUT (%d bien, %d mal)", okN, badN);
+            st.Check(hl >= 0 && hf >= 0 && okN > 20 && badN == 0, what);
         }
         // Medida del quemado sobre la misma imagen: el rojo apilado en 900
         const double mv = FcMeasureClip(in.data(), W, H, RBR, 2, false);

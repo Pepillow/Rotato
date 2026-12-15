@@ -3,6 +3,7 @@
 #include "Compositor.h"
 #include <d3d11.h>
 #include <map>
+#include <tuple>
 #include <utility>
 
 class CompositorD3D11 final : public Compositor {
@@ -89,7 +90,9 @@ private:
     };
     std::map<int, LutTex> luts_;
     int nextLut_ = 0;
-    std::map<std::pair<int, int>, Graded> graded_;  // (entrada, LUT) -> imagen con el LUT
+    // (entrada, LUT, falso color) -> imagen con el LUT y/o el falso color (-1 = sin él). Con los dos, el falso
+    // color mide la imagen ya con el LUT.
+    std::map<std::tuple<int, int, int>, Graded> graded_;
     ID3D11PixelShader* psLut_ = nullptr;
     // Escalado en dos pasadas: textura intermedia (ancho de destino x filas del recorte), se reutiliza.
     ID3D11PixelShader* psScaleH_ = nullptr;
@@ -101,8 +104,7 @@ private:
     int midW_ = 0, midH_ = 0;
     bool EnsureMid(int w, int h);
     ID3D11Buffer* cbLut_ = nullptr;
-    // Falso color: tabla de la curva (1 línea, float 32) y constantes; la imagen va a graded_ con la
-    // clave -(id + 2) para no chocar con los LUTs.
+    // Falso color: tabla de la curva (1 línea, float 32) y constantes; la imagen va a graded_.
     struct FcTex {
         ID3D11Texture2D* tex = nullptr;
         ID3D11ShaderResourceView* srv = nullptr;
@@ -112,8 +114,7 @@ private:
     int nextFc_ = 0;
     ID3D11PixelShader* psFc_ = nullptr;
     ID3D11Buffer* cbFc_ = nullptr;
-    // key >= 0: LUT; key <= -2: falso color -(key + 2)
-    ID3D11ShaderResourceView* GradedInput(int slot, int key);
+    ID3D11ShaderResourceView* GradedInput(int slot, int lut, int fc);
     void ComposeLayers(const std::vector<LayerDraw>& layers, ID3D11RenderTargetView* rtv, int W, int H);
     // Vista aparte (ventana externa): composición y su imagen RGBA 8 bits al tamaño de la ventana.
     ID3D11Texture2D* viewComp_ = nullptr;

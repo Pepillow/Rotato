@@ -442,6 +442,11 @@ std::vector<FcScale> FcBuiltinScales() {
         Band(90, 0.95f, 0.90f, 0.15f),
     };
     v.push_back(r);
+    FcScale r10 = r;  // la misma, con los números en códigos de 10 bits
+    r10.id = "ire10";
+    r10.name = "Rotato · 10 bits";
+    r10.bits10 = true;
+    v.push_back(r10);
 
     // Escalas IRE con los umbrales que publican los fabricantes (para señales Rec 709). Fuera de sus
     // tramos, la imagen en gris, como en las cámaras. El rojo va como aviso de quemado (margen 1 punto:
@@ -706,6 +711,7 @@ bool FcScaleSetKey(FcScale& fs, const std::string& key, const std::string& val) 
     std::istringstream vs(val);
     if (key == "name") fs.name = val;
     else if (key == "mode") fs.stops = val != "ire";
+    else if (key == "units") fs.bits10 = val == "10bit";
     else if (key == "clip") {
         int on = 1;
         vs >> on >> fs.clipMargin >> fs.clipRgb[0] >> fs.clipRgb[1] >> fs.clipRgb[2];
@@ -1046,6 +1052,7 @@ double FcMeasureFloor(const uint8_t* p, int w, int h, int rb, int fmt, bool full
 std::string FcScaleToText(const FcScale& s) {
     std::string o;
     Appendf(o, "; Escala de False Color de Rotato\nname = %s\nmode = %s\n", s.name.c_str(), s.stops ? "stops" : "ire");
+    if (!s.stops && s.bits10) Appendf(o, "units = 10bit\n");
     Appendf(o, "clip = %d %.4f %.4f %.4f %.4f\nfloor = %d %.4f %.4f %.4f %.4f\n", s.clipOn ? 1 : 0, s.clipMargin, s.clipRgb[0],
             s.clipRgb[1], s.clipRgb[2], s.floorOn ? 1 : 0, s.floorMargin, s.floorRgb[0], s.floorRgb[1], s.floorRgb[2]);
     for (const FcBand& b : s.bands)
@@ -1149,19 +1156,24 @@ std::vector<uint8_t> FcLegendImage(const FcScale& s, const InputConfig& in, int 
         colorAt(v, c);
         for (int y = 0; y < barH; ++y) px(x, y, c[0], c[1], c[2]);
     }
-    // marcas y números: cada diafragma (o cada 10 %); con poco sitio, uno de cada dos
-    const double step = stops ? 1.0 : 10.0;
+    // marcas y números: cada diafragma (o cada 10 %, o cada 100 códigos en 10 bits); con poco sitio, uno de cada dos
+    const bool b10 = !stops && s.bits10;
+    const double step = stops ? 1.0 : b10 ? 100.0 / 8.76 : 10.0;
+    if (b10) { lo = (0 - 64) / 8.76; hi = (1023 - 64) / 8.76; }  // de 0 a 1023
     const int labelW = scale * 6 * 3;
     const int every = (x1 - x0) / ((hi - lo) / step) < labelW + scale * 2 ? 2 : 1;
-    for (double v = std::ceil(lo / step) * step; v <= hi + 1e-9; v += step) {
+    for (double v0 = std::ceil((b10 ? lo + 64 / 8.76 : lo) / step) * step; ; v0 += step) {
+        const double v = b10 ? v0 - 64 / 8.76 : v0;  // en 10 bits, las marcas en 0, 100, 200... códigos
+        if (v > hi + 1e-9) break;
         const int x = X(v);
         const bool zero = stops && std::fabs(v) < 1e-9;
         const float tc = zero ? 1.0f : 0.75f;
         for (int y = barH; y < barH + scale * 3; ++y)
             for (int dx = 0; dx < std::max(1, scale / 2); ++dx) px(x + dx, y, tc, tc, tc);
-        if (((long)std::lround(v / step)) % every != 0) continue;
+        if (((long)std::lround(v0 / step)) % every != 0) continue;
         char t[16];
         if (stops) snprintf(t, sizeof(t), zero ? "0" : "%+d", (int)std::lround(v));
+        else if (b10) snprintf(t, sizeof(t), "%d", (int)std::lround(64 + v * 8.76));
         else snprintf(t, sizeof(t), "%d", (int)std::lround(v));
         const int tw = (int)strlen(t) * scale * 6 - scale;
         int tx = std::clamp(x - tw / 2, 0, W - tw);

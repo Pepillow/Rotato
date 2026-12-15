@@ -315,7 +315,7 @@ void CompositorD3D11::DestroyLut(int id) {
     SafeRelease(it->second.srv);
     luts_.erase(it);
     for (auto g = graded_.begin(); g != graded_.end();) {
-        if (g->first.second == id) { g->second.Release(); g = graded_.erase(g); }
+        if (std::get<1>(g->first) == id) { g->second.Release(); g = graded_.erase(g); }
         else ++g;
     }
 }
@@ -351,19 +351,25 @@ void CompositorD3D11::DestroyFalseColor(int id) {
     SafeRelease(it->second.srv);
     fcs_.erase(it);
     for (auto g = graded_.begin(); g != graded_.end();) {
-        if (g->first.second == -(id + 2)) { g->second.Release(); g = graded_.erase(g); }
+        if (std::get<2>(g->first) == id) { g->second.Release(); g = graded_.erase(g); }
         else ++g;
     }
 }
 
-// Imagen de la entrada 'slot' con el LUT o el falso color aplicado (se recalcula en cada Render).
-ID3D11ShaderResourceView* CompositorD3D11::GradedInput(int slot, int key) {
-    if (!HasInput(slot)) return nullptr;
-    auto lt = luts_.find(key);
-    auto ft = fcs_.find(-key - 2);
-    if (key >= 0 ? lt == luts_.end() : (key > -2 || ft == fcs_.end())) return nullptr;
+// Imagen de la entrada 'slot' con el LUT y/o el falso color aplicados (se recalcula en cada Render). Con los
+// dos, primero el LUT y el falso color mide el resultado.
+ID3D11ShaderResourceView* CompositorD3D11::GradedInput(int slot, int lut, int fc) {
+    if (!HasInput(slot) || (lut < 0 && fc < 0)) return nullptr;
+    auto lt = luts_.find(lut);
+    auto ft = fcs_.find(fc);
+    if ((lut >= 0 && lt == luts_.end()) || (fc >= 0 && ft == fcs_.end())) return nullptr;
     const InputTex& in = inputs_[slot];
-    Graded& gr = graded_[{slot, key}];
+    ID3D11ShaderResourceView* src = in.rgbSRV;
+    if (lut >= 0 && fc >= 0) {
+        src = GradedInput(slot, lut, -1);
+        if (!src) return nullptr;
+    }
+    Graded& gr = graded_[{slot, lut, fc}];
     if (gr.w != in.w || gr.h != in.h || !gr.tex) {
         gr.Release();
         gr.tex = MakeTex(dev_, in.w, in.h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
@@ -374,8 +380,8 @@ ID3D11ShaderResourceView* CompositorD3D11::GradedInput(int slot, int key) {
         gr.w = in.w;
         gr.h = in.h;
     }
-    ID3D11ShaderResourceView* srvs[2] = {in.rgbSRV, nullptr};
-    if (key >= 0) {
+    ID3D11ShaderResourceView* srvs[2] = {src, nullptr};
+    if (fc < 0) {
         LutCB cb = {};
         for (int k = 0; k < 3; ++k) { cb.dmin[k] = lt->second.dmin[k]; cb.dmax[k] = lt->second.dmax[k]; }
         cb.size = lt->second.size;
@@ -398,6 +404,7 @@ ID3D11ShaderResourceView* CompositorD3D11::GradedInput(int slot, int key) {
     ctx_->Draw(3, 0);
     ID3D11ShaderResourceView* nulls[2] = {nullptr, nullptr};
     ctx_->PSSetShaderResources(0, 2, nulls);
+    ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     return gr.srv;
 }
 
@@ -405,12 +412,12 @@ ID3D11ShaderResourceView* CompositorD3D11::GradedInput(int slot, int key) {
 void CompositorD3D11::ComposeLayers(const std::vector<LayerDraw>& layers, ID3D11RenderTargetView* rtv, int W, int H) {
     ID3D11ShaderResourceView* nullSRV = nullptr;
     const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};  // RGB 0 -> negro legal (código 16)
-    // 0) LUTs y falso color: cada combinación entrada + LUT (o escala) que se usa, una vez
-    auto keyOf = [](const LayerDraw& l) { return l.fc >= 0 ? -(l.fc + 2) : l.lut; };
-    std::map<std::pair<int, int>, ID3D11ShaderResourceView*> gradedSrv;
+    // 0) LUTs y falso color: cada combinación entrada + LUT + escala que se usa, una vez
+    auto keyOf = [](const LayerDraw& l) { return std::make_tuple(l.slot, l.lut, l.fc); };
+    auto graded = [](const LayerDraw& l) { return l.lut >= 0 || l.fc >= 0; };
+    std::map<std::tuple<int, int, int>, ID3D11ShaderResourceView*> gradedSrv;
     for (const LayerDraw& l : layers)
-        if (keyOf(l) != -1 && HasInput(l.slot) && !gradedSrv.count({l.slot, keyOf(l)}))
-            gradedSrv[{l.slot, keyOf(l)}] = GradedInput(l.slot, keyOf(l));
+        if (graded(l) && HasInput(l.slot) && !gradedSrv.count(keyOf(l))) gradedSrv[keyOf(l)] = GradedInput(l.slot, l.lut, l.fc);
 
     // 1) composición
     ctx_->OMSetRenderTargets(1, &rtv, nullptr);
@@ -423,8 +430,8 @@ void CompositorD3D11::ComposeLayers(const std::vector<LayerDraw>& layers, ID3D11
         if (!HasInput(l.slot)) continue;
         const InputTex& t = inputs_[l.slot];
         ID3D11ShaderResourceView* src = t.rgbSRV;
-        if (keyOf(l) != -1) {
-            auto gs = gradedSrv.find({l.slot, keyOf(l)});
+        if (graded(l)) {
+            auto gs = gradedSrv.find(keyOf(l));
             if (gs != gradedSrv.end() && gs->second) src = gs->second;
         }
         D3D11_RECT r = {(LONG)l.dest[0], (LONG)l.dest[1], (LONG)(l.dest[0] + l.dest[2]),

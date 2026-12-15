@@ -67,6 +67,8 @@ static bool ParseLayer(const std::string& v, LayerConfig& l, std::string& err) {
                 err = "posición de subcapa mal formada: " + tok;
                 return false;
             }
+        } else if (tok == "fcafterlut") {
+            l.fcAfterLut = true;
         } else if (tok == "unanchored") {
             l.anchored = false;
         } else if (tok == "hidden") {
@@ -419,6 +421,7 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
         if (l.scale != "auto") fprintf(f, " scale=%s", l.scale.c_str());
         if (!l.lut.empty()) fprintf(f, " lut=%s", l.lut.c_str());
         if (!l.fc.empty()) fprintf(f, " fc=%s", l.fc.c_str());
+        if (l.fcAfterLut) fprintf(f, " fcafterlut");
         if (l.kind == 1) fprintf(f, " legend");
         if (l.parent) {
             fprintf(f, " parent=%d", l.parent);
@@ -490,7 +493,7 @@ bool SameLayers(const std::vector<LayerConfig>& a, const std::vector<LayerConfig
         const LayerConfig &p = a[i], &q = b[i];
         if (p.input != q.input || p.rotation != q.rotation || p.fit != q.fit || p.cropMode != q.cropMode || p.cropOn != q.cropOn) return false;
         if (p.scale != q.scale || p.scaleCustom != q.scaleCustom || p.lut != q.lut || p.fc != q.fc || p.kind != q.kind) return false;
-        if (p.parent != q.parent || p.hidden != q.hidden || p.anchored != q.anchored) return false;
+        if (p.parent != q.parent || p.hidden != q.hidden || p.anchored != q.anchored || p.fcAfterLut != q.fcAfterLut) return false;
         if (p.scaleCustom && (p.custom.scaler != q.custom.scaler || !eq(p.custom.antiRing, q.custom.antiRing, 1e-3f) ||
                               !eq(p.custom.sharpen, q.custom.sharpen, 1e-3f)))
             return false;
@@ -533,6 +536,8 @@ bool SyncSubLayers(LayoutConfig& L) {
         const LayerConfig& o = L.layers[LayerIndexById(L.layers, s.parent)];
         if (s.input != o.input) { s.input = o.input; changed = true; }
         if (s.kind == 1 && s.fc != o.fc) { s.fc = o.fc; changed = true; }
+        const bool after = o.fcAfterLut && !o.lut.empty();  // la leyenda, como mide su capa
+        if (s.kind == 1 && s.fcAfterLut != after) { s.fcAfterLut = after; changed = true; }
         if (s.rel[2] <= 0 || s.rel[3] <= 0) ComputeRel(s, o);
         if (s.anchored) {
             const float c[4] = {o.cell[0] + s.rel[0] * o.cell[2], o.cell[1] + s.rel[1] * o.cell[3], s.rel[2] * o.cell[2],

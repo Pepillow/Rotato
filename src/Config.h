@@ -56,6 +56,7 @@ struct FcBand {
 struct FcScale {
     std::string id, name;           // de serie: "rotato", "ire"; del usuario: "f1", "f2"...
     bool stops = true;              // true = diafragmas (curvas log), false = % IRE
+    bool bits10 = false;            // escala IRE que se muestra en códigos de 10 bits (0 IRE = 64, 100 IRE = 940)
     std::vector<FcBand> bands;      // ordenados por 'lo'; el primero cubre todo lo que queda por debajo
     // Aviso de quemado: tramo anclado al quemado del sensor de cada entrada, 'margin' por debajo
     // (diafragmas o puntos IRE), y cualquier canal R, G o B quemado en el mismo color.
@@ -108,6 +109,7 @@ struct LayerConfig {
     ScaleSettings custom;
     std::string lut;               // LUT de la biblioteca ("l1"...), vacío = sin LUT
     std::string fc;                // escala de falso color ("rotato"...), vacío = imagen normal
+    bool fcAfterLut = false;       // el falso color mide la imagen ya con el LUT de la capa (si no, la señal de la cámara)
     // 0 = imagen de la entrada; 1 = leyenda del falso color (barra con los colores y los diafragmas de la
     // escala 'fc', con la curva y el quemado de la entrada 'input'); 2 = scope.
     int kind = 0;

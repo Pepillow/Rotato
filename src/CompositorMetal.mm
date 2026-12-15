@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <tuple>
 #include <utility>
 
 namespace {
@@ -81,8 +82,8 @@ private:
     id<MTLTexture> MakeTex(int w, int h, MTLPixelFormat f, MTLTextureUsage u);
     bool EnsureInput(int slot, int w, int h, int fmt, int rowBytes);
     bool EnsureMid(int w, int h);
-    // key >= 0: LUT; key <= -2: falso color -(key + 2)
-    id<MTLTexture> GradedInput(id<MTLCommandBuffer> cb, int slot, int key);
+    // Imagen de la entrada con el LUT y/o el falso color (-1 = sin él); con los dos, el falso color mide la imagen con el LUT.
+    id<MTLTexture> GradedInput(id<MTLCommandBuffer> cb, int slot, int lut, int fc);
     static void Draw(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> p, int vw, int vh);
     void ComposeLayers(id<MTLCommandBuffer> cb, const std::vector<LayerDraw>& layers, id<MTLTexture> target, int W, int H);
     id<MTLTexture> viewComp_, viewOut_;  // vista aparte (ventana externa)
@@ -99,7 +100,7 @@ private:
     int nextLut_ = 0;
     std::map<int, FcTex> fcs_;
     int nextFc_ = 0;
-    std::map<std::pair<int, int>, Graded> graded_;
+    std::map<std::tuple<int, int, int>, Graded> graded_;
     id<MTLTexture> mid_;
     int midW_ = 0, midH_ = 0;
     int outW_ = 0, outH_ = 0;
@@ -273,7 +274,7 @@ int CompositorMetal::CreateLut(const Lut3D& lut, std::string& err) {
 void CompositorMetal::DestroyLut(int id) {
     luts_.erase(id);
     for (auto g = graded_.begin(); g != graded_.end();) {
-        if (g->first.second == id) g = graded_.erase(g);
+        if (std::get<1>(g->first) == id) g = graded_.erase(g);
         else ++g;
     }
 }
@@ -298,18 +299,23 @@ int CompositorMetal::CreateFalseColor(const FcBuilt& fc, std::string& err) {
 void CompositorMetal::DestroyFalseColor(int id) {
     fcs_.erase(id);
     for (auto g = graded_.begin(); g != graded_.end();) {
-        if (g->first.second == -(id + 2)) g = graded_.erase(g);
+        if (std::get<2>(g->first) == id) g = graded_.erase(g);
         else ++g;
     }
 }
 
-id<MTLTexture> CompositorMetal::GradedInput(id<MTLCommandBuffer> cb, int slot, int key) {
-    if (!HasInput(slot)) return nil;
-    auto lt = luts_.find(key);
-    auto ft = fcs_.find(-key - 2);
-    if (key >= 0 ? lt == luts_.end() : (key > -2 || ft == fcs_.end())) return nil;
+id<MTLTexture> CompositorMetal::GradedInput(id<MTLCommandBuffer> cb, int slot, int lut, int fc) {
+    if (!HasInput(slot) || (lut < 0 && fc < 0)) return nil;
+    auto lt = luts_.find(lut);
+    auto ft = fcs_.find(fc);
+    if ((lut >= 0 && lt == luts_.end()) || (fc >= 0 && ft == fcs_.end())) return nil;
     const InputTex& in = inputs_[slot];
-    Graded& gr = graded_[{slot, key}];
+    id<MTLTexture> src = in.rgb;
+    if (lut >= 0 && fc >= 0) {
+        src = GradedInput(cb, slot, lut, -1);
+        if (!src) return nil;
+    }
+    Graded& gr = graded_[std::make_tuple(slot, lut, fc)];
     if (gr.w != in.w || gr.h != in.h || !gr.tex) {
         gr.tex = MakeTex(in.w, in.h, MTLPixelFormatRGBA16Float, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
         if (!gr.tex) return nil;
@@ -317,8 +323,8 @@ id<MTLTexture> CompositorMetal::GradedInput(id<MTLCommandBuffer> cb, int slot, i
         gr.h = in.h;
     }
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:Pass(gr.tex, false)];
-    [e setFragmentTexture:in.rgb atIndex:0];
-    if (key >= 0) {
+    [e setFragmentTexture:src atIndex:0];
+    if (fc < 0) {
         LutCB c = {};
         for (int k = 0; k < 3; ++k) { c.dmin[k] = lt->second.dmin[k]; c.dmax[k] = lt->second.dmax[k]; }
         c.size = lt->second.size;
@@ -342,11 +348,11 @@ static MTLScissorRect Clip(const float* dest, int ow, int oh) {
 
 void CompositorMetal::ComposeLayers(id<MTLCommandBuffer> cb, const std::vector<LayerDraw>& layers, id<MTLTexture> target, int W, int H) {
     // 0) LUTs y falso color: cada combinación entrada + LUT (o escala) que se usa, una vez
-    auto keyOf = [](const LayerDraw& l) { return l.fc >= 0 ? -(l.fc + 2) : l.lut; };
-    std::map<std::pair<int, int>, id<MTLTexture>> graded;
+    auto keyOf = [](const LayerDraw& l) { return std::make_tuple(l.slot, l.lut, l.fc); };
+    auto isGraded = [](const LayerDraw& l) { return l.lut >= 0 || l.fc >= 0; };
+    std::map<std::tuple<int, int, int>, id<MTLTexture>> graded;
     for (const LayerDraw& l : layers)
-        if (keyOf(l) != -1 && HasInput(l.slot) && !graded.count({l.slot, keyOf(l)}))
-            graded[{l.slot, keyOf(l)}] = GradedInput(cb, l.slot, keyOf(l));
+        if (isGraded(l) && HasInput(l.slot) && !graded.count(keyOf(l))) graded[keyOf(l)] = GradedInput(cb, l.slot, l.lut, l.fc);
 
     // 1) composición: el fondo a negro y cada capa encima, recortada a su rectángulo
     bool cleared = false;
@@ -359,8 +365,8 @@ void CompositorMetal::ComposeLayers(id<MTLCommandBuffer> cb, const std::vector<L
         if (!HasInput(l.slot)) continue;
         const InputTex& t = inputs_[l.slot];
         id<MTLTexture> src = t.rgb;
-        if (keyOf(l) != -1) {
-            auto gs = graded.find({l.slot, keyOf(l)});
+        if (isGraded(l)) {
+            auto gs = graded.find(keyOf(l));
             if (gs != graded.end() && gs->second) src = gs->second;
         }
         const MTLScissorRect r = Clip(l.dest, W, H);
