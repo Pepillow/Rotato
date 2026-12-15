@@ -24,6 +24,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "imgui.h"
@@ -38,6 +39,7 @@
 #include "Lut.h"
 #include "Platform.h"
 #include "Scopes.h"
+#include "FileInput.h"
 
 static double Now() {
     using namespace std::chrono;
@@ -154,6 +156,9 @@ struct App {
     bool demo = false;
     bool demoUploaded = false;
     float dpi = 1;
+    float canvas[4] = {0, 0, 0, 0};  // lienzo en pantalla (x y w h), para soltar archivos encima
+    std::string fileMsg;             // resultado de añadir un archivo
+    bool fileMsgErr = false;
 } g;
 
 // Carta de prueba UYVY: degradado de color por entrada, bloque rojo arriba a la
@@ -907,6 +912,50 @@ static void RefreshInfo() {
     g.infoTime = Now();
 }
 
+static void SanitizeName(std::string& n);
+
+// ---- archivos como entrada: cada archivo es un conector más (FileInput.h)
+static int EnsureFileConnector(const std::string& path) {
+    const int have = ConnectorIndex(FileConnectorId(path));
+    if (have >= 0) return have;
+    g.devs.push_back(CreateFileConnector(path));
+    Connector k;
+    k.dev = g.devs.back().get();
+    k.id = k.dev->Id();
+    k.info = k.dev->Query();
+    g.conns.push_back(k);  // sin realojar: se reservó sitio al arrancar (el render lee g.conns)
+    return (int)g.conns.size() - 1;
+}
+
+// Nueva entrada con el archivo. Devuelve la entrada (-1 si no hay sitio o no se puede leer).
+static int AddFileInput(const std::string& path) {
+    if (!IsMediaFile(path)) {
+        g.fileMsg = MediaFileName(path) + ": formato no admitido (" + MediaFileExtensions() + ").";
+        g.fileMsgErr = true;
+        return -1;
+    }
+    for (auto& [s, ic] : g.ui.inputs)  // ya está en una entrada
+        if (ic.conn == FileConnectorId(path)) return s;
+    if ((int)g.ui.inputs.size() >= kMaxInputs || g.conns.size() + 1 >= g.conns.capacity()) {
+        g.fileMsg = "No caben más entradas (máximo " + std::to_string(kMaxInputs) + ").";
+        g.fileMsgErr = true;
+        return -1;
+    }
+    int s = 0;
+    while (g.ui.inputs.count(s)) ++s;
+    InputConfig ic;
+    ic.conn = FileConnectorId(path);
+    ic.device = EnsureFileConnector(path);
+    ic.name = MediaFileName(path);
+    const size_t dot = ic.name.find_last_of('.');
+    if (dot != std::string::npos && dot > 0) ic.name = ic.name.substr(0, dot);
+    SanitizeName(ic.name);
+    g.ui.inputs[s] = ic;
+    g.fileMsg.clear();
+    MarkDirty();
+    return s;
+}
+
 // ============================================================ estilo y ayudas
 static ImFont* gFontBold = nullptr;
 static ImFont* gFontHeader = nullptr;  // encabezados de bloque (Entradas, Salida, Layout, Capas)
@@ -1208,6 +1257,49 @@ static bool ConnectorAvailable(int c, int slot, std::string* why) {
 
 static void InputCurveSection(int s, InputConfig& ic, int c);
 
+// Reproducción de una entrada de archivo: reproducir/pausa, bucle y la línea de tiempo.
+static std::string TimeText(double t) {
+    char b[32];
+    const int m = (int)(t / 60), sec = (int)t % 60, d = (int)((t - std::floor(t)) * 10);
+    snprintf(b, sizeof(b), "%d:%02d.%d", m, sec, d);
+    return b;
+}
+
+static void FilePlaybackControls(int c) {
+    if (c < 0 || c >= (int)g.conns.size() || !g.conns[c].cap) return;
+    IFilePlayer* pl = dynamic_cast<IFilePlayer*>(g.conns[c].cap);
+    if (!pl || pl->IsStill()) return;
+    const float h = ImGui::GetFrameHeight();
+    {   // reproducir / pausa (dibujado: no depende de la fuente)
+        const bool playing = pl->Playing();
+        if (ImGui::Button("##play", ImVec2(h * 1.3f, h))) pl->SetPlaying(!playing);
+        const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImU32 col = ImGui::GetColorU32(ImGuiCol_Text);
+        const float cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2, r = h * 0.26f;
+        if (playing) {
+            dl->AddRectFilled(ImVec2(cx - r * 0.9f, cy - r), ImVec2(cx - r * 0.25f, cy + r), col);
+            dl->AddRectFilled(ImVec2(cx + r * 0.25f, cy - r), ImVec2(cx + r * 0.9f, cy + r), col);
+        } else {
+            dl->AddTriangleFilled(ImVec2(cx - r * 0.7f, cy - r), ImVec2(cx - r * 0.7f, cy + r), ImVec2(cx + r, cy), col);
+        }
+        Tip(playing ? "Pausa" : "Reproducir");
+    }
+    ImGui::SameLine();
+    if (ToggleButton("Bucle", pl->Loop())) pl->SetLoop(!pl->Loop());
+    Tip("Al llegar al final vuelve a empezar.");
+    ImGui::SameLine();
+    const std::string tt = TimeText(pl->Position()) + " / " + TimeText(pl->Duration());
+    const float tw = ImGui::CalcTextSize(tt.c_str()).x;
+    ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x - tw - ImGui::GetStyle().ItemSpacing.x));
+    float pos = (float)pl->Position();
+    if (ImGui::SliderFloat("##tiempo", &pos, 0, (float)std::max(0.01, pl->Duration()), "")) pl->Seek(pos);
+    Tip("Arrastra para ir a otro momento del archivo.");
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("%s", tt.c_str());
+}
+
 static void InputsPanel(std::vector<void*>& refs) {
     Section("Entradas");
     if (!g.driverVer.empty()) {
@@ -1237,6 +1329,7 @@ static void InputsPanel(std::vector<void*>& refs) {
             ImVec4 col;
             std::string st = SlotStatus(s, col);
             Wrapped(col, "%s", st.c_str());
+            if (IsFileConnectorId(ic.conn)) FilePlaybackControls(ic.device);
         } else {
             char buf[64];
             snprintf(buf, sizeof(buf), "%s", ic.name.c_str());
@@ -1279,6 +1372,10 @@ static void InputsPanel(std::vector<void*>& refs) {
                 else empty = "Abriendo...";
             }
             PreviewBox(srv, w, h, empty, border);
+            if (IsFileConnectorId(ic.conn)) {
+                FilePlaybackControls(c);
+                Hint(FileConnectorPath(ic.conn).c_str());
+            }
             ImVec4 col;
             std::string st = SlotStatus(s, col);
             Wrapped(col, "%s", st.c_str());
@@ -1345,7 +1442,14 @@ static void InputsPanel(std::vector<void*>& refs) {
         g.editing.insert(s);
         MarkDirty();
     }
-    if (g.ui.inputs.empty()) Hint("Añade una entrada por cada cámara o señal y elige su conector.");
+    if ((int)g.ui.inputs.size() < kMaxInputs && ImGui::Button("Añadir archivo...", ImVec2(-1, 0))) {
+        const std::string f = plat::ChooseFile("Añadir archivo", "Vídeo e imágenes", "mov;mp4;m4v;mxf;mkv;png;jpg;jpeg;tif;tiff;dpx");
+        if (!f.empty()) AddFileInput(f);
+    }
+    Tip("Un vídeo (ProRes, H.264, HEVC) o una imagen (PNG, JPG, TIFF, DPX) como una entrada más. "
+        "También se puede arrastrar el archivo aquí o al lienzo.");
+    if (!g.fileMsg.empty()) Wrapped(g.fileMsgErr ? kRed : kGreen, "%s", g.fileMsg.c_str());
+    if (g.ui.inputs.empty()) Hint("Añade una entrada por cada cámara o señal y elige su conector, o arrastra aquí un vídeo o una imagen.");
 }
 
 static void OutputSection() {
@@ -1568,6 +1672,7 @@ static void EditorPanel(std::vector<void*>& refs) {
     p0.x += (avail.x - size.x) * 0.5f;
     p0.y += (avail.y - size.y) * 0.5f;
     ImGui::SetCursorScreenPos(p0);
+    g.canvas[0] = p0.x; g.canvas[1] = p0.y; g.canvas[2] = size.x; g.canvas[3] = size.y;
     ImGui::Image(Tex(srv), size);
     ImGui::SetCursorScreenPos(p0);
     ImGui::InvisibleButton("##lienzo", size);
@@ -5068,6 +5173,79 @@ static void RunRenderChecks(SelfTest& st) {
                      std::fabs(ch[2] * 876 + 64 - 880) < 0.5 && std::fabs(mx * 876 + 64 - 1000) < 0.5, what);
     }
 
+    // Archivos como entrada: un DPX de 10 bits (los códigos tal cual) y un TIFF de 8 bits (a códigos de vídeo), leídos
+    // con el decodificador de la plataforma (FFmpeg en Windows, ImageIO en Mac) y como entrada (conector de archivo).
+    {
+        const int w = 64, h = 32;
+        std::string dpxPath = st.dir + "/prueba.dpx", tifPath = st.dir + "/prueba.tif";
+        {   // DPX big-endian, RGB 10 bits método A: R 600, G 400, B 200
+            std::vector<uint8_t> f(2048 + (size_t)w * h * 4, 0);
+            auto be32 = [&](size_t o, uint32_t v) { f[o] = (uint8_t)(v >> 24); f[o + 1] = (uint8_t)(v >> 16); f[o + 2] = (uint8_t)(v >> 8); f[o + 3] = (uint8_t)v; };
+            memcpy(f.data(), "SDPX", 4);
+            be32(4, 2048);
+            be32(772, w);
+            be32(776, h);
+            f[800] = 50; f[803] = 10; f[805] = 1;  // RGB, 10 bits, empaquetado método A
+            for (int i = 0; i < w * h; ++i) be32(2048 + (size_t)i * 4, (600u << 22) | (400u << 12) | (200u << 2));
+            if (FILE* o = plat::OpenFile(dpxPath, "wb")) { fwrite(f.data(), 1, f.size(), o); fclose(o); }
+        }
+        {   // TIFF sin comprimir, RGB 8 bits: 153, 102, 51
+            std::vector<uint8_t> f;
+            auto u16 = [&](uint16_t v) { f.push_back((uint8_t)v); f.push_back((uint8_t)(v >> 8)); };
+            auto u32 = [&](uint32_t v) { u16((uint16_t)v); u16((uint16_t)(v >> 16)); };
+            const uint32_t ifd = 8, nTags = 10, bpsOff = ifd + 2 + nTags * 12 + 4, dataOff = bpsOff + 6;
+            f.insert(f.end(), {'I', 'I', 42, 0});
+            u32(ifd);
+            u16((uint16_t)nTags);
+            auto tag = [&](uint16_t t, uint16_t type, uint32_t n, uint32_t v) { u16(t); u16(type); u32(n); u32(v); };
+            tag(256, 4, 1, w); tag(257, 4, 1, h); tag(258, 3, 3, bpsOff); tag(259, 3, 1, 1); tag(262, 3, 1, 2);
+            tag(273, 4, 1, dataOff); tag(277, 3, 1, 3); tag(278, 4, 1, h); tag(279, 4, 1, (uint32_t)(w * h * 3)); tag(284, 3, 1, 1);
+            u32(0);
+            u16(8); u16(8); u16(8);
+            for (int i = 0; i < w * h; ++i) f.insert(f.end(), {153, 102, 51});
+            if (FILE* o = plat::OpenFile(tifPath, "wb")) { fwrite(f.data(), 1, f.size(), o); fclose(o); }
+        }
+        auto r210At = [](const DecodedFrame& fr, int x, int y, int* c) {
+            const uint8_t* p = &fr.data[(size_t)y * fr.rowBytes + (size_t)x * 4];
+            const uint32_t v = (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
+            c[0] = (int)(v >> 20 & 1023); c[1] = (int)(v >> 10 & 1023); c[2] = (int)(v & 1023);
+        };
+        std::string err;
+        DecodedFrame fr;
+        int c[3] = {0, 0, 0};
+        auto d1 = OpenMediaFile(dpxPath, err);
+        const bool dpxOk = d1 && d1->IsStill() && d1->Next(fr) && fr.w == w && fr.h == h && fr.fmt == 2 &&
+                           (r210At(fr, 5, 5, c), c[0] == 600 && c[1] == 400 && c[2] == 200);
+        char what[200];
+        snprintf(what, sizeof(what), "archivo DPX 10 bits: los códigos tal cual (R %d, G %d, B %d; esperado 600, 400, 200) %s", c[0], c[1],
+                 c[2], err.c_str());
+        st.Check(dpxOk, what);
+        err.clear();
+        c[0] = c[1] = c[2] = 0;
+        auto d2 = OpenMediaFile(tifPath, err);
+        // 153/255 = 0,6 -> 64 + 0,6 * 876 = 589,6; 102 -> 414,4; 51 -> 239,2
+        const bool tifOk = d2 && d2->IsStill() && d2->Next(fr) && fr.w == w && fr.h == h && fr.fmt == 2 &&
+                           (r210At(fr, 5, 5, c), std::abs(c[0] - 590) <= 1 && std::abs(c[1] - 414) <= 1 && std::abs(c[2] - 239) <= 1);
+        snprintf(what, sizeof(what), "archivo TIFF 8 bits (%s): a códigos de vídeo R %d, G %d, B %d (esperado 590, 414, 239) %s",
+                 d2 ? d2->Codec().c_str() : "-", c[0], c[1], c[2], err.c_str());
+        st.Check(tifOk, what);
+        // como entrada: el conector de archivo entrega la imagen como una captura
+        std::unique_ptr<IConnector> con = CreateFileConnector(dpxPath);
+        ICapture* cap = con->CreateCapture(0, "prueba", true);
+        bool capOk = false;
+        if (cap && cap->Start(err)) {
+            for (int k = 0; k < 100 && !capOk; ++k) {
+                cap->WithLatestFrame(0, [&](const uint8_t*, int fw, int fh, int, bool, int fmt) { capOk = fw == w && fh == h && fmt == 2; });
+                if (!capOk) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            capOk = capOk && cap->GetStatus().signal && dynamic_cast<IFilePlayer*>(cap) && dynamic_cast<IFilePlayer*>(cap)->IsStill();
+            cap->Stop();
+        }
+        if (cap) cap->Drop();
+        st.Check(capOk && con->Id() == FileConnectorId(dpxPath) && con->Query().hasInput,
+                 "archivo como entrada: el conector entrega la imagen como una captura con señal");
+    }
+
     // Copiar, pegar y duplicar capas: se copia todo; en otro layout va en la misma posición, en el
     // mismo layout se desplaza; cada copia tiene su propio número de capa.
     {
@@ -5624,6 +5802,7 @@ int RotatoMain(int argc, char** argv) {
     BuildFonts(g.dpi);
 
     // ---- conectores
+    g.conns.reserve(256);  // los de archivo se añaden en marcha: así el vector no se realoja mientras lo lee el render
     if (g.demo) SetupDemo();
     else {
         g.driverVer = EnumerateDeckLink(g.devs);
@@ -5649,6 +5828,8 @@ int RotatoMain(int argc, char** argv) {
             device = -1;
         }
     };
+    for (auto& [s, ic] : g.ui.inputs)  // entradas de archivo: su conector
+        if (IsFileConnectorId(ic.conn)) EnsureFileConnector(FileConnectorPath(ic.conn));
     for (auto& [s, ic] : g.ui.inputs) resolve(ic.device, ic.conn);
     resolve(g.ui.output.device, g.ui.output.conn);
     SyncToRender();
@@ -5666,6 +5847,31 @@ int RotatoMain(int argc, char** argv) {
         auto todo = std::move(g.pending);
         g.pending.clear();
         for (auto& f : todo) f();
+        {   // archivos soltados: una entrada cada uno; sobre el lienzo, además una capa con él donde se suelta
+            std::vector<std::string> files;
+            float dx, dy;
+            if (plat::TakeDroppedFiles(files, dx, dy)) {
+                const bool onCanvas = dx >= g.canvas[0] && dy >= g.canvas[1] && dx < g.canvas[0] + g.canvas[2] &&
+                                      dy < g.canvas[1] + g.canvas[3] && g.canvas[2] > 0;
+                int n = 0;
+                for (const std::string& f : files) {
+                    const int s = AddFileInput(f);
+                    LayoutConfig* L = CurrentLayout();
+                    if (s < 0 || !onCanvas || !L) continue;
+                    LayerConfig l;
+                    l.input = s;
+                    l.cell[2] = l.cell[3] = 0.5f;
+                    l.cell[0] = (dx - g.canvas[0]) / g.canvas[2] - 0.25f + 0.03f * n;
+                    l.cell[1] = (dy - g.canvas[1]) / g.canvas[3] - 0.25f + 0.03f * n;
+                    ClampCell(l.cell);
+                    l.id = NextLayerId(*L);
+                    L->layers.push_back(l);
+                    g.selLayer = (int)L->layers.size() - 1;
+                    ++n;
+                }
+                MarkDirty();
+            }
+        }
 
         // Autoprueba: preparar la escena
         if (st.log && frameNo % 30 == 0 && scene < kSceneCount) {

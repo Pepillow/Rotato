@@ -32,6 +32,10 @@ extern char** environ;
 namespace {
 
 GLFWwindow* gWin = nullptr;
+std::vector<std::string> gDropped;  // archivos soltados en la ventana principal
+void DropCallback(GLFWwindow*, int n, const char** paths) {
+    for (int i = 0; i < n; ++i) gDropped.push_back(paths[i]);
+}
 id<MTLDevice> gDev;
 id<MTLCommandQueue> gQueue;
 CAMetalLayer* gLayer;
@@ -157,11 +161,22 @@ std::string ChooseFile(const char* title, const char*, const char* ext) {
         p.allowsMultipleSelection = NO;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        p.allowedFileTypes = @[ @(ext) ];
+        p.allowedFileTypes = [@(ext) componentsSeparatedByString:@";"];
 #pragma clang diagnostic pop
         if ([p runModal] != NSModalResponseOK || !p.URL) return "";
         return p.URL.path.UTF8String;
     }
+}
+
+bool TakeDroppedFiles(std::vector<std::string>& files, float& x, float& y) {
+    if (gDropped.empty()) return false;
+    files.swap(gDropped);
+    gDropped.clear();
+    double cx = 0, cy = 0;
+    if (gWin) glfwGetCursorPos(gWin, &cx, &cy);  // ImGui en GLFW usa coordenadas de la ventana (puntos)
+    x = (float)cx;
+    y = (float)cy;
+    return true;
 }
 
 std::string ChooseSaveFile(const char* title, const char*, const char* ext, const std::string& defaultName) {
@@ -200,6 +215,7 @@ bool CreateMainWindow(int w, int h, bool maximized, Compositor& comp, std::strin
     gWin = glfwCreateWindow(w, h, "Rotato", nullptr, nullptr);
     if (!gWin) { err = "no se pudo crear la ventana"; return false; }
     glfwSetWindowSizeLimits(gWin, 1000, 640, GLFW_DONT_CARE, GLFW_DONT_CARE);
+    glfwSetDropCallback(gWin, DropCallback);
     gDev = (__bridge id<MTLDevice>)comp.NativeDevice();
     gQueue = (__bridge id<MTLCommandQueue>)comp.NativeQueue();
     ImGui_ImplGlfw_InitForOther(gWin, true);

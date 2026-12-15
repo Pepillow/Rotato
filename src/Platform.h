@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <mutex>
 #include <string>
+#include <vector>
 
 class Compositor;
 
@@ -21,7 +22,10 @@ FILE* OpenFile(const std::string& utf8Path, const char* mode);  // rutas UTF-8 c
 void SetNoDialogs(bool on);                 // autoprueba: sin ventanas modales
 void ShowError(const std::string& msg);
 // Diálogo de abrir archivo; "" si se cancela. 'ext' sin punto ("cube").
+// Varias extensiones separadas por ';' ("mov;mp4;png").
 std::string ChooseFile(const char* title, const char* filterName, const char* ext);
+// Archivos soltados en la ventana principal desde el último fotograma (y dónde, en coordenadas de ImGui).
+bool TakeDroppedFiles(std::vector<std::string>& files, float& x, float& y);
 void OpenFolder(const std::string& path);  // en el Explorador o el Finder
 // Diálogo de guardar; "" si se cancela. Añade la extensión si falta.
 std::string ChooseSaveFile(const char* title, const char* filterName, const char* ext, const std::string& defaultName);

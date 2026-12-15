@@ -70,7 +70,8 @@ set(COMMON_SOURCES
     src/VideoIO.cpp
     src/Lut.cpp
     src/FalseColor.cpp
-    src/Scopes.cpp)
+    src/Scopes.cpp
+    src/FileInput.cpp)
 
 if(WIN32)
     # ------------------------------------------------------------------ Windows
@@ -93,8 +94,19 @@ if(WIN32)
         DEPENDS "${DECKLINK_SDK_DIR}/DeckLinkAPI.idl"
         COMMENT "MIDL: DeckLinkAPI.idl")
 
+    # FFmpeg (LGPL, compilación "shared"): cabeceras para compilar; las DLL se copian junto al .exe y se cargan al
+    # abrir el primer vídeo. Sin FFMPEG_DIR, Rotato compila igual (solo lee DPX como archivo).
+    set(FFMPEG_DIR "" CACHE PATH "Carpeta de FFmpeg (con include y bin), p. ej. una compilación win64-lgpl-shared")
+    if(FFMPEG_DIR AND EXISTS "${FFMPEG_DIR}/include/libavcodec/avcodec.h")
+        set(ROTATO_FILE_DECODER src/FileDecoderFFmpeg.cpp)
+        message(STATUS "FFmpeg: ${FFMPEG_DIR}")
+    else()
+        set(ROTATO_FILE_DECODER src/FileDecoderNone.cpp)
+        message(STATUS "FFmpeg: no (sin vídeo como archivo)")
+    endif()
     add_executable(rotato WIN32
         ${COMMON_SOURCES}
+        ${ROTATO_FILE_DECODER}
         src/PlatformWin.cpp
         src/CompositorD3D11.cpp
         src/DeckLinkIO.cpp
@@ -107,6 +119,13 @@ if(WIN32)
     target_include_directories(rotato PRIVATE "${DL_GEN}" "${DECKLINK_SDK_DIR}")
     target_compile_definitions(rotato PRIVATE NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS ROTATO_WITH_DECKLINK)
     target_link_libraries(rotato PRIVATE d3d11 d3dcompiler dxgi ole32 oleaut32 comdlg32 shell32)
+    if(ROTATO_FILE_DECODER STREQUAL "src/FileDecoderFFmpeg.cpp")
+        target_include_directories(rotato PRIVATE "${FFMPEG_DIR}/include")
+        file(GLOB FFMPEG_DLLS "${FFMPEG_DIR}/bin/*.dll")
+        foreach(dll ${FFMPEG_DLLS})
+            add_custom_command(TARGET rotato POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dll}" "$<TARGET_FILE_DIR:rotato>")
+        endforeach()
+    endif()
     if(MSVC)
         target_compile_options(rotato PRIVATE /utf-8 /W3 /O2)
     endif()
@@ -139,6 +158,7 @@ elseif(APPLE)
         ${COMMON_SOURCES}
         src/PlatformMac.mm
         src/CompositorMetal.mm
+        src/FileDecoderMac.mm
         src/DeckLinkIO.cpp
         "${DECKLINK_MAC_SDK_DIR}/DeckLinkAPIDispatch.cpp"
         ${IMGUI_SOURCES}
@@ -153,12 +173,13 @@ elseif(APPLE)
         MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
         MACOSX_BUNDLE_COPYRIGHT "@ Edu Pepillow 2027"
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.pepillow.rotato")
-    set_source_files_properties(src/PlatformMac.mm src/CompositorMetal.mm
+    set_source_files_properties(src/PlatformMac.mm src/CompositorMetal.mm src/FileDecoderMac.mm
         ${imgui_SOURCE_DIR}/backends/imgui_impl_metal.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_include_directories(rotato PRIVATE "${DECKLINK_MAC_SDK_DIR}")
     target_compile_definitions(rotato PRIVATE ROTATO_WITH_DECKLINK)
     target_link_libraries(rotato PRIVATE glfw "-framework Cocoa" "-framework Metal" "-framework QuartzCore"
-        "-framework IOKit" "-framework CoreVideo" "-framework CoreFoundation")
+        "-framework IOKit" "-framework CoreVideo" "-framework CoreFoundation" "-framework AVFoundation"
+        "-framework CoreMedia" "-framework ImageIO" "-framework CoreGraphics")
     target_compile_options(rotato PRIVATE -Wall -Wno-unused-parameter -O2)
 endif()
 

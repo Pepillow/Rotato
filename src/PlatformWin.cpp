@@ -23,6 +23,9 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 namespace {
 
 HWND gHwnd = nullptr;
+std::vector<std::string> gDropped;  // archivos soltados en la ventana (WM_DROPFILES)
+float gDropX = 0, gDropY = 0;
+std::string Utf8(const wchar_t* w);
 HINSTANCE gInst = nullptr;
 bool gNoDialogs = false;
 Compositor* gComp = nullptr;
@@ -145,6 +148,20 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if ((wParam & 0xfff0) == kAboutCmd) { ShowAbout(hWnd); return 0; }
             if ((wParam & 0xfff0) == SC_KEYMENU && lParam != ' ') return 0;  // Alt solo no abre el menú; Alt+Espacio sí
             break;
+        case WM_DROPFILES: {  // archivos arrastrados desde el Explorador
+            HDROP d = (HDROP)wParam;
+            POINT pt = {};
+            DragQueryPoint(d, &pt);
+            const UINT n = DragQueryFileW(d, 0xFFFFFFFF, nullptr, 0);
+            for (UINT i = 0; i < n; ++i) {
+                wchar_t f[2048];
+                if (DragQueryFileW(d, i, f, 2048)) gDropped.push_back(Utf8(f));
+            }
+            gDropX = (float)pt.x;
+            gDropY = (float)pt.y;
+            DragFinish(d);
+            return 0;
+        }
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
@@ -257,9 +274,16 @@ void OpenFolder(const std::string& path) {
 }
 
 std::string ChooseFile(const char* title, const char* filterName, const char* ext) {
-    std::wstring filter = Wide(std::string(filterName) + " (*." + ext + ")");
+    std::string pats;  // "mov;mp4" -> "*.mov;*.mp4"
+    for (size_t a = 0; a <= strlen(ext);) {
+        size_t b = std::string(ext).find(';', a);
+        if (b == std::string::npos) b = strlen(ext);
+        if (b > a) pats += (pats.empty() ? "*." : ";*.") + std::string(ext + a, ext + b);
+        a = b + 1;
+    }
+    std::wstring filter = Wide(std::string(filterName) + " (" + pats + ")");
     filter.push_back(L'\0');
-    filter += Wide(std::string("*.") + ext);
+    filter += Wide(pats);
     filter.push_back(L'\0');
     filter += L"Todos los archivos";
     filter.push_back(L'\0');
@@ -277,6 +301,15 @@ std::string ChooseFile(const char* title, const char* filterName, const char* ex
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) return "";
     return Utf8(file);
+}
+
+bool TakeDroppedFiles(std::vector<std::string>& files, float& x, float& y) {
+    if (gDropped.empty()) return false;
+    files.swap(gDropped);
+    gDropped.clear();
+    x = gDropX;
+    y = gDropY;
+    return true;
 }
 
 std::string ChooseSaveFile(const char* title, const char* filterName, const char* ext, const std::string& defaultName) {
@@ -335,6 +368,7 @@ bool CreateMainWindow(int w, int h, bool maximized, Compositor& comp, std::strin
         AppendMenuW(sys, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(sys, MF_STRING, kAboutCmd, L"Acerca de Rotato...");
     }
+    DragAcceptFiles(gHwnd, TRUE);
     ShowWindow(gHwnd, maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
     UpdateWindow(gHwnd);
     ImGui_ImplWin32_Init(gHwnd);
