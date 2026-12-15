@@ -221,6 +221,13 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             else if (key == "fc_default_ire") c.fcDefaultIre = Lower(val);
             else if (key == "ext_open") c.extOpen = atoi(val.c_str()) != 0;
             else if (key == "ext_layout") c.extLayout = val;
+            else if (key == "ext_window") {  // abierta (0/1) y el nombre del layout
+                ExtWindowConfig w;
+                w.open = !val.empty() && val[0] == '1';
+                const size_t sp = val.find(' ');
+                w.layout = sp == std::string::npos ? std::string() : val.substr(sp + 1);
+                c.extWindows.push_back(w);
+            }
             else if (key == "released") {
                 std::istringstream rs(val);
                 int d;
@@ -247,6 +254,10 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
                                     [](const FcScale& s2) { return s2.id.empty() || s2.bands.empty(); }),
                      c.fcScales.end());
     FcEnsureScales(c);
+    // Versiones anteriores tenían una sola ventana externa
+    if (c.extWindows.empty() && !c.extLayout.empty()) c.extWindows.push_back({c.extLayout, c.extOpen});
+    c.extOpen = false;
+    c.extLayout.clear();
     // Versiones anteriores tenían una cámara "Genérica" delante en estas curvas: el índice baja uno.
     for (auto& [id, in] : c.inputs)
         if (in.camera < 0) {
@@ -331,7 +342,8 @@ bool SaveConfig(const std::string& path, const AppConfig& c) {
     fprintf(f, "; Rotato - configuración (se guarda sola desde la aplicación)\n\n");
     fprintf(f, "[general]\nversion = 2\nstart_layout = %d\nautopreview = %d\nfc_default_stops = %s\nfc_default_ire = %s",
             c.startLayout + 1, c.autoPreview ? 1 : 0, c.fcDefaultStops.c_str(), c.fcDefaultIre.c_str());
-    fprintf(f, "\next_open = %d\next_layout = %s\nreleased =", c.extOpen ? 1 : 0, c.extLayout.c_str());
+    for (const ExtWindowConfig& w : c.extWindows) fprintf(f, "\next_window = %d %s", w.open ? 1 : 0, w.layout.c_str());
+    fprintf(f, "\nreleased =");
     for (int d : c.released) fprintf(f, " %d", d);
     fprintf(f, "\n\n");
     fprintf(f, "[output]\ndevice = %d\nconnector = %s\nmode = %s\npreroll = %d\nbits = %d\n\n",

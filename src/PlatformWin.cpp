@@ -381,56 +381,79 @@ void EndFrame(std::mutex& gpu, const std::string& screenshot) {
     gSwap->Present(1, 0);
 }
 
-// ---- ventana externa
+// ---- ventanas virtuales
 namespace {
-HWND gExt = nullptr;
-IDXGISwapChain1* gExtSwap = nullptr;
-int gExtW = 0, gExtH = 0;
-bool gExtFull = false;
-RECT gExtRestore = {};
-LONG gExtStyle = 0;
+struct ExtWin {
+    HWND hwnd = nullptr;
+    IDXGISwapChain1* swap = nullptr;
+    int w = 0, h = 0;
+    bool full = false;
+    RECT restore = {};
+    LONG style = 0;
+};
+ExtWin gExt[kExtWindows];
 
-void ExtFullscreen(bool on) {
-    if (!gExt || on == gExtFull) return;
+ExtWin* ExtOf(HWND h) {
+    for (ExtWin& e : gExt)
+        if (e.hwnd == h) return &e;
+    return nullptr;
+}
+
+void ExtFullscreen(ExtWin& e, bool on) {
+    if (!e.hwnd || on == e.full) return;
     if (on) {
-        GetWindowRect(gExt, &gExtRestore);
-        gExtStyle = GetWindowLongW(gExt, GWL_STYLE);
+        GetWindowRect(e.hwnd, &e.restore);
+        e.style = GetWindowLongW(e.hwnd, GWL_STYLE);
         MONITORINFO mi = {sizeof(mi)};
-        GetMonitorInfoW(MonitorFromWindow(gExt, MONITOR_DEFAULTTONEAREST), &mi);
-        SetWindowLongW(gExt, GWL_STYLE, (gExtStyle & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
-        SetWindowPos(gExt, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+        GetMonitorInfoW(MonitorFromWindow(e.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+        SetWindowLongW(e.hwnd, GWL_STYLE, (e.style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+        SetWindowPos(e.hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
                      mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     } else {
-        SetWindowLongW(gExt, GWL_STYLE, gExtStyle);
-        SetWindowPos(gExt, nullptr, gExtRestore.left, gExtRestore.top, gExtRestore.right - gExtRestore.left,
-                     gExtRestore.bottom - gExtRestore.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
+        SetWindowLongW(e.hwnd, GWL_STYLE, e.style);
+        SetWindowPos(e.hwnd, nullptr, e.restore.left, e.restore.top, e.restore.right - e.restore.left,
+                     e.restore.bottom - e.restore.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
     }
-    gExtFull = on;
+    e.full = on;
 }
 
 LRESULT WINAPI ExtProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    ExtWin* e = ExtOf(h);
     switch (msg) {
-    case WM_LBUTTONDBLCLK: ExtFullscreen(!gExtFull); return 0;
+    case WM_LBUTTONDBLCLK: if (e) ExtFullscreen(*e, !e->full); return 0;
     case WM_KEYDOWN:
-        if (wp == 'F') ExtFullscreen(!gExtFull);
-        if (wp == VK_ESCAPE) ExtFullscreen(false);
+        if (e && wp == 'F') ExtFullscreen(*e, !e->full);
+        if (e && wp == VK_ESCAPE) ExtFullscreen(*e, false);
         return 0;
-    case WM_CLOSE: ShowWindow(h, SW_HIDE); return 0;  // se oculta; Rotato la da por cerrada
+    case WM_CLOSE: if (e) ExtFullscreen(*e, false); ShowWindow(h, SW_HIDE); return 0;  // se oculta; Rotato la da por cerrada
     case WM_ERASEBKGND: return 1;
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
+
+std::wstring Wide(const char* s) {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    std::wstring w(n > 0 ? n - 1 : 0, L'\0');
+    if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], n);
+    return w;
+}
 }  // namespace
 
-bool ExtWindowOpen() {
-    if (!gExt) {
-        HICON icon = LoadIconW(gInst, MAKEINTRESOURCEW(1));
-        WNDCLASSEXW wc = {sizeof(wc), CS_DBLCLKS, ExtProc, 0, 0, gInst, icon, LoadCursor(nullptr, IDC_ARROW),
-                          (HBRUSH)GetStockObject(BLACK_BRUSH), nullptr, L"RotatoVentana", icon};
-        RegisterClassExW(&wc);
-        gExt = CreateWindowW(L"RotatoVentana", L"Rotato · ventana (doble clic: pantalla completa)", WS_OVERLAPPEDWINDOW,
-                             CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720, nullptr, nullptr, gInst, nullptr);
-        if (!gExt) return false;
+bool ExtWindowOpen(int i, const char* title) {
+    if (i < 0 || i >= kExtWindows) return false;
+    ExtWin& e = gExt[i];
+    if (!e.hwnd) {
+        static bool registered = false;
+        if (!registered) {
+            HICON icon = LoadIconW(gInst, MAKEINTRESOURCEW(1));
+            WNDCLASSEXW wc = {sizeof(wc), CS_DBLCLKS, ExtProc, 0, 0, gInst, icon, LoadCursor(nullptr, IDC_ARROW),
+                              (HBRUSH)GetStockObject(BLACK_BRUSH), nullptr, L"RotatoVentana", icon};
+            RegisterClassExW(&wc);
+            registered = true;
+        }
+        e.hwnd = CreateWindowW(L"RotatoVentana", Wide(title).c_str(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720,
+                               nullptr, nullptr, gInst, nullptr);
+        if (!e.hwnd) return false;
         IDXGIDevice* dxgiDev = nullptr;
         IDXGIAdapter* adapter = nullptr;
         IDXGIFactory2* factory = nullptr;
@@ -443,52 +466,61 @@ bool ExtWindowOpen() {
         sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         sd.BufferCount = 2;
         sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        HRESULT hr = factory->CreateSwapChainForHwnd(gDev, gExt, &sd, nullptr, nullptr, &gExtSwap);
+        HRESULT hr = factory->CreateSwapChainForHwnd(gDev, e.hwnd, &sd, nullptr, nullptr, &e.swap);
         factory->Release();
         adapter->Release();
         dxgiDev->Release();
-        if (FAILED(hr)) { DestroyWindow(gExt); gExt = nullptr; return false; }
+        if (FAILED(hr)) { DestroyWindow(e.hwnd); e.hwnd = nullptr; return false; }
     }
-    ShowWindow(gExt, SW_SHOWNORMAL);
+    SetWindowTextW(e.hwnd, Wide(title).c_str());
+    ShowWindow(e.hwnd, SW_SHOWNORMAL);
     return true;
 }
 
-void ExtWindowClose() {
-    if (gExt) ShowWindow(gExt, SW_HIDE);
+void ExtWindowClose(int i) {
+    if (i < 0 || i >= kExtWindows || !gExt[i].hwnd) return;
+    ExtFullscreen(gExt[i], false);
+    ShowWindow(gExt[i].hwnd, SW_HIDE);
 }
 
-bool ExtWindowIsOpen() { return gExt && IsWindowVisible(gExt); }
+bool ExtWindowIsOpen(int i) { return i >= 0 && i < kExtWindows && gExt[i].hwnd && IsWindowVisible(gExt[i].hwnd); }
 
-void ExtWindowSize(int& w, int& h) {
+void ExtWindowSize(int i, int& w, int& h) {
     w = h = 0;
-    if (!ExtWindowIsOpen() || IsIconic(gExt)) return;
+    if (!ExtWindowIsOpen(i) || IsIconic(gExt[i].hwnd)) return;
     RECT r;
-    GetClientRect(gExt, &r);
+    GetClientRect(gExt[i].hwnd, &r);
     w = r.right - r.left;
     h = r.bottom - r.top;
 }
 
-bool ExtWindowFullscreen() { return gExtFull; }
-void ExtWindowSetFullscreen(bool on) { ExtFullscreen(on); }
+bool ExtWindowFullscreen(int i) { return i >= 0 && i < kExtWindows && gExt[i].full; }
+void ExtWindowSetFullscreen(int i, bool on) {
+    if (i >= 0 && i < kExtWindows) ExtFullscreen(gExt[i], on);
+}
 
-void ExtWindowPresent(void* viewTexture, int w, int h) {
-    if (!gExtSwap || !viewTexture || w <= 0 || h <= 0) return;
-    if (w != gExtW || h != gExtH) {
+void ExtWindowPresent(int i, void* viewTexture, int w, int h) {
+    if (i < 0 || i >= kExtWindows) return;
+    ExtWin& e = gExt[i];
+    if (!e.swap || !viewTexture || w <= 0 || h <= 0) return;
+    if (w != e.w || h != e.h) {
         gCtx->OMSetRenderTargets(0, nullptr, nullptr);
-        gExtSwap->ResizeBuffers(0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0);
-        gExtW = w;
-        gExtH = h;
+        e.swap->ResizeBuffers(0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0);
+        e.w = w;
+        e.h = h;
     }
     ID3D11Texture2D* bb = nullptr;
-    if (FAILED(gExtSwap->GetBuffer(0, IID_PPV_ARGS(&bb)))) return;
+    if (FAILED(e.swap->GetBuffer(0, IID_PPV_ARGS(&bb)))) return;
     gCtx->CopyResource(bb, (ID3D11Texture2D*)viewTexture);
     bb->Release();
-    gExtSwap->Present(0, 0);  // sin esperar al refresco: la interfaz ya marca el ritmo
+    e.swap->Present(0, 0);  // sin esperar al refresco: la interfaz ya marca el ritmo
 }
 
 void DestroyMainWindow() {
-    if (gExtSwap) { gExtSwap->Release(); gExtSwap = nullptr; }
-    if (gExt) { DestroyWindow(gExt); gExt = nullptr; }
+    for (ExtWin& e : gExt) {
+        if (e.swap) { e.swap->Release(); e.swap = nullptr; }
+        if (e.hwnd) { DestroyWindow(e.hwnd); e.hwnd = nullptr; }
+    }
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     if (gRTV) { gRTV->Release(); gRTV = nullptr; }

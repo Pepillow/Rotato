@@ -49,13 +49,15 @@ void DestroyMainWindow();
 
 // ---- ventana externa: otro layout en otro monitor del ordenador. Se arrastra al monitor y doble clic (o F)
 // la pone a pantalla completa; Esc la devuelve a ventana. El lienzo es su tamaño en píxeles.
-bool ExtWindowOpen();                  // la crea o la muestra
-void ExtWindowClose();
-bool ExtWindowIsOpen();                // false si el usuario la ha cerrado
-void ExtWindowSize(int& w, int& h);    // píxeles del lienzo (0 si no hay ventana)
-bool ExtWindowFullscreen();
-void ExtWindowSetFullscreen(bool on);
+// Ventanas virtuales (hasta kExtWindows): cada una con su layout, para llevarla a otro monitor.
+constexpr int kExtWindows = 4;
+bool ExtWindowOpen(int i, const char* title);   // la crea o la muestra
+void ExtWindowClose(int i);
+bool ExtWindowIsOpen(int i);                    // false si el usuario la ha cerrado
+void ExtWindowSize(int i, int& w, int& h);      // píxeles del lienzo (0 si no hay ventana)
+bool ExtWindowFullscreen(int i);
+void ExtWindowSetFullscreen(int i, bool on);
 // Copia la imagen (Compositor::ViewNativeTexture, del tamaño de ExtWindowSize) a la ventana. Con 'gpu' tomado.
-void ExtWindowPresent(void* viewTexture, int w, int h);
+void ExtWindowPresent(int i, void* viewTexture, int w, int h);
 
 }  // namespace plat

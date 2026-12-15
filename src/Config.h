@@ -114,6 +114,11 @@ struct LayerConfig {
     bool hidden = false;           // capa deshabilitada (no se dibuja, pero no se borra)
 };
 
+struct ExtWindowConfig {
+    std::string layout;
+    bool open = true;
+};
+
 // LUT de la biblioteca: los .cube cargados alguna vez, para elegirlos rápido en cualquier capa.
 struct LutEntry {
     std::string id;                // "l1", "l2"...
@@ -151,8 +156,9 @@ struct AppConfig {
     std::vector<FcScale> fcScales;          // escalas de falso color (de serie y del usuario)
     std::string fcDefaultStops = "rotato";  // escala que sale al activar el falso color (curva log)
     std::string fcDefaultIre = "ire";       // ... y con Rec 709
-    // Ventana externa: abierta al arrancar y el layout que muestra (por nombre)
-    bool extOpen = false;
+    // Ventanas virtuales (para otros monitores): el layout que muestra cada una (por nombre) y si está abierta
+    std::vector<ExtWindowConfig> extWindows;
+    bool extOpen = false;    // versiones anteriores (una sola ventana): solo se leen
     std::string extLayout;
 };
 

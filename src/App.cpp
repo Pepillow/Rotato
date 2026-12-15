@@ -121,7 +121,8 @@ struct App {
     };
     std::map<std::string, LegendRuntime> legendRt;
     // Ventana externa
-    bool extShown = false;
+    bool extShown[plat::kExtWindows] = {};
+    std::string extTitle[plat::kExtWindows];
     // Editor de escalas de falso color (ventana aparte)
     bool fcEditOpen = false;
     std::string fcEditScale = "rotato";  // escala que se edita
@@ -374,9 +375,9 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
 }
 
 // Ventana externa: el layout elegido, compuesto al tamaño de la ventana (lo llama la interfaz).
-static void RenderExtWindow() {
+static void RenderExtWindow(int i) {
     int w = 0, h = 0;
-    plat::ExtWindowSize(w, h);
+    plat::ExtWindowSize(i, w, h);
     if (w <= 0 || h <= 0) return;
     std::vector<std::pair<int, ICapture*>> caps;
     std::vector<LayerConfig> layers;
@@ -385,8 +386,9 @@ static void RenderExtWindow() {
     {
         std::lock_guard<std::mutex> lk(g.state);
         for (auto& [c, in] : g.caps) { in->Retain(); caps.push_back({c, in}); }
+        const std::string want = i < (int)g.cfg.extWindows.size() ? g.cfg.extWindows[i].layout : std::string();
         for (const LayoutConfig& L : g.cfg.layouts)
-            if (L.name == g.cfg.extLayout) { layers = L.layers; break; }
+            if (L.name == want) { layers = L.layers; break; }
         slots = g.cfg.inputs;
         presets.scalePresets = g.cfg.scalePresets;
         presets.fcScales = g.cfg.fcScales;
@@ -394,7 +396,7 @@ static void RenderExtWindow() {
     {
         std::lock_guard<std::mutex> lk(g.gpu);
         const std::vector<LayerDraw> draws = BuildDraws(layers, slots, presets, caps, w, h);
-        if (g.comp->RenderView(draws, w, h)) plat::ExtWindowPresent(g.comp->ViewNativeTexture(), w, h);
+        if (g.comp->RenderView(draws, w, h)) plat::ExtWindowPresent(i, g.comp->ViewNativeTexture(), w, h);
     }
     for (auto& p : caps) p.second->Drop();
 }
@@ -1350,41 +1352,60 @@ static void PushPanelScrollbar(bool scrolls) {
 }
 
 // Ventana externa: otro layout en un monitor del ordenador (para tener aparte el falso color, por ejemplo).
+// Ventanas virtuales: cada una con su layout, para llevarla a otro monitor (debajo del lienzo).
+static int ExtWindowRows() { return 1 + (int)g.ui.extWindows.size(); }
 static void ExtWindowSection() {
-    ImGui::Spacing();
-    Section("Ventana externa");
-    bool on = g.ui.extOpen;
-    if (ImGui::Checkbox("Mostrar en otra ventana", &on)) {
-        g.ui.extOpen = on;
-        if (on && g.ui.extLayout.empty() && !g.ui.layouts.empty()) g.ui.extLayout = g.ui.layouts[0].name;
+    ImGui::TextDisabled("Ventanas virtuales");
+    ImGui::SameLine();
+    ImGui::BeginDisabled((int)g.ui.extWindows.size() >= plat::kExtWindows);
+    if (IconButton("nuevaVentana", ICON_ADD, "+", "Nueva ventana virtual con un layout")) {
+        ExtWindowConfig w;
+        const LayoutConfig* cur = CurrentLayout();
+        w.layout = cur ? cur->name : g.ui.layouts.empty() ? std::string() : g.ui.layouts[0].name;
+        g.ui.extWindows.push_back(w);
         MarkDirty();
     }
-    Tip("Abre una ventana con otro layout, para llevarla a otro monitor del ordenador (HDMI o DisplayPort). "
-        "Arrástrala a ese monitor y haz doble clic (o pulsa F) para ponerla a pantalla completa; Esc la devuelve a "
-        "ventana. El lienzo toma el tamaño de la ventana, también en monitores panorámicos. La salida SDI sigue "
-        "con el layout que tengas seleccionado.");
-    if (!g.ui.extOpen) return;
-    Field("Layout de la ventana");
-    ImGui::SetNextItemWidth(-1);
-    const bool found = std::any_of(g.ui.layouts.begin(), g.ui.layouts.end(),
-                                   [](const LayoutConfig& L) { return L.name == g.ui.extLayout; });
-    if (ImGui::BeginCombo("##extlayout", found ? g.ui.extLayout.c_str() : "Elegir layout...")) {
-        for (const LayoutConfig& L : g.ui.layouts)
-            if (ImGui::Selectable(L.name.c_str(), L.name == g.ui.extLayout)) { g.ui.extLayout = L.name; MarkDirty(); }
-        ImGui::EndCombo();
+    ImGui::EndDisabled();
+    Tip("Abre una ventana con el layout que elijas, para llevarla a otro monitor del ordenador (HDMI o DisplayPort). "
+        "Arrástrala a ese monitor y haz doble clic (o pulsa F) para ponerla a pantalla completa; Esc vuelve a ventana. "
+        "El lienzo toma el tamaño de la ventana. La salida SDI no cambia. Hasta 4 ventanas: cada una se compone en la "
+        "GPU, así que más ventanas son más trabajo.");
+    int del = -1;
+    for (int i = 0; i < (int)g.ui.extWindows.size(); ++i) {
+        ExtWindowConfig& w = g.ui.extWindows[i];
+        ImGui::PushID(i);
+        bool open = w.open;
+        if (ImGui::Checkbox("##abierta", &open)) { w.open = open; MarkDirty(); }
+        Tip("Abrir o cerrar esta ventana (se queda en la lista).");
+        ImGui::SameLine();
+        ImGui::Text("%d", i + 1);
+        ImGui::SameLine();
+        const float bw = ImGui::GetFrameHeight() * 2 + ImGui::GetStyle().ItemSpacing.x * 2;
+        ImGui::SetNextItemWidth(std::min(ImGui::GetContentRegionAvail().x - bw, 260 * g.dpi * kUiScale));
+        const bool found = std::any_of(g.ui.layouts.begin(), g.ui.layouts.end(), [&](const LayoutConfig& L) { return L.name == w.layout; });
+        if (ImGui::BeginCombo("##layout", found ? w.layout.c_str() : "Elegir layout...")) {
+            for (const LayoutConfig& L : g.ui.layouts)
+                if (ImGui::Selectable(L.name.c_str(), L.name == w.layout)) { w.layout = L.name; MarkDirty(); }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!g.extShown[i]);
+        if (IconButton("pantalla", ICON_FULL, "Completa", "Pantalla completa en el monitor donde esté la ventana (doble clic o F en la ventana)."))
+            plat::ExtWindowSetFullscreen(i, !plat::ExtWindowFullscreen(i));
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (IconButton("borrarVentana", ICON_DELETE, "Quitar", "Quitar esta ventana virtual")) del = i;
+        ImGui::PopID();
     }
-    int w = 0, h = 0;
-    plat::ExtWindowSize(w, h);
-    if (w > 0) Hint(("Lienzo " + std::to_string(w) + " × " + std::to_string(h) + (plat::ExtWindowFullscreen() ? " · pantalla completa" : "")).c_str());
-    if (ImGui::SmallButton(plat::ExtWindowFullscreen() ? "Salir de pantalla completa" : "Pantalla completa"))
-        plat::ExtWindowSetFullscreen(!plat::ExtWindowFullscreen());
-    Tip("Pantalla completa en el monitor donde esté la ventana.");
+    if (del >= 0) {
+        g.ui.extWindows.erase(g.ui.extWindows.begin() + del);
+        MarkDirty();
+    }
 }
 
 static void LeftPanel(std::vector<void*>& refs) {
     InputsPanel(refs);
     OutputSection();
-    ExtWindowSection();
 }
 
 // ============================================================ editor (centro)
@@ -1397,6 +1418,10 @@ static std::string LayerLabel(const LayerConfig& l) {
     if (l.cropMode && l.cropOn) s += " (recorte)";
     return s;
 }
+
+static void CopyLayer(const LayoutConfig& L, int idx);
+static void PasteClip(LayoutConfig& L);
+static void DuplicateLayer(LayoutConfig& L, int idx);
 
 static void EditorPanel(std::vector<void*>& refs) {
     void* srv = nullptr;
@@ -1411,7 +1436,7 @@ static void EditorPanel(std::vector<void*>& refs) {
     if (!srv || ow <= 0) return;
 
     ImVec2 avail = ImGui::GetContentRegionAvail();
-    avail.y = std::max(50.0f, avail.y - ImGui::GetFrameHeightWithSpacing());
+    avail.y = std::max(50.0f, avail.y - ImGui::GetFrameHeightWithSpacing() * (1 + ExtWindowRows()) - ImGui::GetStyle().ItemSpacing.y);
     float s = std::min(avail.x / ow, avail.y / oh);
     ImVec2 size(ow * s, oh * s);
     ImVec2 p0 = ImGui::GetCursorScreenPos();
@@ -1509,6 +1534,31 @@ static void EditorPanel(std::vector<void*>& refs) {
                 startMouse = m;
             }
         }
+        // botón derecho: la capa bajo el ratón (o ninguna) y su menú
+        if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+            g.selLayer = -1;
+            for (int i = (int)L->layers.size() - 1; i >= 0; --i)
+                if (edgeMask(L->layers[i]) == 16) { g.selLayer = i; break; }
+            ImGui::OpenPopup("##menuCapa");
+        }
+        if (ImGui::BeginPopup("##menuCapa")) {
+            const bool has = g.selLayer >= 0 && g.selLayer < (int)L->layers.size();
+            if (has) ImGui::TextDisabled("%s", LayerLabel(L->layers[g.selLayer]).c_str());
+            if (ImGui::MenuItem("Copiar", KEY_MOD "+C", false, has)) CopyLayer(*L, g.selLayer);
+            if (g.hasClip && ImGui::MenuItem("Pegar", KEY_MOD "+V")) PasteClip(*L);
+            if (ImGui::MenuItem("Duplicar", KEY_MOD "+D", false, has)) DuplicateLayer(*L, g.selLayer);
+            if (has && ImGui::MenuItem(L->layers[g.selLayer].hidden ? "Mostrar" : "Ocultar")) {
+                L->layers[g.selLayer].hidden = !L->layers[g.selLayer].hidden;
+                MarkDirty();
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Borrar", KEY_DEL, false, has)) {
+                L->layers.erase(L->layers.begin() + g.selLayer);
+                g.selLayer = -1;
+                MarkDirty();
+            }
+            ImGui::EndPopup();
+        }
         if (active && g.selLayer >= 0 && dragMode && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 1.0f)) {
             float dx = (m.x - startMouse.x) / size.x, dy = (m.y - startMouse.y) / size.y;
             float x0 = startCell[0], y0 = startCell[1], x1 = x0 + startCell[2], y1 = y0 + startCell[3];
@@ -1553,6 +1603,10 @@ static void EditorPanel(std::vector<void*>& refs) {
     }
     ImGui::SameLine(p0.x + size.x - ImGui::GetWindowPos().x - iw);
     ImGui::TextDisabled("%s", info.c_str());
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, ImGui::GetCursorScreenPos().y));
+    ImGui::BeginGroup();
+    ExtWindowSection();
+    ImGui::EndGroup();
 }
 
 // Recorte sobre la imagen de la entrada.
@@ -4783,6 +4837,7 @@ static void RunRenderChecks(SelfTest& st) {
         a.layouts[1].layers[0].scaleCustom = true;
         a.layouts[1].layers[0].custom.scaler = 1;
         a.layouts[1].layers[0].custom.sharpen = 0.15f;
+        a.extWindows = {{a.layouts[0].name, true}, {a.layouts[1].name, false}};
         std::string err2;
         bool ok = SaveConfig(p, a) && LoadConfig(p, b, err2);
         const ScalePreset* bu = ok ? FindScalePreset(b, "u1") : nullptr;
@@ -4790,9 +4845,11 @@ static void RunRenderChecks(SelfTest& st) {
         bool same = ok && b.layouts.size() == a.layouts.size() && b.templates.size() == a.templates.size() &&
                     !b.layouts[1].layers[0].cropLock && b.layouts[0].saved.size() == a.layouts[0].saved.size() &&
                     bu && bu->name == "Zoom foco B-Cam" && bu->s.scaler == 2 && std::fabs(bu->s.sharpen - 0.35f) < 1e-3f &&
-                    ba && ba->builtin && std::fabs(ba->s.sharpen - 0.25f) < 1e-3f && b.scalePresets.size() == a.scalePresets.size();
+                    ba && ba->builtin && std::fabs(ba->s.sharpen - 0.25f) < 1e-3f && b.scalePresets.size() == a.scalePresets.size() && b.extWindows.size() == 2 &&
+                    b.extWindows[0].layout == a.layouts[0].name && b.extWindows[0].open && !b.extWindows[1].open &&
+                    b.extWindows[1].layout == a.layouts[1].name;
         for (size_t i = 0; same && i < a.layouts.size(); ++i) same = SameLayers(a.layouts[i].layers, b.layouts[i].layers);
-        st.Check(same, ok ? "configuración: guardar y leer conserva layouts, plantillas, recortes y presets de escalado"
+        st.Check(same, ok ? "configuración: guardar y leer conserva layouts, plantillas, recortes, presets de escalado y ventanas virtuales"
                           : ("configuración: error al leer: " + err2).c_str());
     }
 
@@ -5117,10 +5174,23 @@ int RotatoMain(int argc, char** argv) {
         FalseColorEditor();
         // ventana externa: abrirla, cerrarla y componer su layout (no en la autoprueba)
         if (!st.log) {
-            if (g.ui.extOpen && !g.extShown) g.extShown = plat::ExtWindowOpen();
-            else if (!g.ui.extOpen && g.extShown) { plat::ExtWindowClose(); g.extShown = false; }
-            else if (g.extShown && !plat::ExtWindowIsOpen()) { g.extShown = false; g.ui.extOpen = false; MarkDirty(); }
-            if (g.extShown) RenderExtWindow();
+            for (int i = 0; i < plat::kExtWindows; ++i) {
+                const bool want = i < (int)g.ui.extWindows.size() && g.ui.extWindows[i].open;
+                const std::string title =
+                    want ? "Rotato · Ventana " + std::to_string(i + 1) + " · " + g.ui.extWindows[i].layout : std::string();
+                if (want && (!g.extShown[i] || title != g.extTitle[i])) {
+                    g.extShown[i] = plat::ExtWindowOpen(i, title.c_str());
+                    g.extTitle[i] = title;
+                } else if (!want && g.extShown[i]) {
+                    plat::ExtWindowClose(i);
+                    g.extShown[i] = false;
+                } else if (g.extShown[i] && !plat::ExtWindowIsOpen(i)) {  // cerrada desde la propia ventana
+                    g.extShown[i] = false;
+                    g.ui.extWindows[i].open = false;
+                    MarkDirty();
+                }
+                if (g.extShown[i]) RenderExtWindow(i);
+            }
         }
 
         ImGui::Render();
