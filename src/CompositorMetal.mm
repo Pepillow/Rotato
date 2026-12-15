@@ -392,7 +392,7 @@ void CompositorMetal::DrawScope(id<MTLCommandBuffer> cb, const LayerDraw& l, id<
     const ScopeDraw& sd = l.scope;
     if (sd.gridW <= 0 || sd.gridH <= 0 || sd.accW <= 0 || sd.accH <= 0) return;
     if ((int)accums_.size() <= k) accums_.resize(k + 1);
-    id<MTLTexture>& a = accums_[k];
+    __strong id<MTLTexture>& a = accums_[k];
     if (!a || (int)a.width != sd.accW || (int)a.height != sd.accH) {
         a = MakeTex(sd.accW, sd.accH, MTLPixelFormatRGBA16Float, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
         if (!a) return;
