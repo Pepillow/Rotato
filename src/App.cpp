@@ -3925,11 +3925,11 @@ static void RunRenderChecks(SelfTest& st) {
             // GP-Log y Protune Flat (HERO): bases 400 y 113, gris en L = 0,18 como en las LUTs de ese repositorio
             const double gq0 = FcEncode(kCurveGPLog, 800, 0.18), gt = FcEncode(kCurveProtune, 800, 0.18);
             const double topq = FcStopsAt(kCurveGPLog, 800, true, 1.0), topt = FcStopsAt(kCurveProtune, 800, true, 1.0);
-            snprintf(what, sizeof(what), "False Color: GoPro GP-Log gris en %.2f %% (LUT de GoPro: 49,04) y Protune Flat en %.1f %%; señal 100 %% a %+.2f y %+.2f Stops",
+            snprintf(what, sizeof(what), "False Color: GoPro GP-Log gris en %.2f %% (LUT de GoPro: 49,04) y Protune Flat en %.2f %% (los dos con +2 EV); señal 100 %% a %+.2f y %+.2f Stops",
                      gq0 * 100, gt * 100, topq, topt);
             st.Check(std::fabs(gq0 - 0.49043) < 1e-4 &&
-                         std::fabs(gt - std::log(0.18 * 112 + 1) / std::log(113.0)) < 1e-4 && std::fabs(topq - std::log2(399.0 / (std::pow(400.0, 0.49043) - 1.0))) < 0.01 &&
-                         std::fabs(topt - std::log2(1 / 0.18)) < 0.01,
+                         std::fabs(gt - 0.37975) < 2e-4 && std::fabs(topq - std::log2(399.0 / (std::pow(400.0, 0.49043) - 1.0))) < 0.01 &&
+                         std::fabs(topt - topq) < 0.01,
                      what);
         }
         const double g4 = FcEncode(kCurveLogC4, 800, 0.18), s3 = FcEncode(kCurveSLog3, 800, 0.18) * 1023;

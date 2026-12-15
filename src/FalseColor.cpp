@@ -164,11 +164,12 @@ const std::vector<FcCamera>& FcCameras(int c) {
             table[k].push_back({"Otra cámara", gen, {}, {}, nullptr, 0, 0, "Sin datos publicados de quemado: mídelo en la entrada."});
         // GoPro: la ISO es ganancia, la curva es la misma: no se elige EI.
         table[kCurveGPLog] = {{"", {}, {}, {}, nullptr, 0, 0,
-                               "Curva reconstruida por la comunidad, con el gris donde lo pone la LUT de GoPro a Rec 709 (señal "
-                               "49 %). La señal al 100 % está a +4,5 Stops del gris. El quemado no está publicado: mídelo."}};
+                               "Curva de GoPro (base 400), con el gris donde lo pone la LUT \"GP-Log_to_Rec.709\" (+2 EV, señal "
+                               "49 %, expuesto 2 Stops por debajo para ganar altas luces). La señal al 100 % está a +4,5 Stops del gris. El quemado no está publicado: mídelo."}};
         table[kCurveProtune] = {{"", {}, {}, {}, nullptr, 0, 0,
-                                 "Curva reconstruida por la comunidad (no la publica GoPro), con el gris donde lo ponen sus "
-                                 "transformadas (señal 64,6 %, sin confirmar con una LUT de GoPro). La señal al 100 % está a +2,5 Stops del gris. El quemado no está publicado: mídelo."}};
+                                 "Curva de GoPro (base 113), con el gris donde lo pone la LUT \"GoPro Protune Flat to Rec709 2EV\" (señal "
+                                 "38 %, expuesto 2 Stops por debajo para ganar altas luces). La señal al 100 % está a +4,5 Stops "
+                                 "del gris. El quemado no está publicado: mídelo."}};
         table[kCurveGPLog2] = {{"", {}, {}, {}, nullptr, 0, 0,
                                 "GP-Log2 llega como mucho a +4,3 Stops sobre el gris (señal 100 %); el quemado del sensor "
                                 "no está publicado: mídelo."}};
@@ -259,9 +260,10 @@ double FcDecode(int curve, int ei, double y) {
     // Rec 709, 0,409): señal 0,49043, L = 0,04483. El mismo cálculo con su LUT de GP-Log2 da 0,5415 (GoPro publica 0,5417).
     case kCurveGPLog:
         return (std::pow(400.0, y) - 1.0) / 399.0 * (0.18 / ((std::pow(400.0, 0.49043) - 1.0) / 399.0));
-    // Protune Flat: sin LUT de GoPro, el gris es L = 0,18, como en las transformadas de ese repositorio.
+    // Protune Flat: mismo sensor y la misma compensación de +2 EV que GP-Log (la LUT "GoPro Protune Flat to Rec709 2EV"
+    // que trae Rotato): gris en L = 0,04483, señal 0,3797. Sin compensar (LUT de GoPro WIDE_Flat_to_Rec709) sería L = 0,18.
     case kCurveProtune:
-        return (std::pow(113.0, y) - 1.0) / 112.0;
+        return (std::pow(113.0, y) - 1.0) / 112.0 * (0.18 / ((std::pow(400.0, 0.49043) - 1.0) / 399.0));
     case kCurveGPLog2:  // GoPro, "GP-Log2 & Logarithmic Exposure": L = (600^v - 1) / 599, gris del 18 % en L = 0,0517
         return (std::pow(600.0, y) - 1.0) / 599.0 * (0.18 / 0.0517);
     case kCurveFLog2:  // Fujifilm, "F-Log2 Data Sheet" (F-Log2 C usa la misma curva con otro gamut)
