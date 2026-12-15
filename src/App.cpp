@@ -4458,6 +4458,16 @@ static void BuildFonts(float dpi) {
     fc.RasterizerDensity = plat::FontRasterScale();  // nítidas en pantallas Retina
     static const ImWchar ranges[] = {0x0020, 0x00FF, 0x2010, 0x2027, 0x2190, 0x2193, 0};  // latín, guiones, flechas
     const plat::Fonts f = plat::SystemFonts();
+    static bool scopeFont = false;  // la misma fuente para los números de las retículas de los scopes
+    if (!scopeFont && !f.regular.empty())
+        if (FILE* ff = plat::OpenFile(f.regular, "rb")) {
+            std::vector<unsigned char> ttf;
+            unsigned char buf[65536];
+            size_t r;
+            while ((r = fread(buf, 1, sizeof(buf), ff)) > 0) ttf.insert(ttf.end(), buf, buf + r);
+            fclose(ff);
+            scopeFont = ScopeSetFont(ttf);
+        }
     if (!f.regular.empty()) {
         io.Fonts->AddFontFromFileTTF(f.regular.c_str(), 16.0f * kUiScale * dpi, &fc, ranges);
         // Iconos del sistema, fundidos con la fuente normal (en Windows, Segoe Fluent Icons o MDL2)

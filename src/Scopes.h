@@ -34,3 +34,5 @@ float ScopeGain(const ScopeConfig& s, int accW, int accH, int points);
 float ScopeBrightness(const ScopeConfig& s);
 // Tamaño de la letra de los números de la retícula y de las marcas para un scope de W x H
 int ScopeFontScale(int W, int H);
+// Fuente (TTF) para los números de las retículas; sin ella, letra de píxeles. Devuelve false si no se puede leer.
+bool ScopeSetFont(const std::vector<unsigned char>& ttf);

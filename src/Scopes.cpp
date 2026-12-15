@@ -8,8 +8,23 @@
 
 #include "FalseColor.h"
 
+// Letra de las retículas: la misma fuente que la interfaz, con el rasterizador de ImGui (stb_truetype, en privado)
+#define STBTT_STATIC
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "imstb_truetype.h"
+
 namespace {
 const float kPi = 3.14159265358979f;
+
+struct ScopeFont {
+    std::vector<unsigned char> data;
+    stbtt_fontinfo info;
+    bool ok = false;
+};
+ScopeFont& Font() {
+    static ScopeFont f;
+    return f;
+}
 
 // Señal (0..1 = 0..100 IRE, niveles de vídeo) a altura en códigos de 10 bits, normalizada 0..1 (0 = código 0)
 inline float Cy(float v) { return (64.0f + 876.0f * v) / 1023.0f; }
@@ -108,8 +123,35 @@ struct Canvas {
             Line(cx + r * std::cos(a0), cy - r * std::sin(a0), cx + r * std::cos(a1), cy - r * std::sin(a1), c, th);
         }
     }
-    // texto con letra de 5x7 a escala 's'; ancla: x,y = esquina superior izquierda
+    // texto a escala 's' (la altura de un número es de unos 7 s píxeles); ancla: x,y = esquina superior izquierda. Con
+    // la fuente de la interfaz si está cargada; si no, con la letra de píxeles de 5x7.
+    static float FontPx(int s) { return s * 9.5f; }
     void Text(int x, int y, const char* t, int s, const float* c) {
+        ScopeFont& F = Font();
+        if (F.ok) {
+            const float sc = stbtt_ScaleForPixelHeight(&F.info, FontPx(s));
+            int asc, desc, gap;
+            stbtt_GetFontVMetrics(&F.info, &asc, &desc, &gap);
+            const float base = y + 7.0f * s;  // la línea de base, como en la letra de píxeles (altura de 7)
+            float pen = (float)x;
+            for (; *t; ++t) {
+                int adv, lsb;
+                stbtt_GetCodepointHMetrics(&F.info, (unsigned char)*t, &adv, &lsb);
+                int x0, y0, x1, y1;
+                stbtt_GetCodepointBitmapBox(&F.info, (unsigned char)*t, sc, sc, &x0, &y0, &x1, &y1);
+                const int gw = x1 - x0, gh = y1 - y0;
+                if (gw > 0 && gh > 0) {
+                    std::vector<unsigned char> bm((size_t)gw * gh);
+                    stbtt_MakeCodepointBitmap(&F.info, bm.data(), gw, gh, gw, sc, sc, (unsigned char)*t);
+                    const int ox = (int)std::lround(pen) + x0, oy = (int)std::lround(base) + y0;
+                    for (int yy = 0; yy < gh; ++yy)
+                        for (int xx = 0; xx < gw; ++xx)
+                            if (bm[(size_t)yy * gw + xx]) Add(ox + xx, oy + yy, c, bm[(size_t)yy * gw + xx] / 255.0f);
+                }
+                pen += adv * sc;
+            }
+            return;
+        }
         for (; *t; ++t, x += s * 6) {
             const uint8_t* gl = Glyph(*t);
             for (int r = 0; r < 7; ++r)
@@ -119,7 +161,18 @@ struct Canvas {
                             for (int b = 0; b < s; ++b) Add(x + col * s + b, y + r * s + a, c, 1.0f);
         }
     }
-    static int TextW(const char* t, int s) { return (int)strlen(t) * s * 6 - s; }
+    int TextW(const char* t, int s) const {
+        ScopeFont& F = Font();
+        if (!F.ok) return (int)strlen(t) * s * 6 - s;
+        const float sc = stbtt_ScaleForPixelHeight(&F.info, FontPx(s));
+        float w = 0;
+        for (; *t; ++t) {
+            int adv, lsb;
+            stbtt_GetCodepointHMetrics(&F.info, (unsigned char)*t, &adv, &lsb);
+            w += adv * sc;
+        }
+        return (int)std::lround(w);
+    }
     std::vector<uint8_t> R210() const {
         const int rb = ((W + 63) / 64) * 256;
         std::vector<uint8_t> out((size_t)rb * H, 0);
@@ -154,6 +207,13 @@ const float kD65[2] = {0.3127f, 0.3290f};
 }  // namespace
 
 int ScopeFontScale(int W, int H) { return FontScaleOf(W, H); }
+
+bool ScopeSetFont(const std::vector<unsigned char>& ttf) {
+    ScopeFont& F = Font();
+    F.data = ttf;
+    F.ok = !F.data.empty() && stbtt_InitFont(&F.info, F.data.data(), stbtt_GetFontOffsetForIndex(F.data.data(), 0)) != 0;
+    return F.ok;
+}
 
 const char* ScopeTypeName(int type) {
     static const char* n[] = {"Waveform", "Vectorscopio", "Sat/Lum", "Channel Plot", "Sand Clock", "CIE"};
@@ -417,7 +477,7 @@ std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s0, const InputConfig*
                 const Tick& t = ticks[i];
                 const float y = Y(1 - t.pos);
                 cv.HLine(y, px0, px0 + pw, t.strong ? strong : line);
-                if (r[i] == 2) cv.Text((int)px0 - fs * 3 - Canvas::TextW(t.t.c_str(), fs), (int)(y - fs * 3.5f), t.t.c_str(), fs, text);
+                if (r[i] == 2) cv.Text((int)px0 - fs * 3 - cv.TextW(t.t.c_str(), fs), (int)(y - fs * 3.5f), t.t.c_str(), fs, text);
             }
             if (s.mode >= 2) {  // tres partes
                 cv.VLine(X(1 / 3.0f), py0, py0 + ph, strong);
@@ -425,20 +485,20 @@ std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s0, const InputConfig*
                 const char* names[2][3] = {{"Y", "CB", "CR"}, {"R", "G", "B"}};
                 for (int k = 0; k < 3; ++k) {
                     const char* t = names[s.mode == 3 ? 1 : 0][k];
-                    cv.Text((int)(X((k + 0.5f) / 3.0f) - Canvas::TextW(t, fs) / 2), (int)py0 + fs, t, fs, text);
+                    cv.Text((int)(X((k + 0.5f) / 3.0f) - cv.TextW(t, fs) / 2), (int)py0 + fs, t, fs, text);
                 }
             }
             cv.Rect(px0, py0, px0 + pw, py0 + ph, line);
             break;
         }
         case kScopeSatLum: {
-            const std::vector<int> r = place([&](float p) { return X(p); }, Canvas::TextW("1000", fs) + fs * 4.0f);
+            const std::vector<int> r = place([&](float p) { return X(p); }, cv.TextW("1000", fs) + fs * 4.0f);
             for (size_t i = 0; i < ticks.size(); ++i) {
                 if (!r[i]) continue;
                 const Tick& t = ticks[i];
                 const float x = X(t.pos);
                 cv.VLine(x, py0, py0 + ph, t.strong ? strong : line);
-                const int tw = Canvas::TextW(t.t.c_str(), fs);
+                const int tw = cv.TextW(t.t.c_str(), fs);
                 if (r[i] == 2) cv.Text((int)(x - tw / 2), (int)(py0 + ph + fs * 3), t.t.c_str(), fs, text);
             }
             for (int k = 0; k <= 4; ++k) {
@@ -446,7 +506,7 @@ std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s0, const InputConfig*
                 cv.HLine(y, px0, px0 + pw, k == 0 || k == 4 ? strong : line);
                 if (k % 2 == 0) {
                     const std::string t = std::to_string(k * 25);
-                    cv.Text((int)px0 - fs * 3 - Canvas::TextW(t.c_str(), fs), (int)(y - fs * 3.5f), t.c_str(), fs, text);
+                    cv.Text((int)px0 - fs * 3 - cv.TextW(t.c_str(), fs), (int)(y - fs * 3.5f), t.c_str(), fs, text);
                 }
             }
             break;
@@ -454,8 +514,20 @@ std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s0, const InputConfig*
         case kScopeVector: {
             cv.Clip(px0, py0, px0 + pw, py0 + ph);
             const float cx = X(0.5f), cy = Y(0.5f), R = 0.45f * s.zoom * pw;
-            cv.Circle(cx, cy, R, strong);
-            cv.Circle(cx, cy, R * 0.5f, line);
+            for (int k = 1; k <= 3; ++k) cv.Circle(cx, cy, R * k / 4.0f, line, 0.8f);  // anillos al 25, 50 y 75 %
+            {   // aro exterior con el color de cada tono (el ángulo de cada tono, como en el modo HSL)
+                const int n = std::max(90, (int)(R * 1.2f));
+                for (int i = 0; i < n; ++i) {
+                    const float a0 = 2 * kPi * i / n, a1 = 2 * kPi * (i + 1) / n;
+                    float hue = std::fmod((a0 + a1) * 0.5f * 180.0f / kPi - 103.0f + 720.0f, 360.0f) / 60.0f;
+                    const float xh = 1 - std::fabs(std::fmod(hue, 2.0f) - 1);
+                    float rgb[3] = {0, 0, 0};
+                    const int hi = (int)hue % 6;
+                    const float tab[6][3] = {{1, xh, 0}, {xh, 1, 0}, {0, 1, xh}, {0, xh, 1}, {xh, 0, 1}, {1, 0, xh}};
+                    for (int q = 0; q < 3; ++q) rgb[q] = 0.25f + 0.6f * tab[hi][q];
+                    cv.Line(cx + R * std::cos(a0), cy - R * std::sin(a0), cx + R * std::cos(a1), cy - R * std::sin(a1), rgb, 2.5f);
+                }
+            }
             cv.HLine(cy, cx - R, cx + R, line);
             cv.VLine(cx, cy - R, cy + R, line);
             if (s.skin) {  // línea de piel: 123° (eje I)
@@ -483,6 +555,7 @@ std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s0, const InputConfig*
                 const float bx = X(u), by = Y(v), b = std::max(3.0f, pw * 0.025f);
                 const float bc[3] = {0.35f + 0.5f * cols[k][0], 0.35f + 0.5f * cols[k][1], 0.35f + 0.5f * cols[k][2]};
                 cv.Rect(bx - b, by - b, bx + b, by + b, bc);
+                cv.Rect(bx - b * 0.4f, by - b * 0.4f, bx + b * 0.4f, by + b * 0.4f, bc);  // caja interior: el punto exacto
                 const float dx = bx - cx, dy = by - cy, d = std::max(1.0f, std::sqrt(dx * dx + dy * dy));
                 if (bx > px0 && bx < px0 + pw && by > py0 && by < py0 + ph)
                     labs.push_back({(int)(bx - dx / d * b * 2.8f - fs * 2.5f), (int)(by - dy / d * b * 2.8f - fs * 3.5f), names[k],
@@ -504,7 +577,7 @@ std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s0, const InputConfig*
                     else cv.HLine(Y(1 - p), px0, px0 + pw, t == 0.5f ? line : strong);
                 }
             if (m < 3) cv.Line(X(Cy(0)), Y(1 - Cy(0)), X(Cy(1)), Y(1 - Cy(1)), line);  // neutros (R=G, Y=Cb...)
-            cv.Text((int)(px0 + pw - Canvas::TextW(nm[ax[m][0]], fs) - fs * 2), (int)(py0 + ph - fs * 9), nm[ax[m][0]], fs, text);
+            cv.Text((int)(px0 + pw - cv.TextW(nm[ax[m][0]], fs) - fs * 2), (int)(py0 + ph - fs * 9), nm[ax[m][0]], fs, text);
             cv.Text((int)px0 + fs * 2, (int)py0 + fs * 2, nm[ax[m][1]], fs, text);
             cv.Rect(px0, py0, px0 + pw, py0 + ph, line);
             break;
@@ -576,11 +649,11 @@ std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s0, const InputConfig*
                 float a0, a1;
                 if (k <= 8 && (k % 2 == 0 || pw > fs * 160)) {
                     P(k / 10.0f, 0, a0, a1);
-                    cv.Text((int)(a0 - Canvas::TextW(t, fs) / 2), (int)(py0 + ph + fs * 3), t, fs, text);
+                    cv.Text((int)(a0 - cv.TextW(t, fs) / 2), (int)(py0 + ph + fs * 3), t, fs, text);
                 }
                 if (k % 2 == 0 || ph > fs * 160) {
                     P(0, k / 10.0f, a0, a1);
-                    cv.Text((int)px0 - fs * 3 - Canvas::TextW(t, fs), (int)(a1 - fs * 3.5f), t, fs, text);
+                    cv.Text((int)px0 - fs * 3 - cv.TextW(t, fs), (int)(a1 - fs * 3.5f), t, fs, text);
                 }
             }
             break;

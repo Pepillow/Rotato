@@ -465,10 +465,10 @@ inline bool ScopeMap(float3 c, int ch, float x0, thread float2& m, thread float3
         float val;
         if (mode == 2) {
             val = ch == 0 ? ScCy(y) : ScCc(ch == 1 ? cb : cr);
-            col = ch == 0 ? float3(1, 1, 1) : (ch == 1 ? float3(0.4, 0.5, 1.0) : float3(1.0, 0.4, 0.4));
+            col = ch == 0 ? float3(1, 1, 1) : (ch == 1 ? float3(0.3, 0.6, 1.0) : float3(1.0, 0.4, 0.3));
         } else {
             val = ScCy(ch == 0 ? c.r : (ch == 1 ? c.g : c.b));
-            col = ch == 0 ? float3(1.0, 0.3, 0.3) : (ch == 1 ? float3(0.3, 1.0, 0.3) : float3(0.4, 0.5, 1.0));
+            col = ch == 0 ? float3(1.0, 0.38, 0.22) : (ch == 1 ? float3(0.3, 1.0, 0.38) : float3(0.25, 0.62, 1.0));
         }
         m = float2(mode == 1 ? x0 : (ch + x0) / 3.0, 1.0 - val);
         return true;
@@ -593,6 +593,16 @@ inline int ScPeakValue(float h, constant ScopeCB& k) {
     return (int)round(code);
 }
 
+inline float3 ScAcc(texture2d<float, access::read> acc, int2 q, constant ScopeCB& k) {
+    return acc.read(uint2(clamp(q, int2(0, 0), int2(k.acc.xy) - 1))).rgb;
+}
+inline float3 ScAccLin(texture2d<float, access::read> acc, float2 p, constant ScopeCB& k) {
+    p -= 0.5;
+    int2 i = int2(floor(p));
+    float2 f = p - floor(p);
+    return mix(mix(ScAcc(acc, i, k), ScAcc(acc, i + int2(1, 0), k), f.x), mix(ScAcc(acc, i + int2(0, 1), k), ScAcc(acc, i + int2(1, 1), k), f.x), f.y);
+}
+
 fragment float4 PSScopeShow(VOut in [[stage_in]], texture2d<float, access::read> acc [[texture(0)]],
                             texture2d<float, access::read> over [[texture(1)]], texture2d<float, access::read> peak [[texture(2)]],
                             constant ScopeCB& k [[buffer(0)]]) {
@@ -608,15 +618,20 @@ fragment float4 PSScopeShow(VOut in [[stage_in]], texture2d<float, access::read>
     float3 tr = float3(0, 0, 0);
     if (all(u >= 0.0) && all(u < 1.0)) {
         float2 a0 = u * k.acc.xy;
-        float2 fp = max(float2(1, 1), k.acc.xy / k.plot.zw);
-        int2 n = min(int2(ceil(fp)), int2(4, 4));
-        float3 sum = float3(0, 0, 0);
-        for (int y = 0; y < n.y; ++y)
-            for (int x = 0; x < n.x; ++x) {
-                int2 q = min(int2(a0 + float2(x, y) * fp / float2(n)), int2(k.acc.xy) - 1);
-                sum += acc.read(uint2(q)).rgb;
-            }
-        tr = (1.0 - exp(-sum / float(n.x * n.y) * k.acc.z)) * k.ex.x;
+        float2 fp = k.acc.xy / k.plot.zw;
+        float3 sum;
+        if (fp.x > 1.01 || fp.y > 1.01) {
+            int2 n = min(int2(ceil(max(fp, float2(1, 1)))), int2(4, 4));
+            sum = float3(0, 0, 0);
+            for (int y = 0; y < n.y; ++y)
+                for (int x = 0; x < n.x; ++x) sum += ScAcc(acc, int2(a0 + float2(x, y) * max(fp, float2(1, 1)) / float2(n)), k);
+            sum /= float(n.x * n.y);
+        } else {
+            sum = 0.5 * ScAccLin(acc, a0, k) + 0.125 * (ScAccLin(acc, a0 + float2(0.7, 0.7), k) + ScAccLin(acc, a0 + float2(-0.7, 0.7), k) +
+                                                        ScAccLin(acc, a0 + float2(0.7, -0.7), k) + ScAccLin(acc, a0 + float2(-0.7, -0.7), k));
+        }
+        float3 t = 1.0 - exp(-sum * k.acc.z);
+        tr = 1.0 - pow(saturate(1.0 - t), float3(k.ex.x));
     }
     float3 ov = k.opt.w > 0.5 ? over.read(uint2(clamp(int2(lp), int2(0, 0), int2(over.get_width(), over.get_height()) - 1))).rgb * k.ex.y
                               : float3(0, 0, 0);

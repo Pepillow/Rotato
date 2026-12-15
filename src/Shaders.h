@@ -505,10 +505,10 @@ bool ScopeMap(float3 c, int ch, float x0, out float2 m, out float3 col) {
         float val;
         if (mode == 2) {
             val = ch == 0 ? ScCy(y) : ScCc(ch == 1 ? cb : cr);
-            col = ch == 0 ? float3(1, 1, 1) : (ch == 1 ? float3(0.4, 0.5, 1.0) : float3(1.0, 0.4, 0.4));
+            col = ch == 0 ? float3(1, 1, 1) : (ch == 1 ? float3(0.3, 0.6, 1.0) : float3(1.0, 0.4, 0.3));
         } else {
             val = ScCy(ch == 0 ? c.r : (ch == 1 ? c.g : c.b));
-            col = ch == 0 ? float3(1.0, 0.3, 0.3) : (ch == 1 ? float3(0.3, 1.0, 0.3) : float3(0.4, 0.5, 1.0));
+            col = ch == 0 ? float3(1.0, 0.38, 0.22) : (ch == 1 ? float3(0.3, 1.0, 0.38) : float3(0.25, 0.62, 1.0));
         }
         m = float2(mode == 1 ? x0 : (ch + x0) / 3.0, 1.0 - val);
         return true;
@@ -634,6 +634,14 @@ int ScPeakValue(float h) {
     return (int)round(code);
 }
 
+float3 ScAcc(int2 q) { return gScTex.Load(int3(clamp(q, int2(0, 0), int2(gScAcc.xy) - 1), 0)).rgb; }
+float3 ScAccLin(float2 p) {  // interpolación bilineal de la acumulación (p en texels, centro en +0,5)
+    p -= 0.5;
+    int2 i = int2(floor(p));
+    float2 f = p - floor(p);
+    return lerp(lerp(ScAcc(i), ScAcc(i + int2(1, 0)), f.x), lerp(ScAcc(i + int2(0, 1)), ScAcc(i + int2(1, 1)), f.x), f.y);
+}
+
 float4 PSScopeShow(float4 pos : SV_Position) : SV_Target {
     // de la salida al scope sin girar (como PSLayer); el gráfico y la retícula van en esas coordenadas
     float2 d = (pos.xy - gScOpt.yz) / gScLoc.zw;
@@ -647,17 +655,22 @@ float4 PSScopeShow(float4 pos : SV_Position) : SV_Target {
     float2 u = (lp - gScPlot.xy) / gScPlot.zw;
     float3 tr = float3(0, 0, 0);
     if (all(u >= 0.0) && all(u < 1.0)) {
-        // la acumulación bajo este píxel (media de un bloque de hasta 4 x 4 si el gráfico es más pequeño)
         float2 a0 = u * gScAcc.xy;
-        float2 fp = max(float2(1, 1), gScAcc.xy / gScPlot.zw);
-        int2 n = min(int2(ceil(fp)), int2(4, 4));
-        float3 sum = float3(0, 0, 0);
-        for (int y = 0; y < n.y; ++y)
-            for (int x = 0; x < n.x; ++x) {
-                int2 q = min(int2(a0 + float2(x, y) * fp / n), int2(gScAcc.xy) - 1);
-                sum += gScTex.Load(int3(q, 0)).rgb;
-            }
-        tr = (1.0 - exp(-sum / (n.x * n.y) * gScAcc.z)) * gScEx.x;
+        float2 fp = gScAcc.xy / gScPlot.zw;
+        float3 sum;
+        if (fp.x > 1.01 || fp.y > 1.01) {  // gráfico más pequeño que la acumulación: media del bloque (hasta 4 x 4)
+            int2 n = min(int2(ceil(max(fp, float2(1, 1)))), int2(4, 4));
+            sum = float3(0, 0, 0);
+            for (int y = 0; y < n.y; ++y)
+                for (int x = 0; x < n.x; ++x) sum += ScAcc(int2(a0 + float2(x, y) * max(fp, float2(1, 1)) / n));
+            sum /= n.x * n.y;
+        } else {  // más grande: interpolada y un poco suavizada (traza continua, sin celdas)
+            sum = 0.5 * ScAccLin(a0) + 0.125 * (ScAccLin(a0 + float2(0.7, 0.7)) + ScAccLin(a0 + float2(-0.7, 0.7)) +
+                                                ScAccLin(a0 + float2(0.7, -0.7)) + ScAccLin(a0 + float2(-0.7, -0.7)));
+        }
+        // brillo: 1 - e^(-densidad) y la intensidad como una curva que sube sin quemar en blanco plano
+        float3 t = 1.0 - exp(-sum * gScAcc.z);
+        tr = 1.0 - pow(saturate(1.0 - t), gScEx.x);
     }
     float3 ov = gScOpt.w > 0.5 ? gScOver.Load(int3(int2(lp), 0)).rgb * gScEx.y : float3(0, 0, 0);
     if (gScPk.x > 0.5) {  // marcas de máximo y mínimo de cada canal, con su valor
