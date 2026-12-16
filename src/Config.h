@@ -109,6 +109,7 @@ struct ScopeConfig {
     bool rotate = true;       // gira con su capa (monitor girado)
     bool peaks = true;        // Waveform: marcas de máximo y mínimo de cada canal, con su valor
     int zone = 0;             // vectorscopio: 0 toda la imagen, 1 bajas, 2 medias, 3 altas (por tercios de luminancia)
+    int cieCheck = 1;         // CIE: en magenta lo que cae fuera de 0 nada, 1 Rec 709, 2 P3, 3 Rec 2020
 };
 bool SameScope(const ScopeConfig& a, const ScopeConfig& b);
 
@@ -144,8 +145,8 @@ struct LayerConfig {
     float rel[4] = {0, 0, -1, -1};
     bool hidden = false;           // capa deshabilitada (no se dibuja, pero no se borra); en una capa con subcapas, solo su imagen
     ScopeConfig scope;             // kind == 2
-    bool scopeHiRes = false;       // sus scopes (o este, si es una capa de scope) a resolución completa
-    bool gamut = false;            // aviso de fuera de gamut: rayas sobre lo que se sale de 0-100 %
+    bool scopeHiRes = true;        // sus scopes (o este, si es una capa de scope) a resolución completa
+    bool gamut = false;            // aviso fuera de rango: rayas sobre lo que se sale de 0-100 %
     std::vector<float> pins;       // marcadores fijos: pares u v en la imagen de la entrada (0..1), hasta 8
 };
 
@@ -248,7 +249,7 @@ struct LayerPlacement {
 // Devuelve true si ha cambiado algo.
 bool SyncSubLayers(LayoutConfig& L);
 // Reparte las capas por el lienzo en una rejilla (1, 2 lado a lado, 3 en columnas, 2x2, 3x2, 3x3...), en el orden
-// del vector, de izquierda a derecha y de arriba abajo. Con las capas giradas (monitor vertical), en vertical.
+// de la lista (de la de delante a la del fondo), de izquierda a derecha y de arriba abajo. Con las capas giradas (monitor vertical), en vertical.
 void TileLayers(LayoutConfig& L);
 // Índice de la capa con este id (-1 si no está).
 int LayerIndexById(const std::vector<LayerConfig>& layers, int id);

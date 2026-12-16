@@ -189,6 +189,23 @@ struct Canvas {
 };
 
 int FontScaleOf(int W, int H) { return std::max(1, (int)std::lround(std::min(W * 0.6f, (float)H) / 230.0f)); }
+}  // namespace
+
+void ScopeDrawText(std::vector<float>& rgb, int W, int H, int x, int y, const char* t, int s, const float c[3]) {
+    Canvas cv(1, 1);
+    cv.W = W;
+    cv.H = H;
+    cv.rgb.swap(rgb);
+    cv.NoClip();
+    cv.Text(x, y, t, s, c);
+    cv.rgb.swap(rgb);
+}
+int ScopeTextWidth(const char* t, int s) {
+    Canvas cv(1, 1);
+    return cv.TextW(t, s);
+}
+
+namespace {
 
 // Lugar espectral CIE 1931 (2°), de 380 a 700 nm
 const float kLocus[][2] = {
@@ -366,7 +383,7 @@ bool ScopeMap(const ScopeConfig& s, const float* c, int ch, float x0, float& u, 
             float m[9];
             ScopeRgbToXyz(s.mode, m);
             float l[3];
-            for (int k = 0; k < 3; ++k) l[k] = std::pow(std::max(c[k], 0.0f), 2.4f);
+            for (int k = 0; k < 3; ++k) l[k] = std::copysign(std::pow(std::fabs(c[k]), 2.4f), c[k]);  // con signo, como la GPU
             const float X = m[0] * l[0] + m[1] * l[1] + m[2] * l[2], Y = m[3] * l[0] + m[4] * l[1] + m[5] * l[2],
                         Z = m[6] * l[0] + m[7] * l[1] + m[8] * l[2];
             const float sum = X + Y + Z;
@@ -384,7 +401,8 @@ float ScopeGain(const ScopeConfig&, int accW, int accH, int points) {
     return 0.6f * (float)accW * (float)accH / (float)std::max(points, 1);
 }
 
-float ScopeBrightness(const ScopeConfig& s) { return std::pow(3.0f, 2.0f * (s.intensity - 0.5f)); }
+// Fija (la antigua intensidad 0): más brillo empasta la zona densa y se pierde el detalle de la traza.
+float ScopeBrightness(const ScopeConfig&) { return 1.0f / 3.0f; }
 
 std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s0, const InputConfig* curveIn, int W, int H) {
     ScopeConfig s = s0;
@@ -535,7 +553,8 @@ std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s0, const InputConfig*
                 const float sk[3] = {0.85f, 0.55f, 0.35f};
                 cv.Line(cx, cy, cx + R * 1.05f * std::cos(a), cy - R * 1.05f * std::sin(a), sk, 1.5f);
             }
-            const float amp = s.boxes75 ? 0.75f : 1.0f;
+            // YUV: barras al 75 %, como los programas de color; en HSL, al 75 % y al 100 % caen igual (en el borde)
+            const float amp = s.mode == 0 ? 0.75f : 1.0f;
             struct Lab { int x, y; const char* t; float c[3]; };
             std::vector<Lab> labs;
             const float cols[6][3] = {{1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 1, 1}, {0, 0, 1}, {1, 0, 1}};

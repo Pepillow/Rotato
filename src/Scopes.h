@@ -28,7 +28,7 @@ void ScopeRgbToXyz(int space, float m[9]);
 // Retícula con números a W x H, en r210 (como FcLegendImage). 'curveIn': entrada con curva log para la escala en
 // Stops (nullptr = sin Stops).
 std::vector<uint8_t> ScopeOverlayImage(const ScopeConfig& s, const InputConfig* curveIn, int W, int H);
-// Ganancia de la traza: brillo = (1 - exp(-cuenta * ganancia)) * ScopeBrightness. La intensidad sube el brillo de
+// Ganancia de la traza: brillo = (1 - exp(-cuenta * ganancia)) * ScopeBrightness (fijo). Antes, la intensidad subía el brillo de
 // toda la traza por igual (sin despertar antes los puntos sueltos).
 float ScopeGain(const ScopeConfig& s, int accW, int accH, int points);
 float ScopeBrightness(const ScopeConfig& s);
@@ -36,3 +36,7 @@ float ScopeBrightness(const ScopeConfig& s);
 int ScopeFontScale(int W, int H);
 // Fuente (TTF) para los números de las retículas; sin ella, letra de píxeles. Devuelve false si no se puede leer.
 bool ScopeSetFont(const std::vector<unsigned char>& ttf);
+// Texto con la letra de los scopes sobre una imagen RGB (W x H x 3, 0..1), para la leyenda del False Color. 's' es el
+// tamaño (el de ScopeFontScale); 'y' es la parte de arriba de las cifras (alto 7 * s).
+void ScopeDrawText(std::vector<float>& rgb, int W, int H, int x, int y, const char* t, int s, const float c[3]);
+int ScopeTextWidth(const char* t, int s);

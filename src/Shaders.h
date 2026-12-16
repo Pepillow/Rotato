@@ -492,6 +492,20 @@ float ScHue(float3 c, float d, float mx) {
     return h;
 }
 
+
+// CIE: ¿cae (x, y) fuera del triángulo de 'target' (1 Rec 709, 2 P3, 3 Rec 2020)? Con un margen para el ruido.
+bool ScOutsideGamut(float2 p, int target) {
+    float2 r = target == 1 ? float2(0.640, 0.330) : target == 2 ? float2(0.680, 0.320) : float2(0.708, 0.292);
+    float2 g = target == 1 ? float2(0.300, 0.600) : target == 2 ? float2(0.265, 0.690) : float2(0.170, 0.797);
+    float2 b = target == 1 ? float2(0.150, 0.060) : target == 2 ? float2(0.150, 0.060) : float2(0.131, 0.046);
+    float2 v[3] = {r, g, b};
+    for (int k = 0; k < 3; ++k) {
+        float2 a = v[k], e = v[(k + 1) % 3] - a, n = normalize(float2(e.y, -e.x));
+        if (dot(p - a, n) > 0.003) return true;  // el triángulo va en sentido antihorario: fuera, a la derecha de cada lado
+    }
+    return false;
+}
+
 // Dónde cae (u, v en 0..1) el canal ch del color c en la columna x0, y con qué color suma. false = no se dibuja.
 bool ScopeMap(float3 c, int ch, float x0, out float2 m, out float3 col) {
     int type = gScCfg.x, mode = gScCfg.y;
@@ -535,12 +549,15 @@ bool ScopeMap(float3 c, int ch, float x0, out float2 m, out float3 col) {
         m = float2((256.0 + X * 230.0) / 512.0, ch == 0 ? (512.0 - Y * 230.0) / 1024.0 : (512.0 + Y * 230.0) / 1024.0);
         return true;
     }
-    if (type == 5) {  // CIE
-        float3 l = pow(max(c, 0.0), 2.4);
+    if (type == 5) {  // CIE (con signo: un canal negativo cae fuera del triángulo de la señal)
+        float3 l = sign(c) * pow(abs(c), 2.4);
         float X = dot(gScM0.xyz, l), Y = dot(gScM1.xyz, l), Z = dot(gScM2.xyz, l);
         float sum = X + Y + Z;
         if (sum <= 1e-5) return false;
-        m = float2(X / sum / 0.8, 1.0 - Y / sum / 0.9);
+        float2 xy = float2(X / sum, Y / sum);
+        m = float2(xy.x / 0.8, 1.0 - xy.y / 0.9);
+        int target = (int)gScM0.w;  // fuera del espacio elegido: en magenta
+        if (target > 0 && ScOutsideGamut(xy, target)) col = float3(1.0, 0.25, 1.0);
         return true;
     }
     return false;
@@ -701,7 +718,7 @@ float4 PSScopeShow(float4 pos : SV_Position) : SV_Target {
     return float4(c, a);
 }
 
-// ---------------------------------------------------------------- aviso de fuera de gamut
+// ---------------------------------------------------------------- aviso fuera de rango
 // Rayas sobre lo que se sale de 0-100 % (códigos 64-940): magenta por encima, azul por debajo.
 Texture2D<float4> gGamSrc : register(t0);
 float4 PSGamut(float4 pos : SV_Position) : SV_Target {

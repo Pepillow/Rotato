@@ -455,6 +455,7 @@ void CompositorMetal::DrawScope(id<MTLCommandBuffer> cb, const LayerDraw& l, id<
     id<MTLTexture> over = sd.overlay >= 0 && HasInput(sd.overlay) ? inputs_[sd.overlay].rgb : nil;
     c.opt[0] = sd.zoom; c.opt[1] = l.dest[0]; c.opt[2] = l.dest[1]; c.opt[3] = over ? 1.0f : 0.0f;
     for (int q = 0; q < 3; ++q) { c.m0[q] = sd.xyz[q]; c.m1[q] = sd.xyz[3 + q]; c.m2[q] = sd.xyz[6 + q]; }
+    c.m0[3] = (float)sd.cieCheck;
     c.ex[0] = sd.bright; c.ex[1] = sd.gridAlpha; c.ex[2] = (float)sd.rot;
     c.loc[0] = (float)sd.localW; c.loc[1] = (float)sd.localH; c.loc[2] = l.dest[2]; c.loc[3] = l.dest[3];
     c.pk[0] = sd.peaks && sd.type == 0 ? 1.0f : 0.0f; c.pk[1] = (float)sd.scale; c.pk[2] = (float)sd.fontScale; c.pk[3] = (float)sd.zone;

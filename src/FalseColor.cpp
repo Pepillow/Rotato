@@ -1,5 +1,6 @@
 #include "FalseColor.h"
 #include "Levels.h"
+#include "Scopes.h"
 
 #include <algorithm>
 #include <limits>
@@ -1103,6 +1104,39 @@ const uint8_t* Glyph(char c) {
 }
 }  // namespace
 
+// Geometría de la leyenda a W x H: rango de valores, extremos de la barra, alto de la barra y tamaño de letra (el de
+// un scope del mismo ancho, para que se vean iguales; más pequeño si no cabe en el alto).
+namespace {
+struct LegendGeo { double lo, hi; int x0, x1, barH, s; bool stops; int curve; };
+LegendGeo LegendLayout(const FcScale& s, const InputConfig& in, int W, int H) {
+    LegendGeo g;
+    g.stops = s.stops;
+    g.curve = FcCurveIsLog(in.curve) ? in.curve : kCurveLogC4;
+    const FcLimits L = FcInputLimits(in);
+    if (g.stops) {
+        const double clipS = FcStopsAt(g.curve, in.ei, in.fullLevels, L.clipV);
+        const double floorS = L.floorV >= 0 ? FcStopsAt(g.curve, in.ei, in.fullLevels, L.floorV) : -8.0;
+        g.lo = std::max(-14.0, std::floor(std::min(floorS, -6.0)) - 1);
+        g.hi = std::min(16.0, std::ceil(clipS) + 1);
+    } else {
+        g.lo = 0;
+        g.hi = std::max(110.0, L.clipV * 100.0 + 5);
+    }
+    g.s = std::max(1, (int)std::lround(W * 0.5625f / 230.0f));
+    while (g.s > 1 && H - g.s * 12 < H * 0.4) --g.s;  // barra, marca (3), hueco, cifras (7) y margen
+    g.barH = std::max(1, H - g.s * 12);
+    const int m = ScopeTextWidth("+00", g.s) / 2 + g.s * 2;  // que quepan los números de los extremos
+    g.x0 = m;
+    g.x1 = std::max(m + 1, W - m);
+    return g;
+}
+}  // namespace
+
+int FcLegendX(const FcScale& s, const InputConfig& in, int W, int H, double v) {
+    const LegendGeo g = LegendLayout(s, in, W, H);
+    return g.x0 + (int)std::lround((v - g.lo) / (g.hi - g.lo) * (g.x1 - g.x0));
+}
+
 std::vector<uint8_t> FcLegendImage(const FcScale& s, const InputConfig& in, int W, int H) {
     std::vector<float> rgb((size_t)W * H * 3, 0.0f);
     auto px = [&](int x, int y, float r, float g, float b) {
@@ -1111,22 +1145,11 @@ std::vector<uint8_t> FcLegendImage(const FcScale& s, const InputConfig& in, int 
         p[0] = r; p[1] = g; p[2] = b;
     };
     const std::vector<FcBand> eff = FcEffectiveBands(s, in);
-    const bool stops = s.stops;
-    const int curve = FcCurveIsLog(in.curve) ? in.curve : kCurveLogC4;
-    const FcLimits L = FcInputLimits(in);
-    double lo, hi;
-    if (stops) {
-        const double clipS = FcStopsAt(curve, in.ei, in.fullLevels, L.clipV);
-        const double floorS = L.floorV >= 0 ? FcStopsAt(curve, in.ei, in.fullLevels, L.floorV) : -8.0;
-        lo = std::max(-14.0, std::floor(std::min(floorS, -6.0)) - 1);
-        hi = std::min(16.0, std::ceil(clipS) + 1);
-    } else {
-        lo = 0;
-        hi = std::max(110.0, L.clipV * 100.0 + 5);
-    }
-    const int scale = std::max(1, H / 32);             // tamaño de la letra
-    const int barH = H - scale * 7 - scale * 6;          // barra, marcas y números
-    const int x0 = scale * 6, x1 = W - scale * 6;        // margen para que quepan los números de los extremos
+    const LegendGeo G = LegendLayout(s, in, W, H);
+    const bool stops = G.stops;
+    const int curve = G.curve;
+    double lo = G.lo, hi = G.hi;
+    const int scale = G.s, barH = G.barH, x0 = G.x0, x1 = G.x1;
     auto X = [&](double v) { return x0 + (int)std::lround((v - lo) / (hi - lo) * (x1 - x0)); };
     auto colorAt = [&](double v, float out[3]) {
         size_t i = 0;
@@ -1156,36 +1179,30 @@ std::vector<uint8_t> FcLegendImage(const FcScale& s, const InputConfig& in, int 
         colorAt(v, c);
         for (int y = 0; y < barH; ++y) px(x, y, c[0], c[1], c[2]);
     }
-    // marcas y números: cada diafragma (o cada 10 %, o cada 100 códigos en 10 bits); con poco sitio, uno de cada dos
+    // marcas y números con la letra y los grises de los scopes: cada diafragma (o cada 10 %, o cada 100 códigos en
+    // 10 bits); con poco sitio, uno de cada dos
+    const float text[3] = {0.62f, 0.62f, 0.62f}, tick[3] = {0.45f, 0.45f, 0.45f}, zeroC[3] = {0.9f, 0.9f, 0.9f};
     const bool b10 = !stops && s.bits10;
     const double step = stops ? 1.0 : b10 ? 100.0 / 8.76 : 10.0;
     if (b10) { lo = (0 - 64) / 8.76; hi = (1023 - 64) / 8.76; }  // de 0 a 1023
-    const int labelW = scale * 6 * 3;
-    const int every = (x1 - x0) / ((hi - lo) / step) < labelW + scale * 2 ? 2 : 1;
+    const int labelW = ScopeTextWidth(b10 ? "1000" : "+10", scale) + scale * 3;
+    const int every = (x1 - x0) / ((hi - lo) / step) < labelW ? 2 : 1;
     for (double v0 = std::ceil((b10 ? lo + 64 / 8.76 : lo) / step) * step; ; v0 += step) {
         const double v = b10 ? v0 - 64 / 8.76 : v0;  // en 10 bits, las marcas en 0, 100, 200... códigos
         if (v > hi + 1e-9) break;
         const int x = X(v);
         const bool zero = stops && std::fabs(v) < 1e-9;
-        const float tc = zero ? 1.0f : 0.75f;
+        const float* tc = zero ? zeroC : tick;
         for (int y = barH; y < barH + scale * 3; ++y)
-            for (int dx = 0; dx < std::max(1, scale / 2); ++dx) px(x + dx, y, tc, tc, tc);
+            for (int dx = 0; dx < std::max(1, scale / 2); ++dx) px(x + dx, y, tc[0], tc[1], tc[2]);
         if (((long)std::lround(v0 / step)) % every != 0) continue;
         char t[16];
         if (stops) snprintf(t, sizeof(t), zero ? "0" : "%+d", (int)std::lround(v));
         else if (b10) snprintf(t, sizeof(t), "%d", (int)std::lround(64 + v * 8.76));
         else snprintf(t, sizeof(t), "%d", (int)std::lround(v));
-        const int tw = (int)strlen(t) * scale * 6 - scale;
-        int tx = std::clamp(x - tw / 2, 0, W - tw);
-        const int ty = barH + scale * 4;
-        for (const char* c = t; *c; ++c, tx += scale * 6) {
-            const uint8_t* gl = Glyph(*c);
-            for (int r = 0; r < 7; ++r)
-                for (int col = 0; col < 5; ++col)
-                    if (gl[r] & (0x10 >> col))
-                        for (int a = 0; a < scale; ++a)
-                            for (int b = 0; b < scale; ++b) px(tx + col * scale + b, ty + r * scale + a, tc, tc, tc);
-        }
+        const int tw = ScopeTextWidth(t, scale);
+        const int tx = std::clamp(x - tw / 2, 0, std::max(0, W - tw));
+        ScopeDrawText(rgb, W, H, tx, barH + scale * 4, t, scale, zero ? zeroC : text);
     }
     // a r210: 2 bits libres + R10 G10 B10, big-endian, niveles Full
     const int rb = ((W + 63) / 64) * 256;

@@ -428,6 +428,20 @@ fragment float4 PSPreview(VOut in [[stage_in]], texture2d<float, access::read> c
     return float4(saturate(Sharpened(comp, int2(in.pos.xy), c)), 1);
 }
 
+
+// CIE: ¿cae (x, y) fuera del triángulo de 'target' (1 Rec 709, 2 P3, 3 Rec 2020)? Con un margen para el ruido.
+bool ScOutsideGamut(float2 p, int target) {
+    float2 r = target == 1 ? float2(0.640, 0.330) : target == 2 ? float2(0.680, 0.320) : float2(0.708, 0.292);
+    float2 g = target == 1 ? float2(0.300, 0.600) : target == 2 ? float2(0.265, 0.690) : float2(0.170, 0.797);
+    float2 b = target == 1 ? float2(0.150, 0.060) : target == 2 ? float2(0.150, 0.060) : float2(0.131, 0.046);
+    float2 v[3] = {r, g, b};
+    for (int k = 0; k < 3; ++k) {
+        float2 a = v[k], e = v[(k + 1) % 3] - a, n = normalize(float2(e.y, -e.x));
+        if (dot(p - a, n) > 0.003) return true;  // el triángulo va en sentido antihorario: fuera, a la derecha de cada lado
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------- scopes (ver Shaders.h)
 struct ScopeCB {
     float4 plot;   // rectángulo del gráfico en píxeles de salida
@@ -495,12 +509,15 @@ inline bool ScopeMap(float3 c, int ch, float x0, thread float2& m, thread float3
         m = float2((256.0 + X * 230.0) / 512.0, ch == 0 ? (512.0 - Y * 230.0) / 1024.0 : (512.0 + Y * 230.0) / 1024.0);
         return true;
     }
-    if (type == 5) {
-        float3 l = pow(max(c, 0.0), 2.4);
+    if (type == 5) {  // CIE (con signo: un canal negativo cae fuera del triángulo de la señal)
+        float3 l = sign(c) * pow(abs(c), 2.4);
         float X = dot(k.m0.xyz, l), Y = dot(k.m1.xyz, l), Z = dot(k.m2.xyz, l);
         float sum = X + Y + Z;
         if (sum <= 1e-5) return false;
-        m = float2(X / sum / 0.8, 1.0 - Y / sum / 0.9);
+        float2 xy = float2(X / sum, Y / sum);
+        m = float2(xy.x / 0.8, 1.0 - xy.y / 0.9);
+        int target = (int)k.m0.w;  // fuera del espacio elegido: en magenta
+        if (target > 0 && ScOutsideGamut(xy, target)) col = float3(1.0, 0.25, 1.0);
         return true;
     }
     return false;
@@ -663,7 +680,7 @@ fragment float4 PSScopeShow(VOut in [[stage_in]], texture2d<float, access::read>
     return float4(c, a);
 }
 
-// ---------------------------------------------------------------- aviso de fuera de gamut (ver Shaders.h)
+// ---------------------------------------------------------------- aviso fuera de rango (ver Shaders.h)
 fragment float4 PSGamut(VOut in [[stage_in]], texture2d<float, access::read> src [[texture(0)]]) {
     int2 p = int2(in.pos.xy);
     float3 c = src.read(uint2(p)).rgb;

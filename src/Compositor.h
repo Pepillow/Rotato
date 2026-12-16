@@ -33,6 +33,7 @@ struct ScopeDraw {
     int scale = 0;          // escala de los números de las marcas (ScopeConfig::scale)
     int fontScale = 1;      // tamaño de la letra de las marcas
     int zone = 0;           // solo los píxeles de una zona de luminancia: 1 bajas, 2 medias, 3 altas (0 = todos)
+    int cieCheck = 0;       // CIE: en magenta lo que cae fuera de 1 Rec 709, 2 P3, 3 Rec 2020 (0 = nada)
 };
 
 struct LayerDraw {

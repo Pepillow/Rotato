@@ -508,6 +508,7 @@ void CompositorD3D11::DrawScope(const LayerDraw& l, ID3D11ShaderResourceView* sr
     ID3D11ShaderResourceView* over = sd.overlay >= 0 && HasInput(sd.overlay) ? inputs_[sd.overlay].rgbSRV : nullptr;
     cb.opt[0] = sd.zoom; cb.opt[1] = l.dest[0]; cb.opt[2] = l.dest[1]; cb.opt[3] = over ? 1.0f : 0.0f;
     for (int q = 0; q < 3; ++q) { cb.m0[q] = sd.xyz[q]; cb.m1[q] = sd.xyz[3 + q]; cb.m2[q] = sd.xyz[6 + q]; }
+    cb.m0[3] = (float)sd.cieCheck;
     cb.ex[0] = sd.bright; cb.ex[1] = sd.gridAlpha; cb.ex[2] = (float)sd.rot;
     cb.loc[0] = (float)sd.localW; cb.loc[1] = (float)sd.localH; cb.loc[2] = l.dest[2]; cb.loc[3] = l.dest[3];
     cb.pk[0] = sd.peaks && sd.type == 0 ? 1.0f : 0.0f; cb.pk[1] = (float)sd.scale; cb.pk[2] = (float)sd.fontScale; cb.pk[3] = (float)sd.zone;

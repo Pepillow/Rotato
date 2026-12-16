@@ -19,6 +19,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <filesystem>
 #include <set>
@@ -106,6 +107,7 @@ struct App {
         int size = 0;            // puntos por eje
         bool from1D = false;
         std::string err;         // si no se pudo leer
+        std::shared_ptr<Lut3D> cpu;  // copia para el cuentagotas (unos pocos píxeles en la CPU)
     };
     std::map<std::string, LutRuntime> lutRt;
     // Falso color en la GPU, por entrada + escala (bajo 'gpu'). 'sig' resume todo lo que influye
@@ -161,6 +163,10 @@ struct App {
     std::string fileMsg;             // resultado de añadir un archivo
     bool fileMsgErr = false;
     std::atomic<int> soloId{0};      // modo solo: id de la capa que llena la salida (0 = todas)
+    // La GPU no llegaba a tiempo a la salida con los scopes en alta resolución: van a resolución normal hasta el
+    // próximo cambio del layout.
+    std::atomic<bool> scopeLoRes{false};
+    double renderEma = 0;            // tiempo medio de componer un cuadro de salida (s)
 } g;
 
 // Modo solo: la capa (con su leyenda) ocupando toda la salida. Si ya no existe, todas.
@@ -279,7 +285,6 @@ static int FalseColorHandle(const AppConfig& c, int inputId, const InputConfig& 
 }
 
 static const int kLegendSlot0 = 48;  // ranuras del compositor para las leyendas (las entradas usan 0..)
-static const int kLegendW = 1600, kLegendH = 96;
 
 // Ranura libre para una imagen de la interfaz (leyendas y retículas de scopes)
 static int FreeUiSlot() {
@@ -292,18 +297,19 @@ static int FreeUiSlot() {
 }
 
 // Leyenda de una escala con una entrada, subida como textura (con 'gpu' tomado). Devuelve la ranura.
-static int LegendSlot(const AppConfig& c, int inputId, const InputConfig& in, const std::string& scaleId, bool afterLut) {
+// Se dibuja al tamaño W x H que ocupa en la salida, para que la letra salga como en los scopes.
+static int LegendSlot(const AppConfig& c, int inputId, const InputConfig& in, const std::string& scaleId, bool afterLut, int W, int H) {
     const FcScale* s = FcFindScale(c, scaleId);
     if (!s) return -1;
     const FcScale* shown = s->stops && !FcCurveIsLog(in.curve) ? FcFindScale(c, "ire") : s;
     if (!shown) return -1;
     const std::string sig = FcSignature(*shown, in);
-    App::LegendRuntime& rt = g.legendRt[FcKey(inputId, scaleId, afterLut)];
+    App::LegendRuntime& rt = g.legendRt[FcKey(inputId, scaleId, afterLut) + "|" + std::to_string(W) + "x" + std::to_string(H)];
     rt.idle = 0;
     if (rt.slot < 0) rt.slot = FreeUiSlot();
     if (rt.sig != sig) {
-        const std::vector<uint8_t> img = FcLegendImage(*shown, in, kLegendW, kLegendH);
-        g.comp->UploadInput(rt.slot, img.data(), kLegendW, kLegendH, ((kLegendW + 63) / 64) * 256, false, 2, true);
+        const std::vector<uint8_t> img = FcLegendImage(*shown, in, W, H);
+        g.comp->UploadInput(rt.slot, img.data(), W, H, ((W + 63) / 64) * 256, false, 2, true);
         rt.sig = sig;
     }
     return rt.slot;
@@ -372,6 +378,7 @@ static LayerDraw ScopeLayerDraw(const ScopeConfig& sc, int slot, int srcW, int s
     s.scale = sc.scale;
     s.fontScale = ScopeFontScale(s.localW, s.localH);
     s.zone = sc.type == kScopeVector ? sc.zone : 0;
+    s.cieCheck = sc.type == kScopeCie ? sc.cieCheck : 0;
     ScopeRgbToXyz(sc.mode, s.xyz);
     return d;
 }
@@ -410,7 +417,7 @@ static std::vector<LayerDraw> BuildDraws(const std::vector<LayerConfig>& layers,
             if (dest[2] < 8 || dest[3] < 8) continue;
             // el scope gira con su capa (monitor vertical): mide la imagen sin girar y se dibuja girado
             draws.push_back(ScopeLayerDraw(l.scope, dev, sw, sh, pl.crop, 0, l.rotation, dest, stopsOk ? &it2->second : nullptr, lut,
-                                           o.scopeHiRes));
+                                           o.scopeHiRes && !g.scopeLoRes));
             continue;
         }
         auto it = slots.find(l.input);
@@ -420,7 +427,11 @@ static std::vector<LayerDraw> BuildDraws(const std::vector<LayerConfig>& layers,
         if (l.kind == 1) {
             if (l.fc.empty()) continue;
             const InputConfig lin = FcMeasuredInput(it != slots.end() ? it->second : InputConfig(), l.fcAfterLut);
-            c = LegendSlot(presets, l.input, lin, FcResolve(presets, l.fc, lin), l.fcAfterLut);
+            const bool turn = l.rotation == 90 || l.rotation == 270;
+            int lw = (int)std::lround((turn ? l.cell[3] * oh : l.cell[2] * ow)), lh = (int)std::lround(turn ? l.cell[2] * ow : l.cell[3] * oh);
+            lw = std::clamp(lw & ~1, 16, 4096);
+            lh = std::clamp(lh, 8, 2160);
+            c = LegendSlot(presets, l.input, lin, FcResolve(presets, l.fc, lin), l.fcAfterLut, lw, lh);
             if (c < 0) continue;
         } else {
             if (it == slots.end() || it->second.device < 0) continue;
@@ -519,7 +530,15 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
         }
         const std::vector<LayerDraw> draws =
             BuildDraws(layers, slots, presets, caps, g.comp->OutputWidth(), g.comp->OutputHeight());
+        const auto t0 = std::chrono::steady_clock::now();
         g.comp->Render(draws, opt, dst, rowBytes);
+        if (dst && g.outFps > 0) {  // con salida, Render espera a la GPU: si se come el cuadro, bajan los scopes
+            const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            g.renderEma = g.renderEma * 0.9 + dt * 0.1;
+            bool hi = false;
+            for (const LayerDraw& d : draws) hi = hi || (d.scope.type >= 0 && d.scope.gridW * d.scope.gridH > 1024 * 540);
+            if (hi && g.renderEma > 0.75 / g.outFps) g.scopeLoRes = true;
+        }
         CollectIdle();
     }
     for (auto& p : caps) p.second->Drop();
@@ -554,6 +573,8 @@ static void RenderExtWindow(int i) {
 
 static void SyncToRender() {
     std::lock_guard<std::mutex> lk(g.state);
+    g.scopeLoRes = false;  // layout cambiado: se vuelve a probar la alta resolución
+    g.renderEma = 0;
     g.cfg = g.ui;
     g.layout = g.uiLayout;
 }
@@ -1167,7 +1188,9 @@ static bool ToggleButton(const char* label, bool on, ImVec2 size = ImVec2(0, 0))
 static bool SliderRow(const char* id, float* v, float vmin, float vmax, const char* fmt = "%.2f", float width = -1) {
     ImGui::PushID(id);
     const ImGuiStyle& st = ImGui::GetStyle();
-    const float w = width > 0 ? width : ImGui::GetContentRegionAvail().x;
+    // En una ventana que se ajusta a su contenido, ocupar el ancho disponible la haría crecer sin fin: ancho fijo.
+    const bool autoSize = (ImGui::GetCurrentWindow()->Flags & ImGuiWindowFlags_AlwaysAutoResize) != 0;
+    const float w = width > 0 ? width : autoSize ? ImGui::GetFontSize() * 22 : ImGui::GetContentRegionAvail().x;
     const float bw = fmt ? std::max(ImGui::CalcTextSize("00000").x, ImGui::CalcTextSize(fmt).x * 0.6f) + st.FramePadding.x * 2 : 0;
     const float tw = std::max(30.0f, w - (fmt ? bw + st.ItemSpacing.x : 0));
     const float h = ImGui::GetFrameHeight();
@@ -1737,6 +1760,7 @@ static void DuplicateLayer(LayoutConfig& L, int idx);
 
 
 // ============================================================ cuentagotas y marcadores
+static InputConfig FcRefInput(int slot);
 static int gSoloLayout = -1;  // layout en el que se entró en modo solo
 
 // Códigos de 10 bits de un punto (u v, 0..1) de la imagen de una entrada, del último cuadro que ha llegado.
@@ -1786,13 +1810,42 @@ static bool OutToSrc(const LayerPlacement& pl, float ox, float oy, float& u, flo
     return true;
 }
 
-// Texto del valor: los tres canales en códigos de 10 bits y la luma en %.
-static std::string PinText(const float rgb[3], float y, bool full) {
-    const float ire = full ? y / 1023.0f * 100 : (y - 64) / 876.0f * 100;
-    char b[96];
-    snprintf(b, sizeof(b), "R %d  G %d  B %d\nY %.0f %%", (int)std::lround(rgb[0]), (int)std::lround(rgb[1]),
-             (int)std::lround(rgb[2]), ire);
-    return b;
+// Texto del valor, como mide el False Color de la capa: sin "Medir después del LUT", la señal de la cámara en códigos
+// de 10 bits, la luma en % y, con curva log, los Stops de cada canal respecto al gris medio; con él, la imagen ya
+// con el LUT de la capa (códigos de vídeo e IRE, como un monitor Rec 709).
+static std::string PinText(const LayerConfig& l, const float code[3], float y, bool full) {
+    const InputConfig in = FcRefInput(l.input);
+    auto sig = [&](float c) { return full ? c / 1023.0f : (c - 64) / 876.0f; };  // 0..1 con el rango de la entrada
+    auto num = [](double v, int dec) {
+        char b[32];
+        snprintf(b, sizeof(b), dec ? "%+.1f" : "%.0f", v);
+        std::string s = b;
+        for (auto& ch : s) if (ch == '.') ch = ',';
+        return s;
+    };
+    char b[160];
+    const auto lr = l.lut.empty() ? g.lutRt.end() : g.lutRt.find(l.lut);
+    if (FcAfterLut(l) && lr != g.lutRt.end() && lr->second.cpu) {
+        const float v[3] = {sig(code[0]), sig(code[1]), sig(code[2])};
+        float o[3];
+        ApplyLut(*lr->second.cpu, v, o);
+        const float yo = 0.2126f * o[0] + 0.7152f * o[1] + 0.0722f * o[2];
+        snprintf(b, sizeof(b), "con LUT\nR %d  G %d  B %d\nY %s %%", (int)std::lround(64 + o[0] * 876), (int)std::lround(64 + o[1] * 876),
+                 (int)std::lround(64 + o[2] * 876), num(yo * 100, 0).c_str());
+        return b;
+    }
+    snprintf(b, sizeof(b), "R %d  G %d  B %d\nY %s %%", (int)std::lround(code[0]), (int)std::lround(code[1]), (int)std::lround(code[2]),
+             num(sig(y) * 100, 0).c_str());
+    std::string s = b;
+    if (FcCurveIsLog(in.curve)) {
+        std::string st;
+        for (int k = 0; k < 3; ++k) {
+            const double sv = FcStopsAt(in.curve, in.ei, full, sig(code[k]));
+            st += (k ? "  " : "") + std::string(k == 0 ? "R " : k == 1 ? "G " : "B ") + (sv <= -29 ? std::string("--") : num(sv, 1));
+        }
+        s += "\n" + st + " st";
+    }
+    return s;
 }
 
 // Marcadores de las capas a la vista y cuentagotas con Alt (Option). Alt+clic deja un marcador fijo.
@@ -1830,7 +1883,7 @@ static bool PinsOverlay(LayoutConfig& L, const std::vector<LayerConfig>& view, I
             float rgb[3], y;
             bool full = false;
             const std::string head = std::to_string(k / 2 + 1) + "  ";
-            label(c, head, SampleInput(l.input, l.pins[k], l.pins[k + 1], rgb, y, full) ? PinText(rgb, y, full) : "sin señal",
+            label(c, head, SampleInput(l.input, l.pins[k], l.pins[k + 1], rgb, y, full) ? PinText(l, rgb, y, full) : "sin señal",
                   IM_COL32(255, 220, 60, 255));
         }
     }
@@ -1848,7 +1901,7 @@ static bool PinsOverlay(LayoutConfig& L, const std::vector<LayerConfig>& view, I
         cross(m, IM_COL32(255, 255, 255, 255));
         float rgb[3], y;
         bool full = false;
-        label(m, "", SampleInput(l.input, u, v, rgb, y, full) ? PinText(rgb, y, full) : "sin señal", IM_COL32(255, 255, 255, 255));
+        label(m, "", SampleInput(l.input, u, v, rgb, y, full) ? PinText(l, rgb, y, full) : "sin señal", IM_COL32(255, 255, 255, 255));
         if (clicked) {
             const int ri = LayerIndexById(L.layers, l.id);
             if (ri >= 0 && L.layers[ri].pins.size() < 16) {
@@ -1938,6 +1991,15 @@ static void EditorPanel(std::vector<void*>& refs) {
                 ImU32 col = LayerColor(l);
                 ImVec2 a, b;
                 cellRect(l, a, b);
+                if (l.hidden && !sel) continue;  // oculta: nada en el lienzo, salvo seleccionada en la lista
+                if (l.hidden) {
+                    dashed(a, b, Alpha(col, 130), 1.0f);
+                    for (float hx : {a.x, (a.x + b.x) / 2, b.x})
+                        for (float hy : {a.y, (a.y + b.y) / 2, b.y})
+                            if (!(hx == (a.x + b.x) / 2 && hy == (a.y + b.y) / 2))
+                                dl->AddRect(ImVec2(hx - 4, hy - 4), ImVec2(hx + 4, hy + 4), Alpha(col, 160), 2, 0, 1.5f);
+                    continue;
+                }
                 if (!SlotHasConnector(l.input) && !l.parent) {
                     dl->AddRectFilled(a, b, Alpha(col, 24));
                     const char* t = g.ui.inputs.count(l.input) ? "sin conector" : "sin entrada";
@@ -2041,7 +2103,7 @@ static void EditorPanel(std::vector<void*>& refs) {
             if (!dragMode) {  // la capa de delante bajo el ratón
                 g.selLayer = -1;
                 for (int k = (int)order.size() - 1; k >= 0; --k)
-                    if (edgeMask(L->layers[order[k]]) == 16) { g.selLayer = order[k]; dragMode = 16; break; }
+                    if (!L->layers[order[k]].hidden && edgeMask(L->layers[order[k]]) == 16) { g.selLayer = order[k]; dragMode = 16; break; }
             }
             if (g.selLayer >= 0) {
                 memcpy(startCell, L->layers[g.selLayer].cell, sizeof(startCell));
@@ -2058,7 +2120,7 @@ static void EditorPanel(std::vector<void*>& refs) {
         if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             g.selLayer = -1;
             for (int k = (int)order.size() - 1; k >= 0; --k)
-                if (edgeMask(L->layers[order[k]]) == 16) { g.selLayer = order[k]; break; }
+                if (!L->layers[order[k]].hidden && edgeMask(L->layers[order[k]]) == 16) { g.selLayer = order[k]; break; }
             g.ctxPos[0] = (m.x - p0.x) / size.x;
             g.ctxPos[1] = (m.y - p0.y) / size.y;
             ImGui::OpenPopup("##menuCapa");
@@ -2521,6 +2583,7 @@ static void LoadLutEntry(const LutEntry& e) {
     if (rt.handle < 0) { rt.err = err; return; }
     rt.size = lut.size;
     rt.from1D = lut.from1D;
+    rt.cpu = std::make_shared<Lut3D>(std::move(lut));
 }
 
 static const LutEntry* FindLut(const std::string& id) {
@@ -3189,7 +3252,9 @@ static int NewLayer(LayoutConfig& L, int input, int type, float cx, float cy) {
     l.cell[1] = cy - 0.25f;
     ClampCell(l.cell);
     l.id = NextLayerId(L);
-    L.layers.push_back(l);
+    // Repartidas, la nueva va al final de la lista (abajo a la derecha); a mano, delante de las demás.
+    if (L.autoLayout) L.layers.insert(L.layers.begin(), l);
+    else L.layers.push_back(l);
     if (L.autoLayout) TileLayers(L);
     g.selLayer = LayerIndexById(L.layers, l.id);
     MarkDirty();
@@ -3221,7 +3286,9 @@ static void FalseColorSection(LayerConfig& l) {
     Tip(l.lut.empty() ? "La capa no tiene LUT: el False Color mide la señal de la cámara."
                       : "Desmarcado: mide la señal de la cámara (Stops, IRE o 10 bits según su curva). Marcado: mide la imagen "
                         "ya con el LUT de la capa, como la vería un monitor Rec 709 (solo IRE o 10 bits).");
-    if (l.fc != FcResolve(g.ui, l.fc, in)) { l.fc = FcResolve(g.ui, l.fc, in); MarkDirty(); }
+    // La escala guardada no se cambia: después del LUT se usa una IRE solo mientras esté marcado, y al desmarcarlo
+    // vuelve la que había (p. ej. Stops).
+    const std::string shown = FcResolve(g.ui, l.fc, in);
     Field("Escala");
     const float bw = ImGui::CalcTextSize("Editar").x + ImGui::GetStyle().FramePadding.x * 2;
     FcScaleCombo("##fcscale", l, in, ImGui::GetContentRegionAvail().x - bw - ImGui::GetStyle().ItemSpacing.x);
@@ -3258,12 +3325,12 @@ static void FalseColorSection(LayerConfig& l) {
             "ella (se mueve y escala con la capa) y sigue su entrada y su escala. Se puede mover y redimensionar por "
             "separado. Se quita al desmarcarlo o al quitar el False Color.");
     }
-    if (const FcScale* cur = FcFindScale(g.ui, l.fc)) {
+    if (const FcScale* cur = FcFindScale(g.ui, shown)) {
         ImGui::Dummy(ImVec2(0, 2));
         ImGui::PushID("leyenda");
         FcBar(*cur, in, ImGui::GetFrameHeight() * 0.6f, -1, false);
         ImGui::PopID();
-        std::string note = FcRuntimeNote(l.input, l.fc, FcAfterLut(l));
+        std::string note = FcRuntimeNote(l.input, shown, FcAfterLut(l));
         if (!note.empty()) Wrapped(kAmber, "%s", note.c_str());
     }
     if (!l.lut.empty() && !FcAfterLut(l)) Hint("El False Color mide la señal de la cámara, sin el LUT de la capa.");
@@ -3941,6 +4008,13 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
         if (sc.type == kScopeChannel) Tip("Un canal frente a otro. En una imagen neutra, R/G, G/B y R/B caen en la diagonal.");
         if (sc.type == kScopeCie) Tip("Primarios con los que se interpreta la señal (después del LUT) para situarla en el diagrama CIE 1931.");
     }
+    if (sc.type == kScopeCie) {
+        Field("Marcar fuera de");
+        const char* chk[4] = {"Nada", "Rec 709", "P3", "Rec 2020"};
+        combo("##fueraDe", sc.cieCheck, 4, [&](int k) { return chk[std::clamp(k, 0, 3)]; });
+        Tip("Pinta en magenta los colores que caen fuera del triángulo de ese espacio: lo que no cabe en una entrega "
+            "Rec 709 (o P3) aunque la señal venga en un espacio más grande.");
+    }
     if (sc.type == kScopeWaveform || sc.type == kScopeSatLum) {
         const bool stopsOk = FcCurveIsLog(in.curve) && !sc.afterLut;
         if (!stopsOk && sc.scale == 2) sc.scale = 0;
@@ -3970,10 +4044,8 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
         Tip("Amplía la señal al doble; la retícula y las cajas se quedan en su sitio.");
         ImGui::SameLine();
         ImGui::Checkbox("Indicador de piel", &sc.skin);
-        Tip("Línea donde caen los tonos de piel, de cualquier etnia. Si la piel se aparta de ella, hay una dominante.");
-        ImGui::SameLine();
-        ImGui::Checkbox("Cajas 75 %", &sc.boxes75);
-        Tip("Cajas de los colores de las barras al 75 % (desmarcado: al 100 %).");
+        Tip("Línea donde caen los tonos de piel, de cualquier etnia. Si la piel se aparta de ella, hay una dominante. "
+            "Las cajas marcan las barras de color: al 75 % en YUV y en el borde en HSL.");
     }
     if (sc.type == kScopeWaveform) {
         ImGui::Checkbox("Máximo y mínimo", &sc.peaks);
@@ -3996,9 +4068,6 @@ static void ScopeOptions(LayoutConfig& L, LayerConfig& sl) {
     } else if (!hasLut && FcCurveIsLog(in.curve)) {
         Hint("El CIE mide la imagen de salida: con una entrada log, pon un LUT en la capa.");
     }
-    Field("Intensidad");
-    SliderRow("##intensidad", &sc.intensity, 0, 1, "%.2f");
-    Tip("Brillo de toda la traza por igual: la zona densa y los puntos sueltos suben a la vez, sin despertar antes el ruido.");
     Field("Fondo");
     SliderRow("##fondo", &sc.bg, 0, 1, "%.2f");
     Tip("Opacidad del fondo negro detrás del scope (0 = transparente).");
@@ -4264,7 +4333,9 @@ static void RightPanel(std::vector<void*>& refs) {
             ImGui::Spacing();
             if (ImGui::Checkbox("Alta resolución", &l2.scopeHiRes)) MarkDirty();
             Tip("Mide la imagen entera (hasta 4K) y dibuja la traza al tamaño que tiene en pantalla: más detalle, más "
-                "trabajo para la GPU. No cambia la latencia de la salida.");
+                "trabajo para la GPU. Si con la salida activa la GPU no llega a tiempo, baja sola a resolución normal hasta "
+                "el próximo cambio del layout.");
+            if (l2.scopeHiRes && g.scopeLoRes) Wrapped(kAmber, "La GPU no llegaba a tiempo a la salida: los scopes van a resolución normal.");
             ImGui::Spacing();
             ScopeOptions(*L, l2);
             ImGui::Spacing();
@@ -4278,9 +4349,10 @@ static void RightPanel(std::vector<void*>& refs) {
         if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) LutSection(L->layers[g.selLayer]);
         if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) {
             ImGui::Spacing();
-            if (ImGui::Checkbox("Aviso de fuera de gamut", &L->layers[g.selLayer].gamut)) MarkDirty();
+            if (ImGui::Checkbox("Aviso fuera de rango", &L->layers[g.selLayer].gamut)) MarkDirty();
             Tip("Raya en magenta lo que pasa del 100 % (código 940) y en azul lo que baja del 0 % (código 64), en la imagen "
-                "tal como sale: con su LUT o su False Color.");
+                "tal como sale: con su LUT o su False Color. Es un aviso de rango, no de gamut: los colores que no caben "
+                "en Rec 709, P3 o Rec 2020 se ven en el scope CIE.");
             LayerConfig& lp = L->layers[g.selLayer];
             ImGui::Spacing();
             const int np = (int)lp.pins.size() / 2;
@@ -4294,8 +4366,9 @@ static void RightPanel(std::vector<void*>& refs) {
             } else {
                 ImGui::TextDisabled("Sin marcadores");
             }
-            Tip(KEY_ALT " sobre la imagen: cuentagotas con los códigos de 10 bits de R, G y B y la luma en %, de la señal de "
-                "la entrada (sin LUT). " KEY_ALT "+clic deja un marcador fijo con su valor (hasta 8).");
+            Tip(KEY_ALT " sobre la imagen: cuentagotas. Mide como el False Color de la capa: sin \"Medir después del LUT\", "
+                "la señal de la cámara (códigos de 10 bits, luma en % y, con curva log, los Stops de cada canal); con él, la "
+                "imagen con el LUT (códigos e IRE). " KEY_ALT "+clic deja un marcador fijo con su valor (hasta 8).");
         }
         ImGui::Spacing();
         if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) ScaleSection(L->layers[g.selLayer]);
@@ -5292,10 +5365,8 @@ static void RunRenderChecks(SelfTest& st) {
         LL.layers.push_back(lg);
         g.ui.layouts.push_back(LL);
         renderLayout((int)g.ui.layouts.size() - 1);
-        // leyenda 1600x96 encajada en 1920 de ancho (x1,2), centrada en vertical; escala de -9 a +11
-        const float k = 1920.0f / kLegendW, top = (1080 - kLegendH * k) / 2;
-        const int x0 = 18, x1 = kLegendW - 18;
-        const int xg = (int)((x0 + (0.0 + 9.0) / 20.0 * (x1 - x0)) * k), yg = (int)(top + 25 * k);
+        // la leyenda se dibuja al tamaño de su capa (aquí, toda la salida): el 0 de la escala, en la barra
+        const int xg = FcLegendX(*FcFindScale(g.ui, "rotato"), FcMeasuredInput(g.ui.inputs[0], false), 1920, 1080, 0.0), yg = 1080 / 4;
         char what[200];
         float c[3];
         UyvyToRgb(buf.data(), RB, xg, yg, c);
@@ -5364,33 +5435,39 @@ static void RunRenderChecks(SelfTest& st) {
                                 s3.cropMode == 1 && s3.rotation == 90 && std::fabs(s3.cell[0] - 0.1f) < 1e-6f;
                 st.Check(ok, "Capas: un scope que era subcapa pasa a capa propia delante de la suya, con su entrada, recorte, giro y LUT");
             }
-            {   // reparto automático: 1 entera, 2 lado a lado, 3 en columnas, 4 en 2x2; en vertical, apiladas
+            {   // reparto automático en el orden de la lista: la primera arriba a la izquierda, las nuevas al final
                 LayoutConfig S;
-                auto add = [&](int rot) {
+                auto add = [&](int rot) {  // como NewLayer en reparto automático: al final de la lista
                     LayerConfig l;
                     l.id = NextLayerId(S);
                     l.rotation = rot;
-                    S.layers.push_back(l);
+                    S.layers.insert(S.layers.begin(), l);
                     TileLayers(S);
                 };
+                auto at = [&](int id, float x, float y, float w, float h) {
+                    const LayerConfig& l = S.layers[LayerIndexById(S.layers, id)];
+                    return std::fabs(l.cell[0] - x) < 1e-5f && std::fabs(l.cell[1] - y) < 1e-5f && std::fabs(l.cell[2] - w) < 1e-5f &&
+                           std::fabs(l.cell[3] - h) < 1e-5f;
+                };
                 add(0);
-                bool ok = std::fabs(S.layers[0].cell[2] - 1) < 1e-6f && std::fabs(S.layers[0].cell[3] - 1) < 1e-6f;
+                bool ok = at(1, 0, 0, 1, 1);
                 add(0);
-                ok = ok && std::fabs(S.layers[1].cell[0] - 0.5f) < 1e-6f && std::fabs(S.layers[1].cell[3] - 1) < 1e-6f;
+                ok = ok && at(1, 0, 0, 0.5f, 1) && at(2, 0.5f, 0, 0.5f, 1);
                 add(0);
-                ok = ok && std::fabs(S.layers[2].cell[0] - 2.0f / 3) < 1e-5f && std::fabs(S.layers[2].cell[2] - 1.0f / 3) < 1e-5f;
+                ok = ok && at(1, 0, 0, 1.0f / 3, 1) && at(3, 2.0f / 3, 0, 1.0f / 3, 1);
                 add(0);
-                ok = ok && std::fabs(S.layers[3].cell[0] - 0.5f) < 1e-6f && std::fabs(S.layers[3].cell[1] - 0.5f) < 1e-6f;
+                ok = ok && at(1, 0, 0, 0.5f, 0.5f) && at(2, 0.5f, 0, 0.5f, 0.5f) && at(3, 0, 0.5f, 0.5f, 0.5f) && at(4, 0.5f, 0.5f, 0.5f, 0.5f);
                 LayoutConfig V;
                 for (int k = 0; k < 2; ++k) {
                     LayerConfig l;
                     l.id = k + 1;
                     l.rotation = 90;
-                    V.layers.push_back(l);
+                    V.layers.insert(V.layers.begin(), l);
                 }
-                TileLayers(V);  // monitor girado: arriba y abajo en la pantalla = dos mitades en la señal
-                ok = ok && std::fabs(V.layers[0].cell[2] - 0.5f) < 1e-6f && std::fabs(V.layers[0].cell[3] - 1) < 1e-6f &&
-                     std::fabs(V.layers[0].cell[0] - 0.5f) < 1e-6f && std::fabs(V.layers[1].cell[0]) < 1e-6f;
+                TileLayers(V);  // monitor girado: la primera de la lista arriba en la pantalla = la mitad derecha de la señal
+                const LayerConfig &v1 = V.layers[LayerIndexById(V.layers, 1)], &v2 = V.layers[LayerIndexById(V.layers, 2)];
+                ok = ok && std::fabs(v1.cell[2] - 0.5f) < 1e-6f && std::fabs(v1.cell[3] - 1) < 1e-6f && std::fabs(v1.cell[0] - 0.5f) < 1e-6f &&
+                     std::fabs(v2.cell[0]) < 1e-6f;
                 LayoutConfig N;  // números: el libre más bajo
                 for (int k = 0; k < 4; ++k) { LayerConfig l; l.id = NextLayerId(N); N.layers.push_back(l); }
                 N.layers.erase(N.layers.begin() + 1);
@@ -5678,7 +5755,7 @@ static void RunRenderChecks(SelfTest& st) {
                      bad.empty() ? "" : "; fallan:", bad.c_str());
             st.Check(bad.empty() && tested == 17, what);
         }
-        {   // aviso de fuera de gamut: un blanco por encima de 940 sale rayado en magenta
+        {   // aviso fuera de rango: un blanco por encima de 940 sale rayado en magenta
             std::vector<uint8_t> hot((size_t)RBR * H);
             for (int y = 0; y < H; ++y)
                 for (int x = 0; x < W; ++x) {
@@ -5698,7 +5775,7 @@ static void RunRenderChecks(SelfTest& st) {
             float a[3], b[3];
             UyvyToRgb(buf.data(), RB, 400, 300, a);  // (400 + 300) / 6 = 116: raya
             UyvyToRgb(buf.data(), RB, 406, 300, b);  // 117: imagen
-            snprintf(what, sizeof(what), "aviso de fuera de gamut: raya magenta (%.2f %.2f %.2f) junto a la imagen (%.2f %.2f %.2f)", a[0], a[1],
+            snprintf(what, sizeof(what), "aviso fuera de rango: raya magenta (%.2f %.2f %.2f) junto a la imagen (%.2f %.2f %.2f)", a[0], a[1],
                      a[2], b[0], b[1], b[2]);
             st.Check(a[0] > 0.8f && a[1] < 0.25f && a[2] > 0.8f && b[1] > 0.8f, what);
         }
