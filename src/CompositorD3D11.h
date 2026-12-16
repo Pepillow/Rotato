@@ -136,9 +136,28 @@ private:
     ID3D11BlendState* blendAdd_ = nullptr;
     ID3D11BlendState* blendPremul_ = nullptr;
     // Picos del Waveform: textura de 2 x 1 por scope (máximos y 1 - mínimos), con mezcla MAX
-    std::vector<Accum> peaks_;
+    std::vector<Accum> peaks_;      // picos del Waveform, 2 x 1 por scope
+    std::vector<Accum> peaksWide_;  // los mismos repartidos en 128 x 64 (ver VSScopePeaks)
+    ID3D11PixelShader* psPeaksReduce_ = nullptr;
     ID3D11VertexShader* vsPeaks_ = nullptr;
     ID3D11BlendState* blendMax_ = nullptr;
+    // Medida del tiempo de GPU por pasos (consultas de marca de tiempo, leídas unos cuadros después, sin esperar)
+    static constexpr int kTimeSets = 4, kTimeScopes = 48;
+    struct TimeSet {
+        ID3D11Query* disjoint = nullptr;
+        ID3D11Query* ts[2 + 4 * kTimeScopes] = {};
+        int scopes = 0;
+        bool pending = false;
+    };
+    TimeSet timeSets_[kTimeSets];
+    TimeSet* timing_ = nullptr;  // el que se está midiendo en este Render
+    int timeNext_ = 0;
+    float gpuMs_[4] = {-1, -1, -1, -1};
+    void Stamp(int i) { if (timing_ && timing_->ts[i]) ctx_->End(timing_->ts[i]); }
+    void CollectTimes();
+public:
+    void GpuTimes(float ms[4]) const override { for (int i = 0; i < 4; ++i) ms[i] = gpuMs_[i]; }
+private:
     void DrawScope(const LayerDraw& l, ID3D11ShaderResourceView* src, int srcW, int srcH, ID3D11RenderTargetView* rtv, int W, int H,
                    int k);
     // Vista aparte (ventana externa): composición y su imagen RGBA 8 bits al tamaño de la ventana.

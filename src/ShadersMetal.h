@@ -582,10 +582,22 @@ vertex ScPt VSScopePeaks(uint id [[vertex_id]], texture2d<float, access::read> s
     else                 st = uv;
     int2 sp = clamp(int2((k.crop.xy + st * k.crop.zw) * k.src.xy), int2(0, 0), int2(k.src.xy) - 1);
     float3 h = saturate(ScChannelHeights(src.read(uint2(sp)).rgb, k));
-    o.pos = float4(which == 0 ? -0.5 : 0.5, 0, 0, 1);
+    // Repartido en un bloque de 64 x 64 por valor (ver Shaders.h); PSScopePeaksReduce los junta
+    uint cell = pix % 4096u;
+    float px = (float)(which * 64 + (int)(cell % 64u)) + 0.5, py = (float)(cell / 64u) + 0.5;
+    o.pos = float4(px / 128.0 * 2.0 - 1.0, 1.0 - py / 64.0 * 2.0, 0, 1);
     o.size = 1.0;
     o.col = which == 0 ? h : 1.0 - h;
     return o;
+}
+
+// Picos: de los dos bloques de 64 x 64 a 2 x 1 (máximo de cada bloque)
+fragment float4 PSScopePeaksReduce(VOut in [[stage_in]], texture2d<float, access::read> wide [[texture(0)]]) {
+    uint x0 = in.pos.x < 1.0 ? 0u : 64u;
+    float3 m = 0;
+    for (uint y = 0; y < 64u; ++y)
+        for (uint x = 0; x < 64u; ++x) m = max(m, wide.read(uint2(x0 + x, y)).rgb);
+    return float4(m, 1);
 }
 
 constant uint kScDigits[70] = {

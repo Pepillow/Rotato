@@ -621,9 +621,23 @@ ScPt VSScopePeaks(uint id : SV_VertexID) {
     else                 st = uv;
     int2 sp = clamp(int2((gScCrop.xy + st * gScCrop.zw) * gScSrc.xy), int2(0, 0), int2(gScSrc.xy) - 1);
     float3 h = saturate(ScChannelHeights(gScTex.Load(int3(sp, 0)).rgb));
-    o.pos = float4(which == 0 ? -0.5 : 0.5, 0, 0, 1);
+    // Repartido en un bloque de 64 x 64 píxeles por valor (x 0-63: máximo, 64-127: 1 - mínimo): si todos los puntos
+    // fueran al mismo píxel, la GPU tendría que mezclarlos de uno en uno. Luego PSScopePeaksReduce los junta.
+    uint cell = pix % 4096u;
+    float px = (float)(which * 64 + (int)(cell % 64u)) + 0.5, py = (float)(cell / 64u) + 0.5;
+    o.pos = float4(px / 128.0 * 2.0 - 1.0, 1.0 - py / 64.0 * 2.0, 0, 1);
     o.col = which == 0 ? h : 1.0 - h;
     return o;
+}
+
+// Picos: de los dos bloques de 64 x 64 a 2 x 1 (máximo de cada bloque)
+Texture2D<float4> gPkWide : register(t0);
+float4 PSScopePeaksReduce(float4 pos : SV_Position) : SV_Target {
+    int x0 = pos.x < 1.0 ? 0 : 64;
+    float3 m = 0;
+    for (int y = 0; y < 64; ++y)
+        for (int x = 0; x < 64; ++x) m = max(m, gPkWide.Load(int3(x0 + x, y, 0)).rgb);
+    return float4(m, 1);
 }
 
 // Números de 5 x 7 (bit 4 = columna izquierda), para los valores de las marcas

@@ -104,7 +104,12 @@ private:
     void DrawScope(id<MTLCommandBuffer> cb, const LayerDraw& l, id<MTLTexture> src, int srcW, int srcH, id<MTLTexture> target,
                    int W, int H, int k, bool& cleared);
     std::vector<id<MTLTexture>> accums_;
-    id<MTLRenderPipelineState> psScopePts_, psScopeShow_, psScopePeaks_;
+    id<MTLRenderPipelineState> psScopePts_, psScopeShow_, psScopePeaks_, psPeaksReduce_;
+    float gpuTotalMs_ = -1;  // tiempo de GPU del último cuadro de salida
+public:
+    void GpuTimes(float ms[4]) const override { ms[0] = gpuTotalMs_; ms[1] = ms[2] = ms[3] = -1; }
+private:
+    std::vector<id<MTLTexture>> peaksWide_;  // picos repartidos en 128 x 64 (ver VSScopePeaks)
     std::vector<id<MTLTexture>> peaks_;  // picos del Waveform: 2 x 1 por scope (máximos y 1 - mínimos)
     id<MTLTexture> blank_;  // retícula vacía
     id<MTLTexture> viewComp_, viewOut_;  // vista aparte (ventana externa)
@@ -205,6 +210,8 @@ bool CompositorMetal::Init(std::string& err) {
         NSError* pe3 = nil;
         psScopePeaks_ = [dev_ newRenderPipelineStateWithDescriptor:d3 error:&pe3];
         if (!pe2 && pe3) pe2 = pe3;
+        psPeaksReduce_ = Pipeline(@"PSScopePeaksReduce", F16, err);
+        if (!psPeaksReduce_) return false;
         if (!psScopePts_ || !psScopeShow_ || !psScopePeaks_) {
             NSError* x = pe ? pe : pe2;
             err = std::string("error creando los scopes: ") + (x ? x.localizedDescription.UTF8String : "?");
@@ -476,21 +483,26 @@ void CompositorMetal::DrawScope(id<MTLCommandBuffer> cb, const LayerDraw& l, id<
     // picos del Waveform: máximo (x = 0) y 1 - mínimo (x = 1) de cada canal
     id<MTLTexture> peak = nil;
     if (sd.peaks && sd.type == 0) {
-        if ((int)peaks_.size() <= k) peaks_.resize(k + 1);
+        if ((int)peaks_.size() <= k) { peaks_.resize(k + 1); peaksWide_.resize(k + 1); }
         if (!peaks_[k]) peaks_[k] = MakeTex(2, 1, MTLPixelFormatRGBA16Float, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
-        if (peaks_[k]) {
+        if (!peaksWide_[k]) peaksWide_[k] = MakeTex(128, 64, MTLPixelFormatRGBA16Float, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        if (peaks_[k] && peaksWide_[k]) {
             MTLRenderPassDescriptor* pp = [MTLRenderPassDescriptor renderPassDescriptor];
-            pp.colorAttachments[0].texture = peaks_[k];
+            pp.colorAttachments[0].texture = peaksWide_[k];
             pp.colorAttachments[0].loadAction = MTLLoadActionClear;
             pp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
             pp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> ep = [cb renderCommandEncoderWithDescriptor:pp];
             [ep setRenderPipelineState:psScopePeaks_];
-            [ep setViewport:(MTLViewport){0, 0, 2, 1, 0, 1}];
+            [ep setViewport:(MTLViewport){0, 0, 128, 64, 0, 1}];
             [ep setVertexTexture:src atIndex:0];
             [ep setVertexBytes:&c length:sizeof(c) atIndex:0];
             [ep drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:(NSUInteger)sd.gridW * sd.gridH * 2];
             [ep endEncoding];
+            id<MTLRenderCommandEncoder> er = [cb renderCommandEncoderWithDescriptor:Pass(peaks_[k], false)];  // a 2 x 1
+            [er setFragmentTexture:peaksWide_[k] atIndex:0];
+            Draw(er, psPeaksReduce_, 2, 1);
+            [er endEncoding];
             peak = peaks_[k];
         }
     }
@@ -658,6 +670,7 @@ bool CompositorMetal::Render(const std::vector<LayerDraw>& layers, const RenderO
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) return false;
+        if (cb.GPUEndTime > cb.GPUStartTime) gpuTotalMs_ = (float)((cb.GPUEndTime - cb.GPUStartTime) * 1000.0);
         const size_t lineBytes = outTen_ ? (size_t)V210RowBytes(outW_) : (size_t)outW_ * 2;
         const uint8_t* src = (const uint8_t*)readback_.contents;
         for (int y = 0; y < outH_; ++y)

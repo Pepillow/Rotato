@@ -100,6 +100,7 @@ struct App {
     std::atomic<bool> hiResScopes{false}; // hay scopes en alta resolución en la salida
     double lastEdit = -100;          // último cambio de capas o layout (SyncToRender)
     std::string perfEvent;           // lo que ha pasado en este segundo, para el registro
+    int perfLateEdit = 0;            // tardíos de este segundo durante un cambio de capas (no cuentan)
 
     std::vector<std::function<void()>> pending;  // acciones que paran/arrancan dispositivos
     bool dirty = false;
@@ -956,7 +957,8 @@ static std::string AutoMode() {
 
 static void StartOutput() {
     StopOutput();
-    if (!g.keepPreroll) g.ui.output.preroll = 2;  // salida nueva (formato, tarjeta, arranque): otra vez la mínima segura
+    const bool keep = g.keepPreroll;  // reinicio de AutoLatency: misma salida, conserva cola y resolución de scopes
+    if (!keep) g.ui.output.preroll = 2;  // salida nueva (formato, tarjeta, arranque): otra vez la mínima segura
     g.keepPreroll = false;
     g.outErr.clear();
     g.outNote.clear();
@@ -1001,7 +1003,7 @@ static void StartOutput() {
     }
     g.out = o;
     g.outStart = Now();
-    g.scopeLoRes = false;  // salida nueva (otro formato u otra tarjeta): se vuelve a probar la alta resolución
+    if (!keep) g.scopeLoRes = false;  // salida nueva (otro formato u otra tarjeta): se vuelve a probar la alta resolución
     g.renderEma = 0;
     {
         std::lock_guard<std::mutex> lk(g.state);
@@ -4739,12 +4741,11 @@ static void AutoLatency() {
     const uint64_t n = bad - g.outBadBase;
     g.outBadBase = bad;
     if (now - g.lastEdit < 2.0) {  // durante un cambio de capas: no cuenta
-        PerfEvent(std::to_string(n) + " tardíos durante un cambio (no cuentan)");
+        g.perfLateEdit += (int)n;
         return;
     }
     hits.push_back(now);
     hits.erase(std::remove_if(hits.begin(), hits.end(), [&](double t) { return now - t > 10.0; }), hits.end());
-    PerfEvent(std::to_string(n) + " tardíos (" + std::to_string(hits.size()) + " en 10 s)");
     if (hits.size() < 3) return;
     hits.clear();
     if (g.hiResScopes && !g.scopeLoRes) {
@@ -4754,6 +4755,10 @@ static void AutoLatency() {
         return;
     }
     if (g.ui.output.preroll >= 6) return;  // ya no compensa más cola: avisa la barra de estado
+    if (g.outFps > 0 && g.renderEma > 0.95 / g.outFps) {  // el render no cabe en un fotograma: más cola no lo arregla
+        PerfEvent("el render no cabe en un fotograma: la latencia no sube");
+        return;
+    }
     ++g.ui.output.preroll;
     PerfEvent("latencia sube a " + std::to_string(g.ui.output.preroll));
     g.pending.push_back([] { g.keepPreroll = true; StartOutput(); });
@@ -4775,11 +4780,27 @@ static void PerfLog() {
         std::error_code ec;
         if (fsys::exists(U8Path(path), ec) && fsys::file_size(U8Path(path), ec) > 5u * 1024 * 1024)
             fsys::rename(U8Path(path), U8Path(plat::ConfigPath("Rendimiento anterior.csv")), ec);
-        const bool fresh = !fsys::exists(U8Path(path), ec);
+        static const char* kHeader =
+            "hora;salida;latencia_fotogramas;render_max_ms;espera_gpu_max_ms;ultimo_cuadro_ms;tardios;perdidos;"
+            "tardios_en_cambios;capas;scopes;scopes_alta_res;gpu_total_ms;gpu_scopes_acumulacion_ms;gpu_picos_ms;"
+            "gpu_scopes_dibujo_ms;eventos";
+        bool fresh = !fsys::exists(U8Path(path), ec);
+        if (!fresh) {  // otro formato de columnas (versión anterior): se aparta
+            std::string first;
+            if (FILE* r = plat::OpenFile(path, "r")) {
+                char line[512] = {};
+                if (fgets(line, sizeof(line), r)) first = line;
+                fclose(r);
+            }
+            while (!first.empty() && (first.back() == '\n' || first.back() == '\r')) first.pop_back();
+            if (first != kHeader) {
+                fsys::rename(U8Path(path), U8Path(plat::ConfigPath("Rendimiento anterior.csv")), ec);
+                fresh = true;
+            }
+        }
         f = plat::OpenFile(path, "a");
         if (!f) return;
-        if (fresh)
-            fprintf(f, "hora;salida;latencia_fotogramas;render_max_ms;espera_gpu_max_ms;ultimo_cuadro_ms;tardios;perdidos;capas;scopes;scopes_alta_res;eventos\n");
+        if (fresh) fprintf(f, "%s\n", kHeader);
     }
     if (g.out != lastOut) { lastOut = g.out; lastLate = g.out->Late(); lastDrop = g.out->Dropped(); }
     const uint64_t late = g.out->Late(), drop = g.out->Dropped();
@@ -4798,10 +4819,19 @@ static void PerfLog() {
     const std::time_t tt = std::time(nullptr);
     char hora[32];
     std::strftime(hora, sizeof(hora), "%Y-%m-%d %H:%M:%S", std::localtime(&tt));
-    fprintf(f, "%s;%s;%d;%.2f;%.2f;%.2f;%llu;%llu;%d;%d;%s;%s\n", hora, g.outModeName.c_str(), g.ui.output.preroll,
+    float gt[4];
+    g.comp->GpuTimes(gt);
+    auto ms = [](float v) {
+        char b[16];
+        if (v < 0) return std::string();
+        snprintf(b, sizeof(b), "%.2f", v);
+        return std::string(b);
+    };
+    fprintf(f, "%s;%s;%d;%.2f;%.2f;%.2f;%llu;%llu;%d;%d;%d;%s;%s;%s;%s;%s;%s\n", hora, g.outModeName.c_str(), g.ui.output.preroll,
             g.perfRenderMaxUs.exchange(0) / 1000.0, g.perfWaitMaxUs.exchange(0) / 1000.0, g.out->LastRenderMs(),
-            (unsigned long long)(late - lastLate), (unsigned long long)(drop - lastDrop), layers, scopes,
-            g.hiResScopes ? "si" : "no", ev.c_str());
+            (unsigned long long)(late - lastLate), (unsigned long long)(drop - lastDrop), g.perfLateEdit, layers, scopes,
+            g.hiResScopes ? "si" : "no", ms(gt[0]).c_str(), ms(gt[1]).c_str(), ms(gt[2]).c_str(), ms(gt[3]).c_str(), ev.c_str());
+    g.perfLateEdit = 0;
     fflush(f);
     lastLate = late;
     lastDrop = drop;
@@ -4817,11 +4847,17 @@ static void StatusBar() {
         static double lastBadTime = -100;
         const uint64_t bad = g.out->Late() + g.out->Dropped();
         if (bad != lastBad) { lastBad = bad; lastBadTime = Now(); }
-        err = g.ui.output.preroll >= 6 && Now() - lastBadTime < 2.0 && bad > 0;
-        char b[220];
+        const double frameMs = g.outFps > 0 ? 1000.0 / g.outFps : 0;
+        const bool over = frameMs > 0 && g.renderEma * 1000.0 > 0.95 * frameMs && Now() - lastBadTime < 2.0 && bad > 0;
+        err = over || (g.ui.output.preroll >= 6 && Now() - lastBadTime < 2.0 && bad > 0);
+        char tail[160] = "";
+        if (over)
+            snprintf(tail, sizeof(tail), "  ·  componer cuesta %.0f ms y un fotograma dura %.1f: quita capas o scopes", g.renderEma * 1000.0, frameMs);
+        else if (err)
+            snprintf(tail, sizeof(tail), "  ·  pierde fotogramas con la latencia al máximo: aligera las capas o los scopes");
+        char b[300];
         snprintf(b, sizeof(b), "Salida %s  ·  latencia %d fotogramas · %.0f ms%s", g.outModeName.c_str(), g.ui.output.preroll,
-                 g.outFps > 0 ? g.ui.output.preroll * 1000.0 / g.outFps : 0.0,
-                 err ? "  ·  pierde fotogramas con la latencia al máximo: aligera las capas o los scopes" : "");
+                 g.ui.output.preroll * frameMs, tail);
         left = b;
     } else if (g.demoOut) {
         left = "Salida " + g.outModeName;

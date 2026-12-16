@@ -51,6 +51,12 @@ CompositorD3D11::~CompositorD3D11() {
     for (auto& [k, gr] : graded_) gr.Release();
     for (auto& a : accums_) a.Release();
     for (auto& a : peaks_) a.Release();
+    for (auto& a : peaksWide_) a.Release();
+    for (TimeSet& t : timeSets_) {
+        SafeRelease(t.disjoint);
+        for (auto*& q : t.ts) SafeRelease(q);
+    }
+    SafeRelease(psPeaksReduce_);
     for (auto& [k, gr] : gamut_) gr.Release();
     SafeRelease(psGamut_);
     SafeRelease(vsPeaks_); SafeRelease(blendMax_);
@@ -159,6 +165,10 @@ bool CompositorD3D11::Init(std::string& err) {
         }
         dev_->CreateVertexShader(bpk->GetBufferPointer(), bpk->GetBufferSize(), nullptr, &vsPeaks_);
         SafeRelease(bpk);
+        ID3DBlob* bpr = nullptr;
+        if (!Compile("PSScopePeaksReduce", "ps_5_0", &bpr, err)) return false;
+        dev_->CreatePixelShader(bpr->GetBufferPointer(), bpr->GetBufferSize(), nullptr, &psPeaksReduce_);
+        SafeRelease(bpr);
         ID3DBlob* bgm = nullptr;
         if (!Compile("PSGamut", "ps_5_0", &bgm, err)) return false;
         dev_->CreatePixelShader(bgm->GetBufferPointer(), bgm->GetBufferSize(), nullptr, &psGamut_);
@@ -486,14 +496,17 @@ ID3D11ShaderResourceView* CompositorD3D11::GradedInput(int slot, int lut, int fc
 void CompositorD3D11::DrawScope(const LayerDraw& l, ID3D11ShaderResourceView* src, int srcW, int srcH, ID3D11RenderTargetView* rtv,
                                 int W, int H, int k) {
     const ScopeDraw& sd = l.scope;
-    if (sd.gridW <= 0 || sd.gridH <= 0 || sd.accW <= 0 || sd.accH <= 0) return;
+    const bool timed = timing_ && k < kTimeScopes;  // medida por pasos: las 4 marcas siempre, aunque no se dibuje
+    if (timed) { Stamp(2 + 4 * k); timing_->scopes = std::max(timing_->scopes, k + 1); }
+    auto bail = [&] { if (timed) { Stamp(2 + 4 * k + 1); Stamp(2 + 4 * k + 2); Stamp(2 + 4 * k + 3); } };
+    if (sd.gridW <= 0 || sd.gridH <= 0 || sd.accW <= 0 || sd.accH <= 0) { bail(); return; }
     if ((int)accums_.size() <= k) accums_.resize(k + 1);
     Accum& a = accums_[k];
     if (a.w != sd.accW || a.h != sd.accH || !a.tex) {
         a.Release();
         a.tex = MakeTex(dev_, sd.accW, sd.accH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
                         D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
-        if (!a.tex) return;
+        if (!a.tex) { bail(); return; }
         dev_->CreateRenderTargetView(a.tex, nullptr, &a.rtv);
         dev_->CreateShaderResourceView(a.tex, nullptr, &a.srv);
         a.w = sd.accW;
@@ -528,31 +541,45 @@ void CompositorD3D11::DrawScope(const LayerDraw& l, ID3D11ShaderResourceView* sr
     ctx_->VSSetShaderResources(0, 1, &src);
     ctx_->PSSetShader(psScopePts_, nullptr, 0);
     ctx_->Draw((UINT)((size_t)sd.gridW * sd.gridH * std::max(1, sd.chans)), 0);
+    if (timed) Stamp(2 + 4 * k + 1);
     // picos del Waveform: máximo (x = 0) y 1 - mínimo (x = 1) de cada canal
     ID3D11ShaderResourceView* peakSrv = nullptr;
     if (sd.peaks && sd.type == 0) {
-        if ((int)peaks_.size() <= k) peaks_.resize(k + 1);
-        Accum& pk = peaks_[k];
-        if (!pk.tex) {
-            pk.tex = MakeTex(dev_, 2, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
-                             D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
-            if (pk.tex) {
-                dev_->CreateRenderTargetView(pk.tex, nullptr, &pk.rtv);
-                dev_->CreateShaderResourceView(pk.tex, nullptr, &pk.srv);
-                pk.w = 2; pk.h = 1;
-            }
-        }
-        if (pk.tex) {
-            ctx_->OMSetRenderTargets(1, &pk.rtv, nullptr);
-            ctx_->ClearRenderTargetView(pk.rtv, zero);
-            SetViewport(ctx_, 2, 1);
+        if ((int)peaks_.size() <= k) { peaks_.resize(k + 1); peaksWide_.resize(k + 1); }
+        auto make = [&](Accum& t, int w, int h) {
+            if (t.tex) return;
+            t.tex = MakeTex(dev_, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_USAGE_DEFAULT,
+                            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
+            if (!t.tex) return;
+            dev_->CreateRenderTargetView(t.tex, nullptr, &t.rtv);
+            dev_->CreateShaderResourceView(t.tex, nullptr, &t.srv);
+            t.w = w; t.h = h;
+        };
+        Accum &pk = peaks_[k], &pw = peaksWide_[k];
+        make(pk, 2, 1);
+        make(pw, 128, 64);
+        if (pk.tex && pw.tex) {
+            ctx_->OMSetRenderTargets(1, &pw.rtv, nullptr);  // los puntos, repartidos para no pelearse por un píxel
+            ctx_->ClearRenderTargetView(pw.rtv, zero);
+            SetViewport(ctx_, 128, 64);
             ctx_->OMSetBlendState(blendMax_, nullptr, 0xffffffff);
             ctx_->VSSetShader(vsPeaks_, nullptr, 0);
             ctx_->Draw((UINT)((size_t)sd.gridW * sd.gridH * 2), 0);
+            ctx_->VSSetShaderResources(0, 1, nulls);
+            ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);  // y su máximo, a 2 x 1
+            ctx_->VSSetShader(vs_, nullptr, 0);
+            ctx_->OMSetRenderTargets(1, &pk.rtv, nullptr);
+            SetViewport(ctx_, 2, 1);
+            ctx_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+            ctx_->PSSetShader(psPeaksReduce_, nullptr, 0);
+            ctx_->PSSetShaderResources(0, 1, &pw.srv);
+            ctx_->Draw(3, 0);
+            ctx_->PSSetShaderResources(0, 1, nulls);
             peakSrv = pk.srv;
         }
     }
     ctx_->VSSetShaderResources(0, 1, nulls);
+    if (timed) Stamp(2 + 4 * k + 2);
 
     // 2) la traza con su retícula, en el rectángulo de la subcapa
     ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -571,6 +598,35 @@ void CompositorD3D11::DrawScope(const LayerDraw& l, ID3D11ShaderResourceView* sr
     ID3D11ShaderResourceView* nulls3[3] = {nullptr, nullptr, nullptr};
     ctx_->PSSetShaderResources(0, 3, nulls3);
     ctx_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    if (timed) Stamp(2 + 4 * k + 3);
+}
+
+// Lee, sin esperar, las medidas de cuadros anteriores que la GPU ya ha terminado.
+void CompositorD3D11::CollectTimes() {
+    for (TimeSet& t : timeSets_) {
+        if (!t.pending) continue;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj;
+        if (ctx_->GetData(t.disjoint, &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
+        UINT64 v[2 + 4 * kTimeScopes] = {};
+        bool ok = !dj.Disjoint && dj.Frequency > 0;
+        for (int i = 0; ok && i < 2 + 4 * t.scopes; ++i)
+            ok = ctx_->GetData(t.ts[i], &v[i], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+        if (!ok && !dj.Disjoint) continue;  // aún no
+        t.pending = false;
+        if (!ok) continue;
+        const double f = 1000.0 / (double)dj.Frequency;
+        double acc = 0, pk = 0, show = 0;
+        for (int k = 0; k < t.scopes; ++k) {
+            const UINT64* s = &v[2 + 4 * k];
+            acc += (double)(s[1] - s[0]) * f;
+            pk += (double)(s[2] - s[1]) * f;
+            show += (double)(s[3] - s[2]) * f;
+        }
+        gpuMs_[0] = (float)((double)(v[1] - v[0]) * f);
+        gpuMs_[1] = (float)acc;
+        gpuMs_[2] = (float)pk;
+        gpuMs_[3] = (float)show;
+    }
 }
 
 ID3D11ShaderResourceView* CompositorD3D11::LayerSource(const LayerDraw& l) {
@@ -739,6 +795,23 @@ bool CompositorD3D11::Render(const std::vector<LayerDraw>& layers, const RenderO
     ID3D11ShaderResourceView* nullSRV = nullptr;
 
     ResetState();
+    timing_ = nullptr;
+    if (dst) {  // solo los cuadros de salida: una medida en vuelo por juego, sin esperar a la GPU
+        CollectTimes();
+        TimeSet& t = timeSets_[timeNext_];
+        if (!t.disjoint) {
+            D3D11_QUERY_DESC qd = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+            dev_->CreateQuery(&qd, &t.disjoint);
+            qd.Query = D3D11_QUERY_TIMESTAMP;
+            for (auto*& q : t.ts) dev_->CreateQuery(&qd, &q);
+        }
+        if (t.disjoint && !t.pending) {
+            timing_ = &t;
+            t.scopes = 0;
+            ctx_->Begin(t.disjoint);
+            Stamp(0);
+        }
+    }
 
     ComposeLayers(layers, compRTV_, outW_, outH_);
 
@@ -765,6 +838,13 @@ bool CompositorD3D11::Render(const std::vector<LayerDraw>& layers, const RenderO
 
     if (!dst) return true;
 
+    if (timing_) {
+        Stamp(1);
+        ctx_->End(timing_->disjoint);
+        timing_->pending = true;
+        timing_ = nullptr;
+        timeNext_ = (timeNext_ + 1) % kTimeSets;
+    }
     // 4) lectura a memoria de la tarjeta
     ctx_->CopyResource(staging_, enc_);
     D3D11_MAPPED_SUBRESOURCE m;
