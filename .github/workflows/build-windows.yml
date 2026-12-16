@@ -63,8 +63,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item build/Release/Rotato.exe out/
-          Copy-Item build/Release/*.dll out/
-          if (Test-Path "$env:FFMPEG_DIR/LICENSE.txt") { Copy-Item "$env:FFMPEG_DIR/LICENSE.txt" out/LICENCIA-FFmpeg.txt }
+          if (Test-Path build/Release/ffmpeg) {
+            Copy-Item -Recurse build/Release/ffmpeg out/ffmpeg
+            if (Test-Path "$env:FFMPEG_DIR/LICENSE.txt") { Copy-Item "$env:FFMPEG_DIR/LICENSE.txt" out/ffmpeg/LICENCIA-FFmpeg.txt }
+          }
           Copy-Item -Recurse build/Release/LUTs out/LUTs
           Copy-Item README.md out/LEEME.md
 

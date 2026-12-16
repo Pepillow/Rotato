@@ -39,18 +39,22 @@ struct Ff {
 };
 
 #ifdef _WIN32
-// La DLL 'base' (p. ej. "avcodec") junto al .exe, con su número de versión ("avcodec-61.dll")
+// La DLL 'base' (p. ej. "avcodec") con su número de versión ("avcodec-61.dll"), en la carpeta ffmpeg junto al .exe
+// (o junto al .exe, como en versiones anteriores). Sus dependencias se buscan en su misma carpeta.
 void* LoadLib(const char* base) {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring dir(exe);
-    dir = dir.substr(0, dir.find_last_of(L"\\/") + 1);
-    std::wstring pat = dir + std::wstring(base, base + strlen(base)) + L"-*.dll";
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return nullptr;
-    FindClose(h);
-    return (void*)LoadLibraryExW((dir + fd.cFileName).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    std::wstring root(exe);
+    root = root.substr(0, root.find_last_of(L"\\/") + 1);
+    for (const std::wstring& dir : {root + L"ffmpeg\\", root}) {
+        const std::wstring pat = dir + std::wstring(base, base + strlen(base)) + L"-*.dll";
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        FindClose(h);
+        if (void* lib = (void*)LoadLibraryExW((dir + fd.cFileName).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) return lib;
+    }
+    return nullptr;
 }
 void* Sym(void* lib, const char* n) { return lib ? (void*)GetProcAddress((HMODULE)lib, n) : nullptr; }
 #else

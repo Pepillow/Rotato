@@ -94,7 +94,7 @@ if(WIN32)
         DEPENDS "${DECKLINK_SDK_DIR}/DeckLinkAPI.idl"
         COMMENT "MIDL: DeckLinkAPI.idl")
 
-    # FFmpeg (LGPL, compilación "shared"): cabeceras para compilar; las DLL se copian junto al .exe y se cargan al
+    # FFmpeg (LGPL, compilación "shared"): cabeceras para compilar; las DLL se copian a la carpeta ffmpeg junto al .exe y se cargan al
     # abrir el primer vídeo. Sin FFMPEG_DIR, Rotato compila igual (solo lee DPX como archivo).
     set(FFMPEG_DIR "" CACHE PATH "Carpeta de FFmpeg (con include y bin), p. ej. una compilación win64-lgpl-shared")
     if(FFMPEG_DIR AND EXISTS "${FFMPEG_DIR}/include/libavcodec/avcodec.h")
@@ -123,7 +123,7 @@ if(WIN32)
         target_include_directories(rotato PRIVATE "${FFMPEG_DIR}/include")
         file(GLOB FFMPEG_DLLS "${FFMPEG_DIR}/bin/*.dll")
         foreach(dll ${FFMPEG_DLLS})
-            add_custom_command(TARGET rotato POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dll}" "$<TARGET_FILE_DIR:rotato>")
+            add_custom_command(TARGET rotato POST_BUILD COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:rotato>/ffmpeg" COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dll}" "$<TARGET_FILE_DIR:rotato>/ffmpeg")
         endforeach()
     endif()
     if(MSVC)
