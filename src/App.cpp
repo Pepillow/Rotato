@@ -94,6 +94,12 @@ struct App {
     double outStart = 0;             // cuándo arrancó la salida (para no contar los tardíos del arranque)
     uint64_t outBadBase = 0;         // tardíos + perdidos al acabar el arranque
     bool keepPreroll = false;        // el próximo StartOutput viene de AutoLatency: conserva la cola que ha subido
+    // Registro de rendimiento (Rendimiento.csv): lo que pasa en cada segundo con la salida activa
+    std::atomic<int> perfRenderMaxUs{0};  // render más lento del segundo (hilo de salida)
+    std::atomic<int> perfWaitMaxUs{0};    // espera más larga por la GPU (la estaba usando la interfaz)
+    std::atomic<bool> hiResScopes{false}; // hay scopes en alta resolución en la salida
+    double lastEdit = -100;          // último cambio de capas o layout (SyncToRender)
+    std::string perfEvent;           // lo que ha pasado en este segundo, para el registro
 
     std::vector<std::function<void()>> pending;  // acciones que paran/arrancan dispositivos
     bool dirty = false;
@@ -515,6 +521,7 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
         presets.scalePresets = g.cfg.scalePresets;
         presets.fcScales = g.cfg.fcScales;
     }
+    const auto tWait = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(g.gpu);
         if (g.demo && !g.demoUploaded) {
@@ -524,6 +531,10 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
                     g.comp->UploadInput(c, pat.data(), 1920, 1080, 1920 * 2, false);
                 }
             g.demoUploaded = true;
+        }
+        if (dst) {  // espera por la GPU (la interfaz la tenía): para el registro de rendimiento
+            const int us = (int)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tWait).count();
+            if (us > g.perfWaitMaxUs) g.perfWaitMaxUs = us;
         }
         for (auto& [c, in] : caps) {
             bool full = false;  // niveles (Full/Vídeo) de la entrada que usa este conector
@@ -539,10 +550,16 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
         g.comp->Render(draws, opt, dst, rowBytes);
         if (dst && g.outFps > 0) {  // con salida, Render espera a la GPU: si se come el cuadro, bajan los scopes
             const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if ((int)(dt * 1e6) > g.perfRenderMaxUs) g.perfRenderMaxUs = (int)(dt * 1e6);
             g.renderEma = g.renderEma * 0.9 + dt * 0.1;
             bool hi = false;
             for (const LayerDraw& d : draws) hi = hi || (d.scope.type >= 0 && d.scope.gridW * d.scope.gridH > 1024 * 540);
-            if (hi && g.renderEma > 0.75 / g.outFps) g.scopeLoRes = true;
+            g.hiResScopes = hi && !g.scopeLoRes;
+            if (hi && g.renderEma > 0.75 / g.outFps && !g.scopeLoRes) {
+                g.scopeLoRes = true;
+                std::lock_guard<std::mutex> lk(g.state);
+                g.perfEvent += "scopes a resolución normal (render lento); ";
+            }
         }
         CollectIdle();
     }
@@ -580,6 +597,8 @@ static void SyncToRender() {
     std::lock_guard<std::mutex> lk(g.state);
     g.scopeLoRes = false;  // layout cambiado: se vuelve a probar la alta resolución
     g.renderEma = 0;
+    if (g.out && Now() - g.lastEdit > 1.0) g.perfEvent += "cambio de capas o layout; ";
+    g.lastEdit = Now();
     g.cfg = g.ui;
     g.layout = g.uiLayout;
 }
@@ -963,6 +982,10 @@ static void StartOutput() {
     }
     g.out = o;
     g.outStart = Now();
+    {
+        std::lock_guard<std::mutex> lk(g.state);
+        g.perfEvent += "salida arranca con latencia " + std::to_string(g.ui.output.preroll) + "; ";
+    }
     g.outBadBase = ~0ull;
     g.outMode = mode;
     g.outModeName = o->ModeName().empty() ? vm.name : o->ModeName();
@@ -4675,16 +4698,91 @@ static void TopBar() {
 
 // Latencia automática: la mínima sin fotogramas tardíos ni perdidos. Si la tarjeta los cuenta (pasado el
 // arranque), un fotograma más en cola y se reinicia la salida; nunca baja sola, para no provocar otro salto.
+static void PerfEvent(const std::string& e) {
+    std::lock_guard<std::mutex> lk(g.state);
+    g.perfEvent += e + "; ";
+}
+
+// Latencia automática: la mínima sin fotogramas tardíos ni perdidos. No reacciona a un tropiezo suelto ni a los
+// de un cambio de capas (crear un scope o una retícula nueva cuesta un momento): solo si se repiten, 3 en 10 s.
+// Entonces, si hay scopes en alta resolución, primero bajan a resolución normal; si sigue, un fotograma más de
+// cola y se reinicia la salida. Nunca baja sola, para no provocar otro salto.
 static void AutoLatency() {
-    if (!g.out) return;
+    static std::vector<double> hits;  // cuándo se vieron tardíos o perdidos
+    if (!g.out) { hits.clear(); return; }
     const uint64_t bad = g.out->Late() + g.out->Dropped();
-    if (Now() - g.outStart < 3.0) return;  // el arranque llena la cola: lo de esos segundos no cuenta
-    if (g.outBadBase == ~0ull) { g.outBadBase = bad; return; }
+    const double now = Now();
+    if (now - g.outStart < 3.0) return;  // el arranque llena la cola: lo de esos segundos no cuenta
+    if (g.outBadBase == ~0ull) { g.outBadBase = bad; hits.clear(); return; }
     if (bad <= g.outBadBase) return;
-    if (g.ui.output.preroll >= 6) { g.outBadBase = bad; return; }  // ya no compensa más cola: avisa la barra de estado
+    const uint64_t n = bad - g.outBadBase;
+    g.outBadBase = bad;
+    if (now - g.lastEdit < 2.0) {  // durante un cambio de capas: no cuenta
+        PerfEvent(std::to_string(n) + " tardíos durante un cambio (no cuentan)");
+        return;
+    }
+    hits.push_back(now);
+    hits.erase(std::remove_if(hits.begin(), hits.end(), [&](double t) { return now - t > 10.0; }), hits.end());
+    PerfEvent(std::to_string(n) + " tardíos (" + std::to_string(hits.size()) + " en 10 s)");
+    if (hits.size() < 3) return;
+    hits.clear();
+    if (g.hiResScopes && !g.scopeLoRes) {
+        g.scopeLoRes = true;
+        PerfEvent("scopes a resolución normal (tardíos repetidos)");
+        return;
+    }
+    if (g.ui.output.preroll >= 6) return;  // ya no compensa más cola: avisa la barra de estado
     ++g.ui.output.preroll;
+    PerfEvent("latencia sube a " + std::to_string(g.ui.output.preroll));
     g.pending.push_back([] { g.keepPreroll = true; StartOutput(); });
     g.outBadBase = ~0ull;
+}
+
+// Registro de rendimiento: una línea por segundo con la salida activa, en Rendimiento.csv (carpeta de ajustes).
+// Al abrir Rotato, si pasa de 5 MB, el anterior queda como Rendimiento anterior.csv.
+static void PerfLog() {
+    static double last = 0;
+    static FILE* f = nullptr;
+    static uint64_t lastLate = 0, lastDrop = 0;
+    static const void* lastOut = nullptr;
+    const double now = Now();
+    if (!g.out || now - last < 1.0) return;
+    last = now;
+    if (!f) {
+        const std::string path = plat::ConfigPath("Rendimiento.csv");
+        std::error_code ec;
+        if (fsys::exists(U8Path(path), ec) && fsys::file_size(U8Path(path), ec) > 5u * 1024 * 1024)
+            fsys::rename(U8Path(path), U8Path(plat::ConfigPath("Rendimiento anterior.csv")), ec);
+        const bool fresh = !fsys::exists(U8Path(path), ec);
+        f = plat::OpenFile(path, "a");
+        if (!f) return;
+        if (fresh)
+            fprintf(f, "hora;salida;latencia_fotogramas;render_max_ms;espera_gpu_max_ms;ultimo_cuadro_ms;tardios;perdidos;capas;scopes;scopes_alta_res;eventos\n");
+    }
+    if (g.out != lastOut) { lastOut = g.out; lastLate = g.out->Late(); lastDrop = g.out->Dropped(); }
+    const uint64_t late = g.out->Late(), drop = g.out->Dropped();
+    int layers = 0, scopes = 0;
+    if (LayoutConfig* L = CurrentLayout())
+        for (const LayerConfig& l : L->layers) {
+            if (l.parent) continue;
+            ++layers;
+            if (l.kind == 2) ++scopes;
+        }
+    std::string ev;
+    {
+        std::lock_guard<std::mutex> lk(g.state);
+        ev.swap(g.perfEvent);
+    }
+    const std::time_t tt = std::time(nullptr);
+    char hora[32];
+    std::strftime(hora, sizeof(hora), "%Y-%m-%d %H:%M:%S", std::localtime(&tt));
+    fprintf(f, "%s;%s;%d;%.2f;%.2f;%.2f;%llu;%llu;%d;%d;%s;%s\n", hora, g.outModeName.c_str(), g.ui.output.preroll,
+            g.perfRenderMaxUs.exchange(0) / 1000.0, g.perfWaitMaxUs.exchange(0) / 1000.0, g.out->LastRenderMs(),
+            (unsigned long long)(late - lastLate), (unsigned long long)(drop - lastDrop), layers, scopes,
+            g.hiResScopes ? "si" : "no", ev.c_str());
+    fflush(f);
+    lastLate = late;
+    lastDrop = drop;
 }
 
 static void StatusBar() {
@@ -4717,9 +4815,10 @@ static void StatusBar() {
     else ImGui::TextDisabled("%s", left.c_str());
     ImGui::PopClipRect();
     if (g.out) Tip("Entrada y salida siempre en 10 bits. La latencia la ajusta Rotato: arranca con la mínima segura "
-                   "(2 fotogramas en cola) y, si la tarjeta muestra un fotograma tarde o lo pierde, añade uno y reinicia la "
-                   "salida, hasta 6. Vuelve a la mínima cuando la salida arranca de nuevo (otro formato, otra tarjeta o al "
-                   "abrir Rotato).");
+                   "(2 fotogramas en cola). Un fotograma tardío suelto, o los de un cambio de capas, no la suben; si se "
+                   "repiten (3 en 10 s), primero los scopes pasan a resolución normal y, si sigue, añade un fotograma y "
+                   "reinicia la salida, hasta 6. Vuelve a la mínima cuando la salida arranca de nuevo (otro formato, otra "
+                   "tarjeta o al abrir Rotato). Cada segundo queda anotado en Rendimiento.csv, en la carpeta de ajustes.");
     ImGui::SameLine();
     ImGui::SetCursorScreenPos(ImVec2(winR - rw, c0.y));
     ImGui::TextDisabled("%s", right);
@@ -6667,6 +6766,7 @@ int RotatoMain(int argc, char** argv) {
             ImGui::EndChild();
         }
         AutoLatency();
+        PerfLog();
         StatusBar();
         ImGui::End();
         FalseColorEditor();
