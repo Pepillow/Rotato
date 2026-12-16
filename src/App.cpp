@@ -101,7 +101,6 @@ struct App {
 
     int selLayer = -1;
     bool snap = true;
-    int openQuality = -1;        // autoprueba: abrir/cerrar el apartado de calidad
     bool scaleEditOpen = false;  // apartado "Ajustar" del escalado de la capa
     bool scrollRightEnd = false; // autoprueba: panel derecho desplazado hasta el final
     // LUTs cargados en la GPU, por id de la biblioteca (bajo 'gpu': el render los lee)
@@ -1616,42 +1615,6 @@ static void OutputSection() {
     if ((g.out || g.demoOut) && !g.outNote.empty()) Wrapped(kAmber, "%s", g.outNote.c_str());
     else if (c >= 0 && !g.outErr.empty()) Wrapped(kRed, "%s", g.outErr.c_str());
     else if (c < 0) Hint("Sin salida. Solo se ofrecen conectores libres.");
-    // Calidad: afecta a toda la salida, no a una capa
-    ImGui::Spacing();
-    // Encabezado plegable propio: mismo ancho y esquinas que el resto de controles.
-    static bool qualityOpen = false;
-    if (g.openQuality >= 0) { qualityOpen = g.openQuality == 1; g.openQuality = -1; }
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0, 0.5f));
-        ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_Header));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        const float fs = ImGui::GetFontSize();
-        if (ImGui::Button("##calidad", ImVec2(-1, 0))) qualityOpen = !qualityOpen;
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        const ImVec2 pad = ImGui::GetStyle().FramePadding;
-        ImGui::RenderArrow(dl, ImVec2(p.x + pad.x + 2, p.y + pad.y), ImGui::GetColorU32(ImGuiCol_Text),
-                           qualityOpen ? ImGuiDir_Down : ImGuiDir_Right, 0.7f);
-        dl->AddText(ImVec2(p.x + pad.x + fs + 8, p.y + pad.y), ImGui::GetColorU32(ImGuiCol_Text), "Ajustes de la tarjeta");
-        ImGui::PopStyleColor(3);
-        ImGui::PopStyleVar();
-    }
-    if (qualityOpen) {
-        ImGui::PushItemWidth(-1);
-        Field("Latencia");
-        char lat[96];
-        if (g.out && g.outFps > 0)
-            snprintf(lat, sizeof(lat), "%d fotogramas en cola (%.0f ms) · automática", g.ui.output.preroll, g.ui.output.preroll * 1000.0 / g.outFps);
-        else
-            snprintf(lat, sizeof(lat), "%d fotogramas en cola · automática", g.ui.output.preroll);
-        ImGui::TextUnformatted(lat);
-        Tip("Entrada y salida siempre en 10 bits. La latencia la ajusta Rotato: arranca con la mínima segura (2 fotogramas) "
-            "y, si la tarjeta muestra un fotograma tarde o lo pierde, añade uno a la cola y reinicia la salida. No vuelve a "
-            "bajar hasta que la salida se reinicia (otro formato, otra tarjeta o al abrir Rotato), para no arriesgar otro "
-            "salto.");
-        ImGui::PopItemWidth();
-    }
     if (!g.driverVer.empty() || !g.ajaVer.empty()) {
         ImGui::Spacing();
         std::string drivers;
@@ -4726,18 +4689,19 @@ static void AutoLatency() {
 
 static void StatusBar() {
     std::string left;
-    bool warn = false;
+    bool err = false;
     if (g.out) {
-        // ¿Siguen apareciendo fotogramas tardíos o perdidos? (en los últimos 2 s)
+        // Solo informa: formato y latencia (la ajusta AutoLatency). Error si, con la cola al máximo, siguen
+        // apareciendo fotogramas tardíos o perdidos (en los últimos 2 s).
         static uint64_t lastBad = 0;
         static double lastBadTime = -100;
         const uint64_t bad = g.out->Late() + g.out->Dropped();
         if (bad != lastBad) { lastBad = bad; lastBadTime = Now(); }
-        warn = Now() - lastBadTime < 2.0 && bad > 0;
+        err = g.ui.output.preroll >= 6 && Now() - lastBadTime < 2.0 && bad > 0;
         char b[220];
-        snprintf(b, sizeof(b), "Salida %s  ·  render %.2f ms  ·  tardíos %llu  ·  perdidos %llu%s", g.outModeName.c_str(),
-                 g.out->LastRenderMs(), (unsigned long long)g.out->Late(), (unsigned long long)g.out->Dropped(),
-                 warn ? "  ·  no llega a tiempo: se repiten fotogramas (aligera las capas)" : "");
+        snprintf(b, sizeof(b), "Salida %s  ·  latencia %d fotogramas · %.0f ms%s", g.outModeName.c_str(), g.ui.output.preroll,
+                 g.outFps > 0 ? g.ui.output.preroll * 1000.0 / g.outFps : 0.0,
+                 err ? "  ·  pierde fotogramas con la latencia al máximo: aligera las capas o los scopes" : "");
         left = b;
     } else if (g.demoOut) {
         left = "Salida " + g.outModeName;
@@ -4749,9 +4713,13 @@ static void StatusBar() {
     float winR = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
     ImVec2 c0 = ImGui::GetCursorScreenPos();
     ImGui::PushClipRect(c0, ImVec2(winR - rw - 20, c0.y + ImGui::GetTextLineHeight() + 4), true);
-    if (warn) ImGui::TextColored(kAmber, "%s", left.c_str());
+    if (err) ImGui::TextColored(kRed, "%s", left.c_str());
     else ImGui::TextDisabled("%s", left.c_str());
     ImGui::PopClipRect();
+    if (g.out) Tip("Entrada y salida siempre en 10 bits. La latencia la ajusta Rotato: arranca con la mínima segura "
+                   "(2 fotogramas en cola) y, si la tarjeta muestra un fotograma tarde o lo pierde, añade uno y reinicia la "
+                   "salida, hasta 6. Vuelve a la mínima cuando la salida arranca de nuevo (otro formato, otra tarjeta o al "
+                   "abrir Rotato).");
     ImGui::SameLine();
     ImGui::SetCursorScreenPos(ImVec2(winR - rw, c0.y));
     ImGui::TextDisabled("%s", right);
@@ -6534,7 +6502,6 @@ int RotatoMain(int argc, char** argv) {
             if (sc.edit == -4)  // todas las entradas desplegadas: el panel tiene que desplazarse
                 for (auto& [s, ic] : g.ui.inputs) g.editing.insert(s);
             if (sc.edit == -2) g.renameIdx = sc.layout;  // diálogo de renombrar
-            g.openQuality = sc.edit == -3 ? 1 : 0;       // apartado de calidad de salida
             g.scaleEditOpen = sc.edit == -5;              // ajustes de escalado de la capa
             g.scrollRightEnd = sc.edit == -5;
             g.fcEditOpen = false;
