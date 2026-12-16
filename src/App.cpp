@@ -171,9 +171,11 @@ struct App {
     std::string fileMsg;             // resultado de añadir un archivo
     bool fileMsgErr = false;
     std::atomic<int> soloId{0};      // modo solo: id de la capa que llena la salida (0 = todas)
-    // La GPU no llegaba a tiempo a la salida con los scopes en alta resolución: van a resolución normal hasta el
-    // próximo cambio del layout.
+    // La GPU no llegaba a tiempo a la salida con los scopes en alta resolución: van a resolución normal mientras la
+    // carga de scopes no baje de la que había entonces (o hasta que la salida arranque de nuevo).
     std::atomic<bool> scopeLoRes{false};
+    double loResLoad = 0;            // píxeles medidos por los scopes en alta resolución cuando bajaron
+    std::atomic<double> curHiLoad{0};  // los que miden ahora (hilo de salida)
     double renderEma = 0;            // tiempo medio de componer un cuadro de salida (s)
 } g;
 
@@ -546,6 +548,23 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
         }
         const std::vector<LayerDraw> draws =
             BuildDraws(layers, slots, presets, caps, g.comp->OutputWidth(), g.comp->OutputHeight());
+        // Carga de scopes en alta resolución: píxeles de entrada que miden. Si bajaron a resolución normal y ahora hay
+        // menos carga (menos scopes, entradas más pequeñas), vuelven a probar la alta resolución.
+        double hiLoad = 0;
+        for (const LayerConfig& l : layers) {
+            if (l.kind != 2 || !l.scopeHiRes || l.hidden) continue;
+            auto it = slots.find(l.input);
+            int sw = 0, sh = 0;
+            if (it != slots.end() && it->second.device >= 0) g.comp->InputSize(it->second.device, sw, sh);
+            hiLoad += (double)sw * sh;
+        }
+        if (dst && g.scopeLoRes && hiLoad < g.loResLoad) {
+            g.scopeLoRes = false;
+            g.renderEma = 0;
+            std::lock_guard<std::mutex> lk(g.state);
+            g.perfEvent += "scopes vuelven a alta resolución (menos carga); ";
+        }
+        if (dst) g.curHiLoad = hiLoad;
         const auto t0 = std::chrono::steady_clock::now();
         g.comp->Render(draws, opt, dst, rowBytes);
         if (dst && g.outFps > 0) {  // con salida, Render espera a la GPU: si se come el cuadro, bajan los scopes
@@ -557,6 +576,7 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
             g.hiResScopes = hi && !g.scopeLoRes;
             if (hi && g.renderEma > 0.75 / g.outFps && !g.scopeLoRes) {
                 g.scopeLoRes = true;
+                g.loResLoad = hiLoad;
                 std::lock_guard<std::mutex> lk(g.state);
                 g.perfEvent += "scopes a resolución normal (render lento); ";
             }
@@ -595,7 +615,6 @@ static void RenderExtWindow(int i) {
 
 static void SyncToRender() {
     std::lock_guard<std::mutex> lk(g.state);
-    g.scopeLoRes = false;  // layout cambiado: se vuelve a probar la alta resolución
     g.renderEma = 0;
     if (g.out && Now() - g.lastEdit > 1.0) g.perfEvent += "cambio de capas o layout; ";
     g.lastEdit = Now();
@@ -982,6 +1001,8 @@ static void StartOutput() {
     }
     g.out = o;
     g.outStart = Now();
+    g.scopeLoRes = false;  // salida nueva (otro formato u otra tarjeta): se vuelve a probar la alta resolución
+    g.renderEma = 0;
     {
         std::lock_guard<std::mutex> lk(g.state);
         g.perfEvent += "salida arranca con latencia " + std::to_string(g.ui.output.preroll) + "; ";
@@ -4333,8 +4354,8 @@ static void RightPanel(std::vector<void*>& refs) {
             if (ImGui::Checkbox("Alta resolución", &l2.scopeHiRes)) MarkDirty();
             Tip("Mide la imagen entera (hasta 4K) y dibuja la traza al tamaño que tiene en pantalla: más detalle, más "
                 "trabajo para la GPU. Si con la salida activa la GPU no llega a tiempo, baja sola a resolución normal hasta "
-                "el próximo cambio del layout.");
-            if (l2.scopeHiRes && g.scopeLoRes) Wrapped(kAmber, "La GPU no llegaba a tiempo a la salida: los scopes van a resolución normal.");
+                "que haya menos carga de scopes (quitas uno, o miden una entrada más pequeña) o la salida arranque de nuevo.");
+            if (l2.scopeHiRes && g.scopeLoRes) Wrapped(kAmber, "La GPU no llegaba a tiempo a la salida: los scopes van a resolución normal hasta que haya menos carga de scopes o la salida arranque de nuevo.");
             ImGui::Spacing();
             ScopeOptions(*L, l2);
             ImGui::Spacing();
@@ -4727,6 +4748,7 @@ static void AutoLatency() {
     if (hits.size() < 3) return;
     hits.clear();
     if (g.hiResScopes && !g.scopeLoRes) {
+        g.loResLoad = g.curHiLoad;
         g.scopeLoRes = true;
         PerfEvent("scopes a resolución normal (tardíos repetidos)");
         return;
