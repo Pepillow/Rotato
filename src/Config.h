@@ -178,7 +178,7 @@ struct OutputConfig {
     int device = -1;               // índice del conector en esta sesión
     std::string conn;              // identificador estable del conector
     std::string mode = "auto";     // "auto" = misma cadencia/formato que la primera entrada
-    int preroll = 2;               // fotogramas en cola en la tarjeta (2 = baja latencia)
+    int preroll = 2;               // fotogramas en cola en la tarjeta: lo sube el programa solo si hay tardíos (AutoLatency)
     bool tenBit = true;            // entrada y salida en 10 bits (v210)
 };
 

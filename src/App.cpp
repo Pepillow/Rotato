@@ -91,6 +91,9 @@ struct App {
     std::string outMode;                 // formato de salida ("1080p25"...), vacío si no hay
     std::string outModeName;
     double outFps = 0;
+    double outStart = 0;             // cuándo arrancó la salida (para no contar los tardíos del arranque)
+    uint64_t outBadBase = 0;         // tardíos + perdidos al acabar el arranque
+    bool keepPreroll = false;        // el próximo StartOutput viene de AutoLatency: conserva la cola que ha subido
 
     std::vector<std::function<void()>> pending;  // acciones que paran/arrancan dispositivos
     bool dirty = false;
@@ -916,6 +919,8 @@ static std::string AutoMode() {
 
 static void StartOutput() {
     StopOutput();
+    if (!g.keepPreroll) g.ui.output.preroll = 2;  // salida nueva (formato, tarjeta, arranque): otra vez la mínima segura
+    g.keepPreroll = false;
     g.outErr.clear();
     g.outNote.clear();
     g.outMode.clear();
@@ -958,6 +963,8 @@ static void StartOutput() {
         return;
     }
     g.out = o;
+    g.outStart = Now();
+    g.outBadBase = ~0ull;
     g.outMode = mode;
     g.outModeName = o->ModeName().empty() ? vm.name : o->ModeName();
     g.outFps = vm.fps;
@@ -1632,28 +1639,17 @@ static void OutputSection() {
     }
     if (qualityOpen) {
         ImGui::PushItemWidth(-1);
-        Field("Profundidad");
-        int bits = g.ui.output.tenBit ? 0 : 1;
-        const char* bitNames[] = {"10 bits", "8 bits"};
-        if (ImGui::Combo("##bits", &bits, bitNames, 2)) {
-            g.ui.output.tenBit = bits == 0;
-            MarkDirty();
-            g.pending.push_back([] {  // reabrir capturas y salida con el nuevo formato
-                for (int c = 0; c < (int)g.conns.size(); ++c) CloseCapture(c);
-                ManageCaptures();
-                StartOutput();
-                if (!g.out) { std::lock_guard<std::mutex> lk(g.gpu); std::string e; g.comp->SetOutputSize(g.comp->OutputWidth(), g.comp->OutputHeight(), g.ui.output.tenBit, e); }
-            });
-        }
-        Tip("10 bits en entrada y salida: sin bandas en degradados. Mismo retardo; solo un 33 % más de datos por fotograma.");
-        Field("Preroll (latencia)");
-        int pr = g.ui.output.preroll;
-        if (SliderRowInt("##preroll", &pr, 1, 4)) {
-            g.ui.output.preroll = pr;
-            MarkDirty();
-            g.pending.push_back([] { StartOutput(); });
-        }
-        Tip("Fotogramas en cola en la tarjeta. 2 = baja latencia; súbelo a 3 si aparecen fotogramas tardíos.");
+        Field("Latencia");
+        char lat[96];
+        if (g.out && g.outFps > 0)
+            snprintf(lat, sizeof(lat), "%d fotogramas en cola (%.0f ms) · automática", g.ui.output.preroll, g.ui.output.preroll * 1000.0 / g.outFps);
+        else
+            snprintf(lat, sizeof(lat), "%d fotogramas en cola · automática", g.ui.output.preroll);
+        ImGui::TextUnformatted(lat);
+        Tip("Entrada y salida siempre en 10 bits. La latencia la ajusta Rotato: arranca con la mínima segura (2 fotogramas) "
+            "y, si la tarjeta muestra un fotograma tarde o lo pierde, añade uno a la cola y reinicia la salida. No vuelve a "
+            "bajar hasta que la salida se reinicia (otro formato, otra tarjeta o al abrir Rotato), para no arriesgar otro "
+            "salto.");
         ImGui::PopItemWidth();
     }
     if (!g.driverVer.empty() || !g.ajaVer.empty()) {
@@ -4714,6 +4710,20 @@ static void TopBar() {
     }
 }
 
+// Latencia automática: la mínima sin fotogramas tardíos ni perdidos. Si la tarjeta los cuenta (pasado el
+// arranque), un fotograma más en cola y se reinicia la salida; nunca baja sola, para no provocar otro salto.
+static void AutoLatency() {
+    if (!g.out) return;
+    const uint64_t bad = g.out->Late() + g.out->Dropped();
+    if (Now() - g.outStart < 3.0) return;  // el arranque llena la cola: lo de esos segundos no cuenta
+    if (g.outBadBase == ~0ull) { g.outBadBase = bad; return; }
+    if (bad <= g.outBadBase) return;
+    if (g.ui.output.preroll >= 6) { g.outBadBase = bad; return; }  // ya no compensa más cola: avisa la barra de estado
+    ++g.ui.output.preroll;
+    g.pending.push_back([] { g.keepPreroll = true; StartOutput(); });
+    g.outBadBase = ~0ull;
+}
+
 static void StatusBar() {
     std::string left;
     bool warn = false;
@@ -4727,7 +4737,7 @@ static void StatusBar() {
         char b[220];
         snprintf(b, sizeof(b), "Salida %s  ·  render %.2f ms  ·  tardíos %llu  ·  perdidos %llu%s", g.outModeName.c_str(),
                  g.out->LastRenderMs(), (unsigned long long)g.out->Late(), (unsigned long long)g.out->Dropped(),
-                 warn ? "  ·  no llega a tiempo: se repiten fotogramas (sube el preroll o aligera las capas)" : "");
+                 warn ? "  ·  no llega a tiempo: se repiten fotogramas (aligera las capas)" : "");
         left = b;
     } else if (g.demoOut) {
         left = "Salida " + g.outModeName;
@@ -6689,6 +6699,7 @@ int RotatoMain(int argc, char** argv) {
             if (g.scrollRightEnd) ImGui::SetScrollY(ImGui::GetScrollMaxY());  // autoprueba
             ImGui::EndChild();
         }
+        AutoLatency();
         StatusBar();
         ImGui::End();
         FalseColorEditor();

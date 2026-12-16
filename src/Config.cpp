@@ -207,8 +207,8 @@ bool LoadConfig(const std::string& path, AppConfig& cfg, std::string& err) {
             if (key == "device") c.output.device = atoi(val.c_str());
             else if (key == "connector") c.output.conn = val;
             else if (key == "mode") c.output.mode = Lower(val);
-            else if (key == "preroll") c.output.preroll = std::max(1, atoi(val.c_str()));
-            else if (key == "bits") c.output.tenBit = atoi(val.c_str()) != 8;
+            else if (key == "preroll") {}  // la latencia la ajusta el programa solo (AutoLatency)
+            else if (key == "bits") {}  // siempre 10 bits
             // sharpen / antiring / scaler: de versiones anteriores (ahora van por capa); se ignoran
         } else if (section == "input") {
             InputConfig& in = c.inputs[sectionId];
