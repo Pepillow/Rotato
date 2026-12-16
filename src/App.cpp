@@ -180,7 +180,10 @@ static std::vector<LayerConfig> SoloLayers(const std::vector<LayerConfig>& layer
     s.hidden = false;
     for (const LayerConfig& k : layers)
         if (k.parent == id) v.push_back(k);
-    return v;
+    LayoutConfig t;  // la leyenda anclada se recoloca y escala con su capa, que ahora ocupa toda la salida
+    t.layers = std::move(v);
+    SyncSubLayers(t);
+    return t.layers;
 }
 
 // Carta de prueba UYVY: degradado de color por entrada, bloque rojo arriba a la
