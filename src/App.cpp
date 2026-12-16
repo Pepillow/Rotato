@@ -1816,8 +1816,12 @@ static bool OutToSrc(const LayerPlacement& pl, float ox, float oy, float& u, flo
 // Texto del valor, como mide el False Color de la capa: sin "Medir después del LUT", la señal de la cámara en códigos
 // de 10 bits, la luma en % y, con curva log, los Stops de cada canal respecto al gris medio; con él, la imagen ya
 // con el LUT de la capa (códigos de vídeo e IRE, como un monitor Rec 709).
-static std::string PinText(const LayerConfig& l, const float code[3], float y, bool full) {
+// Sin 'detail', un solo número en la unidad del False Color de la capa (Stops, IRE o 10 bits), de la luma; sin False
+// Color, en IRE. Con 'detail' (Mayúsculas), todo: R, G y B en códigos, la luma en % y los Stops de cada canal.
+static std::string PinText(const LayerConfig& l, const float code[3], float y, bool full, bool detail) {
     const InputConfig in = FcRefInput(l.input);
+    const FcScale* sc = l.fc.empty() ? nullptr : FcFindScale(g.ui, FcResolve(g.ui, l.fc, FcMeasuredInput(in, FcAfterLut(l))));
+    const bool bits10 = sc && !sc->stops && sc->bits10;
     auto sig = [&](float c) { return full ? c / 1023.0f : (c - 64) / 876.0f; };  // 0..1 con el rango de la entrada
     auto num = [](double v, int dec) {
         char b[32];
@@ -1833,9 +1837,17 @@ static std::string PinText(const LayerConfig& l, const float code[3], float y, b
         float o[3];
         ApplyLut(*lr->second.cpu, v, o);
         const float yo = 0.2126f * o[0] + 0.7152f * o[1] + 0.0722f * o[2];
+        if (!detail) return bits10 ? num(64 + yo * 876, 0) : num(yo * 100, 0) + " %";
         snprintf(b, sizeof(b), "con LUT\nR %d  G %d  B %d\nY %s %%", (int)std::lround(64 + o[0] * 876), (int)std::lround(64 + o[1] * 876),
                  (int)std::lround(64 + o[2] * 876), num(yo * 100, 0).c_str());
         return b;
+    }
+    if (!detail) {
+        if (sc && sc->stops && FcCurveIsLog(in.curve)) {
+            const double sv = FcStopsAt(in.curve, in.ei, full, sig(y));
+            return sv <= -29 ? std::string("-- st") : (std::fabs(sv) < 0.05 ? std::string("0,0") : num(sv, 1)) + " st";
+        }
+        return bits10 ? num(y, 0) : num(sig(y) * 100, 0) + " %";
     }
     snprintf(b, sizeof(b), "R %d  G %d  B %d\nY %s %%", (int)std::lround(code[0]), (int)std::lround(code[1]), (int)std::lround(code[2]),
              num(sig(y) * 100, 0).c_str());
@@ -1856,14 +1868,16 @@ static std::string PinText(const LayerConfig& l, const float code[3], float y, b
 static bool PinsOverlay(LayoutConfig& L, const std::vector<LayerConfig>& view, ImVec2 p0, ImVec2 size, int ow, int oh,
                         bool hovered, bool clicked, ImDrawList* dl) {
     auto toCanvas = [&](ImVec2 o) { return ImVec2(p0.x + o.x / ow * size.x, p0.y + o.y / oh * size.y); };
+    const bool detail = ImGui::GetIO().KeyShift;  // Mayúsculas: todos los valores
+    const float fsz = ImGui::GetFontSize() * (detail ? 1.0f : 1.5f);
     auto label = [&](ImVec2 c, const std::string& head, const std::string& txt, ImU32 col) {
         const std::string all = head + txt;
-        const ImVec2 ts = ImGui::CalcTextSize(all.c_str());
+        const ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(fsz, FLT_MAX, 0, all.c_str());
         ImVec2 a(c.x + 9 * g.dpi, c.y + 6 * g.dpi);
         if (a.x + ts.x + 8 > p0.x + size.x) a.x = c.x - 9 * g.dpi - ts.x - 8;
         if (a.y + ts.y + 6 > p0.y + size.y) a.y = c.y - 6 * g.dpi - ts.y - 6;
         dl->AddRectFilled(a, ImVec2(a.x + ts.x + 8, a.y + ts.y + 6), IM_COL32(0, 0, 0, 190), 4);
-        dl->AddText(ImVec2(a.x + 4, a.y + 3), col, all.c_str());
+        dl->AddText(ImGui::GetFont(), fsz, ImVec2(a.x + 4, a.y + 3), col, all.c_str());
     };
     auto cross = [&](ImVec2 c, ImU32 col) {
         const float r = 6 * g.dpi;
@@ -1886,7 +1900,7 @@ static bool PinsOverlay(LayoutConfig& L, const std::vector<LayerConfig>& view, I
             float rgb[3], y;
             bool full = false;
             const std::string head = std::to_string(k / 2 + 1) + "  ";
-            label(c, head, SampleInput(l.input, l.pins[k], l.pins[k + 1], rgb, y, full) ? PinText(l, rgb, y, full) : "sin señal",
+            label(c, head, SampleInput(l.input, l.pins[k], l.pins[k + 1], rgb, y, full) ? PinText(l, rgb, y, full, detail) : "sin señal",
                   IM_COL32(255, 220, 60, 255));
         }
     }
@@ -1904,7 +1918,7 @@ static bool PinsOverlay(LayoutConfig& L, const std::vector<LayerConfig>& view, I
         cross(m, IM_COL32(255, 255, 255, 255));
         float rgb[3], y;
         bool full = false;
-        label(m, "", SampleInput(l.input, u, v, rgb, y, full) ? PinText(l, rgb, y, full) : "sin señal", IM_COL32(255, 255, 255, 255));
+        label(m, "", SampleInput(l.input, u, v, rgb, y, full) ? PinText(l, rgb, y, full, detail) : "sin señal", IM_COL32(255, 255, 255, 255));
         if (clicked) {
             const int ri = LayerIndexById(L.layers, l.id);
             if (ri >= 0 && L.layers[ri].pins.size() < 16) {
@@ -4369,9 +4383,10 @@ static void RightPanel(std::vector<void*>& refs) {
             } else {
                 ImGui::TextDisabled("Sin marcadores");
             }
-            Tip(KEY_ALT " sobre la imagen: cuentagotas. Mide como el False Color de la capa: sin \"Medir después del LUT\", "
-                "la señal de la cámara (códigos de 10 bits, luma en % y, con curva log, los Stops de cada canal); con él, la "
-                "imagen con el LUT (códigos e IRE). " KEY_ALT "+clic deja un marcador fijo con su valor (hasta 8).");
+            Tip(KEY_ALT " sobre la imagen: cuentagotas, con el valor de la luma en la unidad del False Color de la capa "
+                "(Stops, IRE o 10 bits; sin False Color, IRE), de la señal de la cámara o, con \"Medir después del LUT\", "
+                "de la imagen con el LUT. Con Mayúsculas, todo: R, G y B en códigos, la luma en % y los Stops de cada canal. "
+                KEY_ALT "+clic deja un marcador fijo con su valor (hasta 8).");
         }
         ImGui::Spacing();
         if (g.selLayer >= 0 && g.selLayer < (int)L->layers.size()) ScaleSection(L->layers[g.selLayer]);
