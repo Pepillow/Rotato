@@ -92,6 +92,7 @@ struct App {
     std::string outModeName;
     double outFps = 0;
     double outStart = 0;             // cuándo arrancó la salida (para no contar los tardíos del arranque)
+    bool latencyReset = false;       // salida nueva de verdad (no un cambio de latencia): la latencia automática empieza de cero
     uint64_t outBadBase = 0;         // tardíos + perdidos al acabar el arranque
     bool keepPreroll = false;        // el próximo StartOutput viene de AutoLatency: conserva la cola que ha subido
     // Registro de rendimiento (Rendimiento.csv): lo que pasa en cada segundo con la salida activa
@@ -176,9 +177,24 @@ struct App {
     // carga de scopes no baje de la que había entonces (o hasta que la salida arranque de nuevo).
     std::atomic<bool> scopeLoRes{false};
     double loResLoad = 0;            // píxeles medidos por los scopes en alta resolución cuando bajaron
+    double loResMs = 0;              // lo que tardaba entonces componer un cuadro con ellos (ms)
     std::atomic<double> curHiLoad{0};  // los que miden ahora (hilo de salida)
     double renderEma = 0;            // tiempo medio de componer un cuadro de salida (s)
 } g;
+
+// Suceso para el registro de rendimiento (Rendimiento.csv): cada uno una vez por segundo, aunque se repita.
+static void PerfEvent(const std::string& e) {
+    std::lock_guard<std::mutex> lk(g.state);
+    if (g.perfEvent.find(e + "; ") == std::string::npos) g.perfEvent += e + "; ";
+}
+
+// Los scopes bajan a resolución normal: se apunta la carga y lo que costaba, para volver solo si va a caber.
+static void LowerScopes(double load, double ms, const char* why) {
+    g.loResLoad = load;
+    g.loResMs = ms;
+    g.scopeLoRes = true;
+    PerfEvent(std::string("scopes a resolución normal (") + why + ")");
+}
 
 // Modo solo: la capa (con su leyenda) ocupando toda la salida. Si ya no existe, todas.
 static std::vector<LayerConfig> SoloLayers(const std::vector<LayerConfig>& layers, int id) {
@@ -549,8 +565,9 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
         }
         const std::vector<LayerDraw> draws =
             BuildDraws(layers, slots, presets, caps, g.comp->OutputWidth(), g.comp->OutputHeight());
-        // Carga de scopes en alta resolución: píxeles de entrada que miden. Si bajaron a resolución normal y ahora hay
-        // menos carga (menos scopes, entradas más pequeñas), vuelven a probar la alta resolución.
+        // Carga de scopes en alta resolución: píxeles de entrada que miden. Si bajaron a resolución normal, vuelven a
+        // alta solo si, con la carga de ahora, cabrían con holgura: lo que costaba componer al bajar, en proporción a
+        // la carga (por lo alto: las capas de imagen no cuentan aparte). Quitar un scope de cien no basta.
         double hiLoad = 0;
         for (const LayerConfig& l : layers) {
             if (l.kind != 2 || !l.scopeHiRes || l.hidden) continue;
@@ -559,11 +576,11 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
             if (it != slots.end() && it->second.device >= 0) g.comp->InputSize(it->second.device, sw, sh);
             hiLoad += (double)sw * sh;
         }
-        if (dst && g.scopeLoRes && hiLoad < g.loResLoad) {
+        if (dst && g.scopeLoRes && hiLoad < g.loResLoad && g.loResLoad > 0 && g.outFps > 0 &&
+            g.loResMs * hiLoad / g.loResLoad < 0.6 * 1000.0 / g.outFps) {
             g.scopeLoRes = false;
             g.renderEma = 0;
-            std::lock_guard<std::mutex> lk(g.state);
-            g.perfEvent += "scopes vuelven a alta resolución (menos carga); ";
+            PerfEvent("scopes vuelven a alta resolución (menos carga)");
         }
         if (dst) g.curHiLoad = hiLoad;
         const auto t0 = std::chrono::steady_clock::now();
@@ -575,12 +592,8 @@ static void RenderFrame(uint8_t* dst, int rowBytes) {
             bool hi = false;
             for (const LayerDraw& d : draws) hi = hi || (d.scope.type >= 0 && d.scope.gridW * d.scope.gridH > 1024 * 540);
             g.hiResScopes = hi && !g.scopeLoRes;
-            if (hi && g.renderEma > 0.75 / g.outFps && !g.scopeLoRes) {
-                g.scopeLoRes = true;
-                g.loResLoad = hiLoad;
-                std::lock_guard<std::mutex> lk(g.state);
-                g.perfEvent += "scopes a resolución normal (render lento); ";
-            }
+            if (hi && g.renderEma > 0.75 / g.outFps && !g.scopeLoRes)
+                LowerScopes(hiLoad, std::max(dt, g.renderEma) * 1000.0, "render lento");
         }
         CollectIdle();
     }
@@ -958,7 +971,10 @@ static std::string AutoMode() {
 static void StartOutput() {
     StopOutput();
     const bool keep = g.keepPreroll;  // reinicio de AutoLatency: misma salida, conserva cola y resolución de scopes
-    if (!keep) g.ui.output.preroll = 2;  // salida nueva (formato, tarjeta, arranque): otra vez la mínima segura
+    if (!keep) {  // salida nueva (formato, tarjeta, arranque): otra vez la mínima segura, y el freno de bajar de cero
+        g.ui.output.preroll = 2;
+        g.latencyReset = true;
+    }
     g.keepPreroll = false;
     g.outErr.clear();
     g.outNote.clear();
@@ -2204,6 +2220,7 @@ static void EditorPanel(std::vector<void*>& refs) {
             }
             if (has && ImGui::MenuItem(L->layers[g.selLayer].hidden ? "Mostrar" : "Ocultar")) {
                 L->layers[g.selLayer].hidden = !L->layers[g.selLayer].hidden;
+                if (L->autoLayout) TileLayers(*L);
                 MarkDirty();
             }
             ImGui::Separator();
@@ -3252,8 +3269,9 @@ static void SetLayerType(LayoutConfig& L, int idx, int type) {
     MarkDirty();
 }
 
-// Capa nueva (imagen si type < 0, o un scope) con la entrada 'input'. Con el reparto automático (o en un layout sin
-// capas), todas se reparten el lienzo; si no, va delante, centrada en cx, cy. Devuelve su índice.
+// Capa nueva (imagen si type < 0, o un scope) con la entrada 'input', siempre al final de la lista (así el mosaico no
+// cambia de orden al volver a repartir). Con el reparto automático (o en un layout sin capas), todas se reparten el
+// lienzo; si no, va centrada en cx, cy (detrás de las demás: queda seleccionada, con su marco encima de todo).
 static int NewLayer(LayoutConfig& L, int input, int type, float cx, float cy) {
     int tops = 0, turned = 0;
     for (const LayerConfig& x : L.layers)
@@ -3274,9 +3292,7 @@ static int NewLayer(LayoutConfig& L, int input, int type, float cx, float cy) {
     l.cell[1] = cy - 0.25f;
     ClampCell(l.cell);
     l.id = NextLayerId(L);
-    // Repartidas, la nueva va al final de la lista (abajo a la derecha); a mano, delante de las demás.
-    if (L.autoLayout) L.layers.insert(L.layers.begin(), l);
-    else L.layers.push_back(l);
+    L.layers.insert(L.layers.begin(), l);  // el vector va del fondo al frente: el principio es el final de la lista
     if (L.autoLayout) TileLayers(L);
     g.selLayer = LayerIndexById(L.layers, l.id);
     MarkDirty();
@@ -3956,9 +3972,10 @@ static void CopyLayer(const LayoutConfig& L, int idx) {
     g.clipLayoutUid = L.uid;
 }
 
-// Pega delante de las demás, con sus subcapas. En el mismo layout, un poco desplazada para que se vea que hay
-// dos; en otro layout, en la misma posición. Una subcapa solo se pega si su capa está en el layout.
-// Devuelve el índice de la capa nueva (-1 si no se pega).
+// Pega una capa con sus subcapas. En el mismo layout va justo detrás de la original en la lista (al repartir,
+// queda a su lado), un poco desplazada para que se vea que hay dos; en otro layout, al final de la lista y en la
+// misma posición. Una subcapa solo se pega si su capa está en el layout. Con el reparto automático se reparten de
+// nuevo. Devuelve el índice de la capa nueva (-1 si no se pega).
 static int PasteLayer(LayoutConfig& L, const LayerConfig& src, const std::vector<LayerConfig>& kids, bool offset) {
     LayerConfig l = src;
     const int owner = l.parent ? LayerIndexById(L.layers, l.parent) : -1;
@@ -3975,7 +3992,10 @@ static int PasteLayer(LayoutConfig& L, const LayerConfig& src, const std::vector
         for (int k = 0; k < 4; ++k) l.cell[k] = c[k];
         if (l.parent) ComputeRel(l, L.layers[owner]);
     }
-    L.layers.push_back(l);
+    // detrás de la original en la lista = justo antes en el vector (que va del fondo al frente)
+    const int orig = offset ? LayerIndexById(L.layers, src.id) : -1;
+    int at = orig >= 0 ? orig : 0;
+    L.layers.insert(L.layers.begin() + at, l);
     for (LayerConfig k : kids) {
         k.id = NextLayerId(L);
         k.parent = l.id;
@@ -3984,9 +4004,10 @@ static int PasteLayer(LayoutConfig& L, const LayerConfig& src, const std::vector
             ClampCell(c);
             for (int q = 0; q < 4; ++q) k.cell[q] = c[q];
         }
-        L.layers.push_back(k);
+        L.layers.insert(L.layers.begin() + at, k);  // detrás de su capa
     }
     SyncSubLayers(L);
+    if (L.autoLayout && !l.parent) TileLayers(L);
     return LayerIndexById(L.layers, l.id);
 }
 
@@ -4212,7 +4233,11 @@ static void RightPanel(std::vector<void*>& refs) {
                 ImGui::Checkbox("##ojo", &vis);
             }
             Tip(tipV);
-            if (vis == lw.hidden) { lw.hidden = !vis; MarkDirty(); }
+            if (vis == lw.hidden) {
+                lw.hidden = !vis;
+                if (L->autoLayout && !lw.parent) TileLayers(*L);
+                MarkDirty();
+            }
             ImGui::SameLine();
         }
         if (!sub) ColorDot(LayerColor(l));
@@ -4356,8 +4381,8 @@ static void RightPanel(std::vector<void*>& refs) {
             if (ImGui::Checkbox("Alta resolución", &l2.scopeHiRes)) MarkDirty();
             Tip("Mide la imagen entera (hasta 4K) y dibuja la traza al tamaño que tiene en pantalla: más detalle, más "
                 "trabajo para la GPU. Si con la salida activa la GPU no llega a tiempo, baja sola a resolución normal hasta "
-                "que haya menos carga de scopes (quitas uno, o miden una entrada más pequeña) o la salida arranque de nuevo.");
-            if (l2.scopeHiRes && g.scopeLoRes) Wrapped(kAmber, "La GPU no llegaba a tiempo a la salida: los scopes van a resolución normal hasta que haya menos carga de scopes o la salida arranque de nuevo.");
+                "que haya bastante menos carga de scopes o la salida arranque de nuevo.");
+            if (l2.scopeHiRes && g.scopeLoRes) Wrapped(kAmber, "En pausa: demasiada carga. Vuelve sola al quitar scopes.");
             ImGui::Spacing();
             ScopeOptions(*L, l2);
             ImGui::Spacing();
@@ -4719,50 +4744,85 @@ static void TopBar() {
     }
 }
 
-// Latencia automática: la mínima sin fotogramas tardíos ni perdidos. Si la tarjeta los cuenta (pasado el
-// arranque), un fotograma más en cola y se reinicia la salida; nunca baja sola, para no provocar otro salto.
-static void PerfEvent(const std::string& e) {
-    std::lock_guard<std::mutex> lk(g.state);
-    g.perfEvent += e + "; ";
-}
-
 // Latencia automática: la mínima sin fotogramas tardíos ni perdidos. No reacciona a un tropiezo suelto ni a los
 // de un cambio de capas (crear un scope o una retícula nueva cuesta un momento): solo si se repiten, 3 en 10 s.
 // Entonces, si hay scopes en alta resolución, primero bajan a resolución normal; si sigue, un fotograma más de
-// cola y se reinicia la salida. Nunca baja sola, para no provocar otro salto.
+// cola y se reinicia la salida (no si componer ya no cabe en un fotograma: más cola no lo arreglaría).
+// Baja sola un fotograma cuando lleva un rato estable (sin tardíos y componiendo holgado, por debajo del 70 % del
+// fotograma). Con freno, para no entrar en bucle: si tras bajar vuelven los tardíos y tiene que subir, la próxima
+// espera es el doble (30 s, 60 s, 120 s) y, tras dos fallos seguidos, ya no lo intenta hasta que la carga baje de
+// verdad (componer un 20 % más rápido que cuando falló) o la salida arranque de nuevo.
 static void AutoLatency() {
     static std::vector<double> hits;  // cuándo se vieron tardíos o perdidos
+    static double calmSince = 0;      // desde cuándo va estable (sin tardíos y holgado)
+    static double downWait = 30;      // cuánto estable hace falta para bajar un fotograma (s)
+    static int fails = 0;             // bajadas seguidas que no aguantaron
+    static double lastDown = -1;      // cuándo bajó por última vez
+    static double failEma = 0;        // lo que costaba componer cuando falló la última bajada (s)
     if (!g.out) { hits.clear(); return; }
-    const uint64_t bad = g.out->Late() + g.out->Dropped();
     const double now = Now();
-    if (now - g.outStart < 3.0) return;  // el arranque llena la cola: lo de esos segundos no cuenta
+    if (g.latencyReset) {  // salida nueva (formato, tarjeta, arranque): el freno empieza de cero
+        g.latencyReset = false;
+        downWait = 30;
+        fails = 0;
+        failEma = 0;
+        lastDown = -1;
+        calmSince = now;
+    }
+    const double frame = g.outFps > 0 ? 1.0 / g.outFps : 0;
+    if (frame > 0 && g.renderEma > 0.7 * frame) calmSince = now;  // componiendo justo: no es momento de bajar
+    if (fails > 0 && failEma > 0 && g.renderEma > 0 && g.renderEma < 0.8 * failEma) {  // la carga bajó de verdad
+        fails = 0;
+        downWait = 30;
+        failEma = 0;
+    }
+    const uint64_t bad = g.out->Late() + g.out->Dropped();
+    if (now - g.outStart < 3.0) { calmSince = now; return; }  // el arranque llena la cola: lo de esos segundos no cuenta
     if (g.outBadBase == ~0ull) { g.outBadBase = bad; hits.clear(); return; }
-    if (bad <= g.outBadBase) return;
-    const uint64_t n = bad - g.outBadBase;
-    g.outBadBase = bad;
-    if (now - g.lastEdit < 2.0) {  // durante un cambio de capas: no cuenta
-        g.perfLateEdit += (int)n;
+    if (bad > g.outBadBase) {
+        const uint64_t n = bad - g.outBadBase;
+        g.outBadBase = bad;
+        calmSince = now;
+        if (now - g.lastEdit < 2.0) {  // durante un cambio de capas: no cuenta
+            g.perfLateEdit += (int)n;
+            return;
+        }
+        hits.push_back(now);
+        hits.erase(std::remove_if(hits.begin(), hits.end(), [&](double t) { return now - t > 10.0; }), hits.end());
+        if (hits.size() < 3) return;
+        hits.clear();
+        if (g.hiResScopes && !g.scopeLoRes) {
+            LowerScopes(g.curHiLoad, g.renderEma * 1000.0, "tardíos repetidos");
+            return;
+        }
+        if (g.ui.output.preroll >= 6) return;  // ya no compensa más cola: avisa la barra de estado
+        if (frame > 0 && g.renderEma > 0.95 * frame) {  // el render no cabe en un fotograma: más cola no lo arreglaría
+            PerfEvent("el render no cabe en un fotograma: la latencia no sube");
+            return;
+        }
+        if (lastDown >= 0 && now - lastDown < 60.0) {  // la bajada no aguantó: la próxima, más tarde
+            ++fails;
+            downWait = std::min(downWait * 2, 120.0);
+            failEma = g.renderEma;
+            lastDown = -1;
+            PerfEvent(fails >= 2 ? "la bajada de latencia no aguantó: no lo vuelve a intentar hasta que baje la carga"
+                                 : "la bajada de latencia no aguantó: espera más para la próxima");
+        }
+        ++g.ui.output.preroll;
+        PerfEvent("latencia sube a " + std::to_string(g.ui.output.preroll));
+        g.pending.push_back([] { g.keepPreroll = true; StartOutput(); });
+        g.outBadBase = ~0ull;
         return;
     }
-    hits.push_back(now);
-    hits.erase(std::remove_if(hits.begin(), hits.end(), [&](double t) { return now - t > 10.0; }), hits.end());
-    if (hits.size() < 3) return;
-    hits.clear();
-    if (g.hiResScopes && !g.scopeLoRes) {
-        g.loResLoad = g.curHiLoad;
-        g.scopeLoRes = true;
-        PerfEvent("scopes a resolución normal (tardíos repetidos)");
-        return;
+    // estable: un fotograma menos
+    if (g.ui.output.preroll > 2 && fails < 2 && now - calmSince >= downWait && now - g.lastEdit >= downWait) {
+        --g.ui.output.preroll;
+        lastDown = now;
+        calmSince = now;
+        PerfEvent("latencia baja a " + std::to_string(g.ui.output.preroll) + " (estable " + std::to_string((int)downWait) + " s)");
+        g.pending.push_back([] { g.keepPreroll = true; StartOutput(); });
+        g.outBadBase = ~0ull;
     }
-    if (g.ui.output.preroll >= 6) return;  // ya no compensa más cola: avisa la barra de estado
-    if (g.outFps > 0 && g.renderEma > 0.95 / g.outFps) {  // el render no cabe en un fotograma: más cola no lo arregla
-        PerfEvent("el render no cabe en un fotograma: la latencia no sube");
-        return;
-    }
-    ++g.ui.output.preroll;
-    PerfEvent("latencia sube a " + std::to_string(g.ui.output.preroll));
-    g.pending.push_back([] { g.keepPreroll = true; StartOutput(); });
-    g.outBadBase = ~0ull;
 }
 
 // Registro de rendimiento: una línea por segundo con la salida activa, en Rendimiento.csv (carpeta de ajustes).
@@ -4850,11 +4910,7 @@ static void StatusBar() {
         const double frameMs = g.outFps > 0 ? 1000.0 / g.outFps : 0;
         const bool over = frameMs > 0 && g.renderEma * 1000.0 > 0.95 * frameMs && Now() - lastBadTime < 2.0 && bad > 0;
         err = over || (g.ui.output.preroll >= 6 && Now() - lastBadTime < 2.0 && bad > 0);
-        char tail[160] = "";
-        if (over)
-            snprintf(tail, sizeof(tail), "  ·  componer cuesta %.0f ms y un fotograma dura %.1f: quita capas o scopes", g.renderEma * 1000.0, frameMs);
-        else if (err)
-            snprintf(tail, sizeof(tail), "  ·  pierde fotogramas con la latencia al máximo: aligera las capas o los scopes");
+        const char* tail = err ? "  ·  quita capas o scopes" : "";
         char b[300];
         snprintf(b, sizeof(b), "Salida %s  ·  latencia %d fotogramas · %.0f ms%s", g.outModeName.c_str(), g.ui.output.preroll,
                  g.ui.output.preroll * frameMs, tail);
@@ -6034,21 +6090,51 @@ static void RunRenderChecks(SelfTest& st) {
         src.rotation = 90; src.cropMode = 2; src.crop[0] = 100; src.crop[2] = 480; src.crop[3] = 270;
         src.scale = "ampliacion"; src.scaleCustom = true; src.custom.sharpen = 0.3f;
         CopyLayer(A, 0);
+        const int srcId = src.id;
+        const LayerConfig srcCopy = src;
         const size_t nb = B.layers.size();
-        PasteClip(B);
-        const LayerConfig& pb = B.layers.back();
+        PasteClip(B);  // otro layout: al final de la lista (principio del vector), en la misma posición
+        const LayerConfig& pb = B.layers.front();
         bool other = B.layers.size() == nb + 1 && pb.rotation == 90 && pb.cropMode == 2 && pb.crop[2] == 480 &&
                      pb.scale == "ampliacion" && pb.scaleCustom && std::fabs(pb.custom.sharpen - 0.3f) < 1e-4f &&
-                     std::fabs(pb.cell[0] - src.cell[0]) < 1e-5f && pb.id == NextLayerId(B) - 1 && g.selLayer == (int)B.layers.size() - 1;
-        PasteClip(A);
-        const LayerConfig& pa = A.layers.back();
-        bool same = A.layers.size() == 3 && std::fabs(pa.cell[0] - src.cell[0]) > 0.01f && pa.id != src.id && pa.id != A.layers[1].id;
-        DuplicateLayer(A, 1);
-        bool dup = A.layers.size() == 4 && A.layers.back().input == A.layers[1].input && A.layers.back().id != A.layers[1].id;
+                     std::fabs(pb.cell[0] - srcCopy.cell[0]) < 1e-5f && pb.id == NextLayerId(B) - 1 && g.selLayer == 0;
+        PasteClip(A);  // mismo layout: justo detrás de la original en la lista, desplazada
+        const int ia = g.selLayer;
+        const LayerConfig& pa = A.layers[ia];
+        bool same = A.layers.size() == 3 && ia + 1 == LayerIndexById(A.layers, srcId) && std::fabs(pa.cell[0] - srcCopy.cell[0]) > 0.01f &&
+                    pa.id != srcId;
+        int otherId = -1;  // la otra capa original
+        for (const LayerConfig& x : A.layers)
+            if (x.id != srcId && x.id != pa.id) otherId = x.id;
+        DuplicateLayer(A, LayerIndexById(A.layers, otherId));
+        const int id2 = g.selLayer;
+        bool dup = A.layers.size() == 4 && id2 + 1 == LayerIndexById(A.layers, otherId) && A.layers[id2].input == A.layers[id2 + 1].input &&
+                   A.layers[id2].id != otherId;
+        // con el reparto automático: la copia va al lado de su original en el mosaico y las ocultas no ocupan hueco
+        LayoutConfig R;
+        R.autoLayout = true;
+        for (int k = 0; k < 3; ++k) { LayerConfig l; l.id = NextLayerId(R); R.layers.insert(R.layers.begin(), l); }
+        TileLayers(R);  // lista 1, 2, 3
+        DuplicateLayer(R, LayerIndexById(R.layers, 1));  // lista 1, copia, 2, 3 -> 2x2
+        const LayerConfig& rc = R.layers[g.selLayer];
+        const LayerConfig& r2 = R.layers[LayerIndexById(R.layers, 2)];
+        bool tiled = R.layers.size() == 4 && std::fabs(rc.cell[0] - 0.5f) < 1e-5f && std::fabs(rc.cell[1]) < 1e-5f &&
+                     std::fabs(r2.cell[0]) < 1e-5f && std::fabs(r2.cell[1] - 0.5f) < 1e-5f;
+        R.layers[LayerIndexById(R.layers, 2)].hidden = true;  // 3 visibles: una fila de tres
+        TileLayers(R);
+        const LayerConfig& r3 = R.layers[LayerIndexById(R.layers, 3)];
+        tiled = tiled && std::fabs(r3.cell[0] - 2.0f / 3) < 1e-5f && std::fabs(r3.cell[2] - 1.0f / 3) < 1e-5f;
+        // capa nueva en un layout libre: al final de la lista
+        LayoutConfig F;
+        for (int k = 0; k < 2; ++k) { LayerConfig l; l.id = NextLayerId(F); F.layers.insert(F.layers.begin(), l); }
+        F.autoLayout = false;
+        const int ni = NewLayer(F, 0, -1, 0.5f, 0.5f);
+        tiled = tiled && ni == 0 && !F.autoLayout;
         std::set<int> ids;
         for (auto& l : A.layers) ids.insert(l.id);
-        st.Check(other && same && dup && ids.size() == A.layers.size(),
-                 "copiar/pegar capa: a otro layout en la misma posición; en el mismo, desplazada; duplicar; números únicos");
+        st.Check(other && same && dup && tiled && ids.size() == A.layers.size(),
+                 "copiar/pegar capa: a otro layout al final y en la misma posición; en el mismo, detrás de la original y desplazada; "
+                 "duplicar; con reparto, al lado de la original; las ocultas no ocupan hueco; nueva al final; números únicos");
         g.hasClip = false;
         g.selLayer = -1;
     }

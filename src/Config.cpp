@@ -648,9 +648,11 @@ bool SyncSubLayers(LayoutConfig& L) {
 }
 
 void TileLayers(LayoutConfig& L) {
-    std::vector<int> top;  // en el orden de la lista (de la de delante a la del fondo): la primera, arriba a la izquierda
+    // en el orden de la lista (de la de delante a la del fondo): la primera, arriba a la izquierda. Las ocultas no
+    // ocupan hueco (se quedan donde estaban).
+    std::vector<int> top;
     for (int i = (int)L.layers.size() - 1; i >= 0; --i)
-        if (!L.layers[i].parent) top.push_back(i);
+        if (!L.layers[i].parent && !L.layers[i].hidden) top.push_back(i);
     const int n = (int)top.size();
     if (!n) return;
     bool vertical = true;
