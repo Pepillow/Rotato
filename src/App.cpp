@@ -5628,6 +5628,28 @@ static void RunRenderChecks(SelfTest& st) {
                 ok = ok && S.layers.size() == 1 && S.layers[0].id == 2;
                 st.Check(ok, "Leyenda: anclada a su capa, se dibuja delante de ella y se va con ella");
             }
+            {   // capa girada (monitor vertical): la leyenda gira con ella y sigue abajo de la imagen tal como se ve
+                LayoutConfig S;
+                LayerConfig own, lg;
+                own.id = 1; own.fc = "rotato"; own.rotation = 90;
+                own.cell[0] = 0; own.cell[1] = 0; own.cell[2] = 0.5f; own.cell[3] = 1;
+                lg.id = 2; lg.kind = 1; lg.parent = 1;
+                lg.rel[0] = 0; lg.rel[1] = 0.92f; lg.rel[2] = 1; lg.rel[3] = 0.08f;  // franja abajo, en el marco derecho
+                S.layers = {own, lg};
+                SyncSubLayers(S);
+                const LayerConfig& g2 = S.layers[LayerIndexById(S.layers, 2)];
+                // girada a la izquierda: abajo en la pantalla = el borde izquierdo de la señal, a lo alto
+                bool ok = g2.rotation == 90 && std::fabs(g2.cell[0]) < 1e-5f && std::fabs(g2.cell[1]) < 1e-5f &&
+                          std::fabs(g2.cell[2] - 0.04f) < 1e-5f && std::fabs(g2.cell[3] - 1) < 1e-5f;
+                S.layers[LayerIndexById(S.layers, 1)].rotation = 270;  // la capa gira: la leyenda la sigue
+                SyncSubLayers(S);
+                const LayerConfig& g3 = S.layers[LayerIndexById(S.layers, 2)];
+                ok = ok && g3.rotation == 270 && std::fabs(g3.cell[0] - 0.46f) < 1e-5f && std::fabs(g3.cell[2] - 0.04f) < 1e-5f;
+                LayerConfig moved = g3;  // y al moverla a mano, su sitio se guarda en el marco derecho
+                ComputeRel(moved, S.layers[LayerIndexById(S.layers, 1)]);
+                ok = ok && std::fabs(moved.rel[1] - 0.92f) < 1e-4f && std::fabs(moved.rel[3] - 0.08f) < 1e-4f && std::fabs(moved.rel[2] - 1) < 1e-4f;
+                st.Check(ok, "Leyenda: en una capa girada gira con ella y queda abajo de la imagen tal como se ve");
+            }
             {   // versión anterior: un scope que era subcapa pasa a capa propia, justo delante de la suya, midiendo lo mismo
                 LayoutConfig S;
                 LayerConfig own, other, sc;

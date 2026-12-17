@@ -581,12 +581,28 @@ int LayerIndexById(const std::vector<LayerConfig>& layers, int id) {
     return -1;
 }
 
+// La posición de una subcapa anclada (rel) va en el marco de su capa tal como se ve en pantalla, derecha: así una
+// leyenda "abajo de la imagen" sigue abajo aunque la capa esté girada (monitor vertical). Estas dos pasan de ese marco
+// al rectángulo en la salida, relativo a la celda de la capa, y al revés (mismo convenio que el sombreador PSLayer).
+static void LocalToCellRel(const float* r, int rot, float* c) {
+    if (rot == 90) { c[0] = 1 - (r[1] + r[3]); c[1] = r[0]; c[2] = r[3]; c[3] = r[2]; }
+    else if (rot == 270) { c[0] = r[1]; c[1] = 1 - (r[0] + r[2]); c[2] = r[3]; c[3] = r[2]; }
+    else if (rot == 180) { c[0] = 1 - (r[0] + r[2]); c[1] = 1 - (r[1] + r[3]); c[2] = r[2]; c[3] = r[3]; }
+    else { for (int k = 0; k < 4; ++k) c[k] = r[k]; }
+}
+static void CellRelToLocal(const float* c, int rot, float* r) {
+    if (rot == 90) { r[0] = c[1]; r[1] = 1 - (c[0] + c[2]); r[2] = c[3]; r[3] = c[2]; }
+    else if (rot == 270) { r[0] = 1 - (c[1] + c[3]); r[1] = c[0]; r[2] = c[3]; r[3] = c[2]; }
+    else if (rot == 180) { r[0] = 1 - (c[0] + c[2]); r[1] = 1 - (c[1] + c[3]); r[2] = c[2]; r[3] = c[3]; }
+    else { for (int k = 0; k < 4; ++k) r[k] = c[k]; }
+}
+
 void ComputeRel(LayerConfig& sub, const LayerConfig& o) {
     const float w = std::max(o.cell[2], 1e-4f), h = std::max(o.cell[3], 1e-4f);
-    sub.rel[0] = (sub.cell[0] - o.cell[0]) / w;
-    sub.rel[1] = (sub.cell[1] - o.cell[1]) / h;
-    sub.rel[2] = std::max(sub.cell[2] / w, 1e-3f);
-    sub.rel[3] = std::max(sub.cell[3] / h, 1e-3f);
+    const float c[4] = {(sub.cell[0] - o.cell[0]) / w, (sub.cell[1] - o.cell[1]) / h, sub.cell[2] / w, sub.cell[3] / h};
+    CellRelToLocal(c, o.rotation, sub.rel);
+    sub.rel[2] = std::max(sub.rel[2], 1e-3f);
+    sub.rel[3] = std::max(sub.rel[3], 1e-3f);
 }
 
 bool SyncSubLayers(LayoutConfig& L) {
@@ -637,9 +653,11 @@ bool SyncSubLayers(LayoutConfig& L) {
         const bool after = o.fcAfterLut && !o.lut.empty();  // la leyenda, como mide su capa
         if (s.kind == 1 && s.fcAfterLut != after) { s.fcAfterLut = after; changed = true; }
         if (s.rel[2] <= 0 || s.rel[3] <= 0) ComputeRel(s, o);
-        if (s.anchored) {
-            const float c[4] = {o.cell[0] + s.rel[0] * o.cell[2], o.cell[1] + s.rel[1] * o.cell[3], s.rel[2] * o.cell[2],
-                                s.rel[3] * o.cell[3]};
+        if (s.anchored) {  // gira con su capa y se coloca en su marco derecho
+            if (s.rotation != o.rotation) { s.rotation = o.rotation; changed = true; }
+            float r[4];
+            LocalToCellRel(s.rel, o.rotation, r);
+            const float c[4] = {o.cell[0] + r[0] * o.cell[2], o.cell[1] + r[1] * o.cell[3], r[2] * o.cell[2], r[3] * o.cell[3]};
             for (int k = 0; k < 4; ++k)
                 if (std::fabs(c[k] - s.cell[k]) > 1e-6f) { s.cell[k] = c[k]; changed = true; }
         }
